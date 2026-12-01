@@ -1149,6 +1149,21 @@ fn a_unit_repinned_to_a_new_controller_takes_its_key() {
         Some(m.now),
         "succession counts from the re-pin"
     );
+    assert_eq!(m.engine.key_id(), Some(crate::auth_key_id(&MESH_KEY)));
+
+    // A verified KEY_ACK to this unit is still reported: peers ack the
+    // HANDOVER it sent to it as the old controller.
+    m.engine.take_events();
+    let ack = auth(CTRL, &msg::key_ack(ME, 1, 99));
+    m.engine.on_auth(&ack, true, OTHER, m.now, &mut m.out);
+    assert_eq!(
+        m.engine.take_events(),
+        vec![AuthEvent::KeyAck {
+            from: CTRL,
+            epoch: 1,
+            seq: 99
+        }]
+    );
     assert_eq!(m.engine.epoch(), 1);
     assert_eq!(m.engine.record().members.len(), 3);
 

@@ -264,6 +264,11 @@ impl Engine {
         self.rec.mode
     }
 
+    /// The current epoch's key id, `None` while no key is held.
+    pub(crate) fn key_id(&self) -> Option<u32> {
+        self.current.as_ref().map(|k| k.key_id)
+    }
+
     /// The current epoch, or 0 while no key is held.
     pub(crate) fn epoch(&self) -> u32 {
         self.rec.current.map_or(0, |e| e.number)

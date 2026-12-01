@@ -196,6 +196,7 @@ fn a_member_pairs_with_a_controller_of_the_keys() {
     );
     let status = member.remote.auth_status().expect("status");
     assert_eq!((status.epoch, status.mode), (1, AuthMode::Signing));
+    assert_eq!(status.key_id, Some(crate::auth_key_id(&mesh_key)));
     assert_eq!(status.controller.map(|c| c.uid), Some(ctrl.uid()));
 
     ctrl.hear(&member);

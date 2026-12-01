@@ -44,6 +44,9 @@ pub struct AuthStatus {
     pub mode: AuthMode,
     /// The current epoch, 0 while no mesh key is held.
     pub epoch: u32,
+    /// The current epoch's key id ([`auth_key_id`](crate::auth_key_id) of
+    /// its mesh key), `None` while no mesh key is held.
+    pub key_id: Option<u32>,
     /// The epoch held as next, 0 for none.
     pub next_epoch: u32,
     /// This client's own fingerprint, `None` before its first pairing made a
@@ -130,6 +133,7 @@ impl Remote {
         Some(AuthStatus {
             mode: rec.mode,
             epoch: e.epoch(),
+            key_id: e.key_id(),
             next_epoch: rec.next.map_or(0, |n| n.number),
             fingerprint: e.public().map(fingerprint),
             key_controller: rec.pin.is_some_and(|p| p.uid == self.shared.uid),
