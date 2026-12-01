@@ -86,6 +86,8 @@ pub enum AuthEvent {
 /// A frame the engine wants sent: a 0x5A op, or a directed discover.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Outbound {
+    /// The uid it goes out under: this unit's, or a driver's it signs for.
+    pub(crate) from: Option<DeviceUid>,
     pub(crate) opcode: u16,
     pub(crate) payload: Vec<u8>,
     /// The unit it is for: sent to it alone when it is known, else to every
@@ -156,6 +158,9 @@ pub(crate) struct Engine {
     plain: HashMap<DeviceUid, PlainCount>,
     events: Vec<AuthEvent>,
     verified_frames: u64,
+    /// Driver uids whose relayed frames this unit signs, and whose
+    /// challenges it answers.
+    signs_for: std::collections::HashSet<DeviceUid>,
 }
 
 impl core::fmt::Debug for Engine {
@@ -216,6 +221,7 @@ impl Engine {
             plain: HashMap::new(),
             events: Vec::new(),
             verified_frames: 0,
+            signs_for: std::collections::HashSet::new(),
         };
         e.session = e.fresh_session();
         e.adopt(rec);
@@ -305,6 +311,19 @@ impl Engine {
         self.current.is_some() && self.rec.mode != AuthMode::Off
     }
 
+    /// Signs, or stops signing, the frames this unit relays for `uid`.
+    pub(crate) fn sign_for(&mut self, uid: DeviceUid, on: bool) {
+        if on {
+            self.signs_for.insert(uid);
+        } else {
+            self.signs_for.remove(&uid);
+        }
+    }
+
+    pub(crate) fn signs_for(&self, uid: DeviceUid) -> bool {
+        self.signs_for.contains(&uid)
+    }
+
     pub(crate) fn expect_pairing(&mut self, controller: Option<DeviceUid>) {
         self.expect_pairing = controller;
     }
@@ -349,7 +368,8 @@ impl Engine {
         let Some(signed) = Signed::parse(data) else {
             return Verdict::Drop;
         };
-        if stamp > ceiling || stamp == 2 || signed.sender() == self.me {
+        let own = signed.sender() == self.me || self.signs_for.contains(&signed.sender());
+        if stamp > ceiling || stamp == 2 || own {
             return Verdict::Drop;
         }
         let sender = signed.sender();
@@ -395,12 +415,14 @@ impl Engine {
                     Unknown::Learnt => {
                         self.heard_verified(sender, now);
                         out.push(Outbound {
+                            from: None,
                             opcode: OP_DISCOVER,
                             payload: sender.as_bytes().to_vec(),
                             to: sender,
                         });
                     }
                     Unknown::Challenge(nonce) => out.push(Outbound {
+                        from: None,
                         opcode: AUTH_OPCODE,
                         payload: msg::challenge(auth_op::CHALLENGE, sender, &nonce),
                         to: sender,
@@ -642,15 +664,29 @@ impl Engine {
             return;
         };
         let target = m.target();
+        let sender = sender_of(frame);
+        if let AuthMsg::Challenge { nonce, .. } = &m {
+            if self.signs_for.contains(&target) {
+                if self.current.is_some() && self.responses.allow(sender, now) {
+                    out.push(Outbound {
+                        from: Some(target),
+                        opcode: AUTH_OPCODE,
+                        payload: msg::challenge(auth_op::RESPONSE, sender, nonce),
+                        to: sender,
+                    });
+                }
+                return;
+            }
+        }
         if !(target.is_zero() || target == self.me) {
             return;
         }
-        let sender = sender_of(frame);
         let header = &frame[..HEADER_LEN];
         match m {
             AuthMsg::Challenge { nonce, .. } => {
                 if self.current.is_some() && self.responses.allow(sender, now) {
                     out.push(Outbound {
+                        from: None,
                         opcode: AUTH_OPCODE,
                         payload: msg::challenge(auth_op::RESPONSE, sender, &nonce),
                         to: sender,
@@ -663,6 +699,7 @@ impl Engine {
                     let public = *self.key_pair().public();
                     self.pair_asked_by = Some(sender);
                     out.push(Outbound {
+                        from: None,
                         opcode: AUTH_OPCODE,
                         payload: msg::pubkey(sender, &public),
                         to: sender,
@@ -692,6 +729,7 @@ impl Engine {
 
     fn ack(&self, to: DeviceUid, epoch: u32, seq: u32, out: &mut Vec<Outbound>) {
         out.push(Outbound {
+            from: None,
             opcode: AUTH_OPCODE,
             payload: msg::key_ack(to, epoch, seq),
             to,

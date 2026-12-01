@@ -1043,3 +1043,75 @@ fn a_handover_to_this_unit_is_reported() {
     );
     assert!(m.engine.last_verified(CTRL).is_none());
 }
+
+const DRIVER: DeviceUid = DeviceUid::from_array([0x90; 16]);
+
+/// A driver's relayed frame goes out signed with this unit's own session and
+/// counter, under the driver's uid.
+#[test]
+fn a_driver_frame_is_signed_with_this_units_session() {
+    let mut c = Controller::new();
+    let mut m = Member::paired(&mut c, AuthMode::Signing);
+    m.engine.sign_for(DRIVER, true);
+    let own = m.engine.outbound(ping(ME), None);
+    let relayed = m.engine.outbound(ping(DRIVER), None);
+    let (a, b) = (
+        Signed::parse(&own[0]).expect("signed"),
+        Signed::parse(&relayed[0]).expect("signed"),
+    );
+    assert_eq!(b.sender(), DRIVER);
+    assert_eq!(b.session(), a.session());
+    assert_eq!(b.counter(), a.counter() + 1);
+}
+
+/// A CHALLENGE addressed to a driver this unit signs for is answered under
+/// the driver's uid; one to any other driver is not.
+#[test]
+fn a_challenge_to_a_driver_is_answered_for_it() {
+    let mut c = Controller::new();
+    let mut m = Member::paired(&mut c, AuthMode::Signing);
+    let challenge = auth(OTHER, &msg::challenge(auth_op::CHALLENGE, DRIVER, &[7; 16]));
+    m.engine.on_auth(&challenge, false, CTRL, m.now, &mut m.out);
+    assert_eq!(m.out, vec![]);
+
+    m.engine.sign_for(DRIVER, true);
+    m.engine.on_auth(&challenge, false, CTRL, m.now, &mut m.out);
+    assert_eq!(
+        std::mem::take(&mut m.out),
+        vec![Outbound {
+            from: Some(DRIVER),
+            opcode: msg::AUTH_OPCODE,
+            payload: msg::challenge(auth_op::RESPONSE, OTHER, &[7; 16]),
+            to: OTHER,
+        }]
+    );
+
+    m.engine.sign_for(DRIVER, false);
+    m.engine.on_auth(&challenge, false, CTRL, m.now, &mut m.out);
+    assert_eq!(m.out, vec![]);
+}
+
+/// This unit's own signed copy of a driver's frame, looped back, is dropped
+/// as its own frames are, and not challenged.
+#[test]
+fn a_driver_frame_coming_back_is_dropped() {
+    let mut c = Controller::new();
+    let mut m = Member::paired(&mut c, AuthMode::Signing);
+    m.engine.sign_for(DRIVER, true);
+    let relayed = m.engine.outbound(ping(DRIVER), None);
+    assert_eq!(m.receive(&relayed[0]), Verdict::Drop);
+    assert_eq!(m.sent(), vec![]);
+}
+
+/// Answers for a driver count against the same limit as this unit's own.
+#[test]
+fn answers_for_a_driver_are_limited() {
+    let mut c = Controller::new();
+    let mut m = Member::paired(&mut c, AuthMode::Signing);
+    m.engine.sign_for(DRIVER, true);
+    let challenge = auth(OTHER, &msg::challenge(auth_op::CHALLENGE, DRIVER, &[7; 16]));
+    for _ in 0..3 {
+        m.engine.on_auth(&challenge, false, CTRL, m.now, &mut m.out);
+    }
+    assert_eq!(m.out.len(), 2);
+}

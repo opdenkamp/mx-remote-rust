@@ -68,7 +68,7 @@ impl Shared {
         for o in outbox {
             if o.opcode == crate::auth::msg::AUTH_OPCODE {
                 let to = self.addressee(o.to).unwrap_or(Addressee::Broadcast);
-                let _ = self.send_auth(&to, &o.payload);
+                let _ = self.send_auth_as(o.from.unwrap_or(self.uid), &to, &o.payload);
             } else {
                 let _ = self.send(&Addressee::Broadcast, op::SYS_DISCOVER, &o.payload);
             }
@@ -80,10 +80,20 @@ impl Shared {
         to: &Addressee,
         payload: &[u8],
     ) -> Result<usize, crate::SendError> {
+        self.send_auth_as(self.uid, to, payload)
+    }
+
+    /// Sends a 0x5A op under `uid`: this client's, or a driver's it signs for.
+    fn send_auth_as(
+        &self,
+        uid: DeviceUid,
+        to: &Addressee,
+        payload: &[u8],
+    ) -> Result<usize, crate::SendError> {
         let both = self
             .broadcast_needed
             .load(std::sync::atomic::Ordering::SeqCst);
-        let sent = super::lock(&self.tx).send_auth(to, self.uid, payload, both)?;
+        let sent = super::lock(&self.tx).send_auth(to, uid, payload, both)?;
         self.tap_sent(&sent);
         Ok(sent.bytes)
     }
@@ -170,6 +180,47 @@ impl Remote {
             .auth
             .as_ref()
             .and_then(|auth| lock(auth).controller_heard())
+    }
+
+    /// Signs, or stops signing, the frames this client relays for the driver
+    /// `uid`, which authenticated to it: the mesh then takes them as signed
+    /// by this client's session under the driver's uid. While signing for
+    /// it, this client also answers a CHALLENGE addressed to it.
+    pub fn auth_sign_for(&self, uid: DeviceUid, on: bool) {
+        if let Some(auth) = &self.shared.auth {
+            lock(auth).sign_for(uid, on);
+        }
+    }
+
+    /// [`Remote::send_raw`] for a frame from a driver this client signs for
+    /// ([`Remote::auth_sign_for`]): it goes out as the mode says, signed with
+    /// this client's session and counter, a hello with its plain copy. A
+    /// frame from any other sender is refused with
+    /// [`SendError::InvalidFrame`](crate::SendError::InvalidFrame); one too
+    /// long to sign with
+    /// [`SendError::PayloadTooLong`](crate::SendError::PayloadTooLong).
+    pub fn auth_send_raw(
+        &self,
+        frame: &[u8],
+        to: crate::raw::RawEndpoints,
+    ) -> Result<usize, crate::SendError> {
+        use crate::wire::Endpoints;
+        let header =
+            crate::raw::FrameHeader::parse_accepted(frame).ok_or(crate::SendError::InvalidFrame)?;
+        let signs = self
+            .shared
+            .auth
+            .as_ref()
+            .is_some_and(|auth| lock(auth).signs_for(header.sender));
+        if !signs || header.sender == self.shared.uid || self.shared.through_proxy {
+            return Err(crate::SendError::InvalidFrame);
+        }
+        let endpoints = match to {
+            crate::raw::RawEndpoints::Both => Endpoints::Both,
+            crate::raw::RawEndpoints::Group => Endpoints::Multicast,
+        };
+        let sent = super::lock(&self.shared.tx).send_raw_signed(frame, endpoints)?;
+        Ok(sent.bytes)
     }
 
     /// The plain frames a keyed peer sent while it had sent no verified frame

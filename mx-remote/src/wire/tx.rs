@@ -454,6 +454,31 @@ impl Tx {
         self.write(frame, endpoints)
     }
 
+    /// Writes a frame built elsewhere under a uid frame authentication signs
+    /// for, as the mode says: signed with this client's session, and a hello
+    /// with its plain copy.
+    #[cfg(feature = "auth")]
+    pub(crate) fn send_raw_signed(
+        &mut self,
+        frame: &[u8],
+        endpoints: Endpoints,
+    ) -> Result<Sent, SendError> {
+        let Some(auth) = &self.auth else {
+            return self.send_raw(frame, endpoints);
+        };
+        let max = crate::auth::frame::MAX_PAYLOAD;
+        let len = frame.len().saturating_sub(super::HEADER_LEN);
+        if len > max {
+            return Err(SendError::PayloadTooLong { len, max });
+        }
+        let datagrams = crate::auth::lock(auth).outbound(frame.to_vec(), None);
+        let mut first = None;
+        for datagram in datagrams {
+            first.get_or_insert(self.tapped_write(datagram, endpoints));
+        }
+        first.expect("outbound returns at least the frame")
+    }
+
     /// Writes a frame built elsewhere, by `endpoints`.
     ///
     /// It addresses no device this client knows of, so there is no protocol

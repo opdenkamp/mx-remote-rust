@@ -455,3 +455,77 @@ fn the_mesh_tap_hands_on_frames_unsigned() {
     let tapped = std::mem::take(&mut *member.events.2.lock().expect("lock"));
     assert_eq!(tapped.iter().map(|t| t.1).collect::<Vec<_>>(), [false]);
 }
+
+/// A frame the controller relays for an authenticated driver is challenged
+/// under the driver's uid, answered by the controller, and verifies after.
+#[test]
+fn a_relayed_driver_frame_verifies_once_its_session_is_learnt() {
+    let ctrl = Unit::new(10);
+    let member = Unit::new(30);
+    let driver = uid_n(90);
+    member.knows(&ctrl);
+    ctrl.knows(&member);
+    member.remote.set_mesh_controller(ctrl.uid());
+    let member_public = member.remote.auth_public_key().expect("auth");
+    let ctrl_public = ctrl.remote.auth_public_key().expect("auth");
+    let mesh_key = [0xC0; 32];
+    let members = vec![(ctrl.uid(), ctrl_public), (member.uid(), member_public)];
+    ctrl.remote
+        .auth_set_key_controller(&KeyControllerState::new(
+            (1, mesh_key),
+            AuthMode::Signing,
+            members,
+        ))
+        .expect("auth");
+    let _ = ctrl.remote.auth_send_pair(member.uid());
+    member.hear(&ctrl);
+    let key = ctrl
+        .remote
+        .auth_build_key(
+            member.uid(),
+            &member_public,
+            1,
+            &mesh_key,
+            AuthMode::Signing,
+            true,
+            1,
+        )
+        .expect("key");
+    let _ = ctrl.remote.auth_send(&key);
+    member.hear(&ctrl);
+    member.tap.clear();
+
+    let mut ping = b"P8".to_vec();
+    ping.extend_from_slice(&0x2Au16.to_le_bytes());
+    ping.extend_from_slice(driver.as_bytes());
+    ping.extend_from_slice(&op::SYS_PING.0.to_le_bytes());
+    ping.extend_from_slice(&0u16.to_le_bytes());
+
+    assert!(matches!(
+        ctrl.remote
+            .auth_send_raw(&ping, crate::raw::RawEndpoints::Both),
+        Err(SendError::InvalidFrame)
+    ));
+    ctrl.remote.auth_sign_for(driver, true);
+    let _ = ctrl
+        .remote
+        .auth_send_raw(&ping, crate::raw::RawEndpoints::Both);
+    let relayed = ctrl.tap.frames();
+    assert_eq!(relayed.len(), 1);
+    assert_eq!(Signed::parse(&relayed[0]).map(|s| s.sender()), Some(driver));
+
+    // Unknown session: the member challenges the driver's uid.
+    member.hear(&ctrl);
+    let challenge = member.tap.frames();
+    assert_eq!(auth_op_of(&challenge[0]), Some((auth_op::CHALLENGE, false)));
+    assert_eq!(&challenge[0][24 + 4..24 + 20], driver.as_bytes());
+    assert_eq!(member.remote.auth_last_verified(driver), None);
+
+    // The controller answers for the driver, under its uid.
+    ctrl.hear(&member);
+    let response = ctrl.tap.frames();
+    assert_eq!(auth_op_of(&response[0]), Some((auth_op::RESPONSE, true)));
+    assert_eq!(&response[0][4..20], driver.as_bytes());
+    member.hear(&ctrl);
+    assert!(member.remote.auth_last_verified(driver).is_some());
+}
