@@ -56,6 +56,8 @@ pub struct AuthStatus {
     pub key_controller: bool,
     /// Every keyed peer, this client and the controller included.
     pub peers: Vec<AuthPeer>,
+    /// How many received frames verified since this client started.
+    pub verified_frames: u64,
 }
 
 impl Shared {
@@ -127,6 +129,7 @@ impl Remote {
                 .iter()
                 .map(|(uid, public)| AuthPeer::new(*uid, *public))
                 .collect(),
+            verified_frames: e.verified_frames(),
         })
     }
 

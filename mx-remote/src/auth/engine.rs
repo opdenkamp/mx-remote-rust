@@ -146,6 +146,7 @@ pub(crate) struct Engine {
     stale_reported: HashMap<DeviceUid, Instant>,
     plain: HashMap<DeviceUid, PlainCount>,
     events: Vec<AuthEvent>,
+    verified_frames: u64,
 }
 
 impl core::fmt::Debug for Engine {
@@ -205,6 +206,7 @@ impl Engine {
             stale_reported: HashMap::new(),
             plain: HashMap::new(),
             events: Vec::new(),
+            verified_frames: 0,
         };
         e.session = e.fresh_session();
         e.adopt(rec);
@@ -412,7 +414,13 @@ impl Engine {
         }
     }
 
+    /// How many received frames verified since this client started.
+    pub(crate) fn verified_frames(&self) -> u64 {
+        self.verified_frames
+    }
+
     fn heard_verified(&mut self, sender: DeviceUid, now: Instant) {
+        self.verified_frames += 1;
         self.last_verified.insert(sender, now);
         if self.rec.pin.is_some_and(|p| p.uid == sender) {
             self.pinned_heard = Some(now);

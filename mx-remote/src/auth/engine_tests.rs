@@ -516,8 +516,10 @@ fn an_unknown_session_is_challenged_then_learnt() {
     assert_eq!(m.receive(&response), Verdict::Drop);
     assert_eq!(m.sent(), vec![(0x01, None, CTRL)]);
 
+    assert_eq!(m.engine.verified_frames(), 1, "the RESPONSE");
     let v = m.receive(&c.signed(&ping(CTRL), &MESH_KEY));
     assert_eq!(passed(&v), Some((true, true)));
+    assert_eq!(m.engine.verified_frames(), 2);
     let Verdict::Pass { frame, .. } = v else {
         unreachable!()
     };

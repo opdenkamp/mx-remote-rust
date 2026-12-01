@@ -46,6 +46,10 @@ chacha20 = { version = "0.9.1", optional = true }
 chacha20poly1305 = { version = "0.10.1", optional = true }
 x25519-dalek = { version = "2.0.1", optional = true, default-features = false, features = ["static_secrets"] }
 
+[[example]]
+name = "auth_pair"
+required-features = ["auth"]
+
 [package.metadata.docs.rs]
 # The peer mode's API exists only with the proxy feature.
 all-features = true
