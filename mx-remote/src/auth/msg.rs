@@ -424,7 +424,6 @@ pub(crate) fn members(
     nonce: &Nonce24,
     pair_key: &Key,
 ) -> Vec<u8> {
-    debug_assert!(entries.len() <= MEMBERS_PER_PAGE);
     let len = MEMBERS_FIXED_LEN + MEMBER_ENTRY_LEN * entries.len();
     let mut p = common(auth_op::MEMBERS, target, len);
     p.push(page);

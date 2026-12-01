@@ -90,6 +90,8 @@ mod testing;
 mod types;
 mod wire;
 
+#[cfg(feature = "auth")]
+pub use auth::{AuthEvent, AuthMode, AuthStore, FileAuthStore};
 pub use event::{Event, EventHandler};
 pub use runtime::{BayInfo, Config, ControlError, DeviceInfo, DeviceTreeEntry, Remote};
 #[cfg(feature = "proxy")]

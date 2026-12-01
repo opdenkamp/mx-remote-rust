@@ -9,9 +9,16 @@
 //! signed frame, and the payloads of opcode 0x5A.
 
 pub(crate) mod crypto;
+pub(crate) mod engine;
 pub(crate) mod frame;
 pub(crate) mod msg;
 pub(crate) mod replay;
+pub(crate) mod store;
 
+pub use engine::AuthEvent;
+pub use store::{AuthMode, AuthStore, FileAuthStore};
+
+#[cfg(test)]
+mod engine_tests;
 #[cfg(test)]
 mod vectors;

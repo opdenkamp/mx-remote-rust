@@ -1,0 +1,864 @@
+// Author: Lars Op den Kamp (lars@opdenkamp-it.nl)
+// Copyright (c) 2026 Op den Kamp IT Solutions
+
+//! Frame authentication as one unit runs it: what it takes, what it signs,
+//! and the member side of key management.
+//!
+//! Time and randomness come in from the caller, so every rule here runs in a
+//! test without a socket or a clock.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use super::crypto::{EpochKeys, KeyPair, Public};
+use super::frame::{sign, Signed, STAMP_MASK};
+use super::msg::{self, auth_op, AuthMsg, ChallengeNonce, AUTH_OPCODE, MEMBERS_PER_PAGE};
+use super::replay::{Precheck, Replay, ResponseLimit, Unknown};
+use super::store::{AuthMode, AuthStore, Epoch, Pin, Record};
+use crate::wire::{DeviceUid, HEADER_LEN, MAGIC};
+
+const OP_HELLO: u16 = 0x00;
+const OP_DISCOVER: u16 = 0x01;
+const OP_MESH_OPERATION: u16 = 0x3B;
+
+/// How long a keyed member may go without a verified frame before its plain
+/// hello is taken again, for presence only.
+pub(crate) const PRESENCE_AFTER: Duration = Duration::from_secs(60);
+
+/// How long the pinned controller must be silent before a member takes a
+/// SUCCESSION.
+pub(crate) const SUCCESSION_AFTER: Duration = Duration::from_secs(600);
+
+/// How often a keyed peer heard on a dropped key id is reported.
+const STALE_EPOCH_EVERY: Duration = Duration::from_secs(60);
+
+const HOUR: Duration = Duration::from_secs(3600);
+
+/// The shortest 0x3B payload that is a mesh operation.
+const MESH_OPERATION_LEN: usize = 40;
+const MESH_REGISTER: u8 = 0;
+const MESH_UNREGISTER: u8 = 1;
+const MESH_REPLACE: u8 = 2;
+const MESH_PROMOTE: u8 = 5;
+
+/// Something frame authentication tells the application.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum AuthEvent {
+    /// The pinned controller, the epoch keys, the mode or the member list
+    /// changed.
+    Changed,
+    /// A verified KEY_ACK addressed to this client.
+    KeyAck {
+        /// The peer that acked.
+        from: DeviceUid,
+        /// The epoch it names.
+        epoch: u32,
+        /// The seq of the KEY, HANDOVER or SUCCESSION it answers, or the last
+        /// page's seq of a MEMBERS batch.
+        seq: u32,
+    },
+    /// A PUBKEY addressed to this client, in answer to its PAIR.
+    Pubkey {
+        /// The unit pairing.
+        from: DeviceUid,
+        /// Its public key.
+        public: [u8; 32],
+    },
+    /// A keyed peer signed under a key id this client does not hold: it lost
+    /// or missed a rekey. Reported at most once a minute per peer.
+    StaleEpoch {
+        /// The peer.
+        peer: DeviceUid,
+    },
+}
+
+/// A frame the engine wants sent: a 0x5A op, or a directed discover.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Outbound {
+    pub(crate) opcode: u16,
+    pub(crate) payload: Vec<u8>,
+    /// The unit it is for: sent to it alone when it is known, else to every
+    /// unit.
+    pub(crate) to: DeviceUid,
+}
+
+/// What to do with a received datagram.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Verdict {
+    Drop,
+    /// Handle this frame, which is the datagram as it would have arrived
+    /// unsigned.
+    Pass {
+        frame: Vec<u8>,
+        /// Its tag verified under a key this unit holds.
+        verified: bool,
+        /// It may act as management or as the mesh controller.
+        authority: bool,
+    },
+}
+
+#[derive(Debug, Default)]
+struct MembersBatch {
+    first: u32,
+    pages: u8,
+    got: Vec<Option<Vec<(DeviceUid, Public)>>>,
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+struct PlainCount {
+    hour: u64,
+    this: u32,
+    last: u32,
+}
+
+/// Fills a buffer with random bytes.
+pub(crate) type Random = fn(&mut [u8]);
+
+pub(crate) fn os_random(buf: &mut [u8]) {
+    getrandom::getrandom(buf).expect("the OS entropy source");
+}
+
+/// One unit's frame authentication.
+pub(crate) struct Engine {
+    store: Arc<dyn AuthStore>,
+    me: DeviceUid,
+    rec: Record,
+    keys: Option<KeyPair>,
+    current: Option<EpochKeys>,
+    next: Option<EpochKeys>,
+    replay: Replay,
+    responses: ResponseLimit,
+    session: u32,
+    counter: u32,
+    random: Random,
+    started: Instant,
+    /// The controller a management application was told to pair with.
+    expect_pairing: Option<DeviceUid>,
+    /// The controller whose PAIR this unit answered, while nothing is pinned.
+    pair_asked_by: Option<DeviceUid>,
+    members_rx: Option<MembersBatch>,
+    /// The controller a HANDOVER moved the pin away from, and its seq.
+    handed_over_from: Option<(DeviceUid, u32)>,
+    last_verified: HashMap<DeviceUid, Instant>,
+    pinned_heard: Option<Instant>,
+    stale_reported: HashMap<DeviceUid, Instant>,
+    plain: HashMap<DeviceUid, PlainCount>,
+    events: Vec<AuthEvent>,
+}
+
+impl core::fmt::Debug for Engine {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Engine")
+            .field("me", &self.me)
+            .field("mode", &self.rec.mode)
+            .field("epoch", &self.epoch())
+            .finish_non_exhaustive()
+    }
+}
+
+fn u16_at(b: &[u8], at: usize) -> Option<u16> {
+    Some(u16::from_le_bytes([*b.get(at)?, *b.get(at + 1)?]))
+}
+
+fn sender_of(frame: &[u8]) -> DeviceUid {
+    let mut uid = [0u8; 16];
+    uid.copy_from_slice(&frame[4..20]);
+    DeviceUid::from_array(uid)
+}
+
+impl Engine {
+    /// Loads the record `store` holds. A record that cannot be read is
+    /// treated as none: the unit starts unpaired and signs nothing.
+    pub(crate) fn new(
+        store: Arc<dyn AuthStore>,
+        me: DeviceUid,
+        random: Random,
+        now: Instant,
+    ) -> Self {
+        let rec = store
+            .load()
+            .ok()
+            .flatten()
+            .and_then(|b| Record::decode(&b))
+            .unwrap_or_default();
+        let mut e = Self {
+            store,
+            me,
+            rec: Record::default(),
+            keys: None,
+            current: None,
+            next: None,
+            replay: Replay::default(),
+            responses: ResponseLimit::default(),
+            session: 0,
+            counter: 0,
+            random,
+            started: now,
+            expect_pairing: None,
+            pair_asked_by: None,
+            members_rx: None,
+            handed_over_from: None,
+            last_verified: HashMap::new(),
+            pinned_heard: None,
+            stale_reported: HashMap::new(),
+            plain: HashMap::new(),
+            events: Vec::new(),
+        };
+        e.session = e.fresh_session();
+        e.adopt(rec);
+        e
+    }
+
+    fn fresh_session(&self) -> u32 {
+        let mut b = [0u8; 4];
+        loop {
+            (self.random)(&mut b);
+            let s = u32::from_le_bytes(b);
+            if s != 0 {
+                return s;
+            }
+        }
+    }
+
+    /// Makes `rec` the state, deriving the keys it implies.
+    fn adopt(&mut self, rec: Record) {
+        self.keys = rec.secret.map(KeyPair::from_secret);
+        self.current = rec.current.map(|e| EpochKeys::derive(&e.key));
+        self.next = rec.next.map(|e| EpochKeys::derive(&e.key));
+        self.rec = rec;
+    }
+
+    fn persist(&mut self) {
+        let _ = self.store.save(&self.rec.encode());
+        self.events.push(AuthEvent::Changed);
+    }
+
+    pub(crate) fn take_events(&mut self) -> Vec<AuthEvent> {
+        core::mem::take(&mut self.events)
+    }
+
+    pub(crate) fn mode(&self) -> AuthMode {
+        self.rec.mode
+    }
+
+    /// The current epoch, or 0 while no key is held.
+    pub(crate) fn epoch(&self) -> u32 {
+        self.rec.current.map_or(0, |e| e.number)
+    }
+
+    pub(crate) fn record(&self) -> &Record {
+        &self.rec
+    }
+
+    pub(crate) fn public(&self) -> Option<&Public> {
+        self.keys.as_ref().map(KeyPair::public)
+    }
+
+    /// This unit's key pair, made now if it has none.
+    pub(crate) fn key_pair(&mut self) -> KeyPair {
+        if let Some(k) = &self.keys {
+            return k.clone();
+        }
+        let mut secret = [0u8; 32];
+        (self.random)(&mut secret);
+        self.rec.secret = Some(secret);
+        let k = KeyPair::from_secret(secret);
+        self.keys = Some(k.clone());
+        self.persist();
+        k
+    }
+
+    fn is_member(&self, uid: DeviceUid) -> bool {
+        uid != self.me && self.rec.members.iter().any(|(u, _)| *u == uid)
+    }
+
+    fn member_public(&self, uid: DeviceUid) -> Option<Public> {
+        self.rec
+            .members
+            .iter()
+            .find(|(u, _)| *u == uid)
+            .map(|(_, p)| *p)
+    }
+
+    fn keys_for(&self, key_id: u32) -> Option<&EpochKeys> {
+        [&self.current, &self.next]
+            .into_iter()
+            .flatten()
+            .find(|k| k.key_id == key_id)
+    }
+
+    fn signing(&self) -> bool {
+        self.current.is_some() && self.rec.mode != AuthMode::Off
+    }
+
+    pub(crate) fn expect_pairing(&mut self, controller: Option<DeviceUid>) {
+        self.expect_pairing = controller;
+    }
+
+    /// Deletes the key pair, the keys, the pin and the member list.
+    pub(crate) fn forget(&mut self) {
+        let _ = self.store.clear();
+        self.adopt(Record::default());
+        self.replay.clear();
+        self.pair_asked_by = None;
+        self.members_rx = None;
+        self.handed_over_from = None;
+        self.events.push(AuthEvent::Changed);
+    }
+
+    /// Replaces the whole record: for the controller of the keys, which sets
+    /// its own state.
+    pub(crate) fn set_record(&mut self, rec: Record) {
+        self.adopt(rec);
+        self.persist();
+    }
+
+    // ---- receive -------------------------------------------------------
+
+    /// Applies rules 1-9 to a received datagram. `ceiling` is the newest stamp
+    /// this unit takes.
+    pub(crate) fn inbound(
+        &mut self,
+        data: &[u8],
+        ceiling: u16,
+        now: Instant,
+        out: &mut Vec<Outbound>,
+    ) -> Verdict {
+        if data.len() < HEADER_LEN || data[..2] != MAGIC {
+            return Verdict::Drop;
+        }
+        let protocol = u16_at(data, 2).unwrap_or(0);
+        if protocol & !STAMP_MASK == 0 {
+            return self.plain(data.to_vec(), now);
+        }
+        let stamp = protocol & STAMP_MASK;
+        let Some(signed) = Signed::parse(data) else {
+            return Verdict::Drop;
+        };
+        if stamp > ceiling || stamp == 2 || signed.sender() == self.me {
+            return Verdict::Drop;
+        }
+        let sender = signed.sender();
+        let Some(keys) = self.keys_for(signed.key_id()).cloned() else {
+            if self.is_member(sender) {
+                self.report_stale(sender, now);
+            }
+            return match signed.strip_unsealed() {
+                Some(frame) => self.plain(frame, now),
+                None => Verdict::Drop,
+            };
+        };
+        let (session, counter) = (signed.session(), signed.counter());
+        match self
+            .replay
+            .precheck(sender, session, counter, signed.tag(), now)
+        {
+            Precheck::Copy => self.verified(sender, signed.strip(&keys), now),
+            Precheck::Replay => Verdict::Drop,
+            Precheck::Verify => {
+                if !signed.verify(&keys) {
+                    return Verdict::Drop;
+                }
+                self.replay.accept(sender, counter, signed.tag(), now);
+                self.verified(sender, signed.strip(&keys), now)
+            }
+            Precheck::Unknown => {
+                if !signed.verify(&keys) {
+                    return Verdict::Drop;
+                }
+                let frame = signed.strip(&keys);
+                let response = self.response_nonce(&frame);
+                let random = self.random;
+                let fresh = || {
+                    let mut n = [0u8; 16];
+                    random(&mut n);
+                    n
+                };
+                match self
+                    .replay
+                    .unknown(sender, session, counter, response.as_ref(), now, fresh)
+                {
+                    Unknown::Learnt => {
+                        self.heard_verified(sender, now);
+                        out.push(Outbound {
+                            opcode: OP_DISCOVER,
+                            payload: sender.as_bytes().to_vec(),
+                            to: sender,
+                        });
+                    }
+                    Unknown::Challenge(nonce) => out.push(Outbound {
+                        opcode: AUTH_OPCODE,
+                        payload: msg::challenge(auth_op::CHALLENGE, sender, &nonce),
+                        to: sender,
+                    }),
+                    Unknown::Dropped => {}
+                }
+                Verdict::Drop
+            }
+        }
+    }
+
+    /// The nonce of a RESPONSE addressed to this unit.
+    fn response_nonce(&self, frame: &[u8]) -> Option<ChallengeNonce> {
+        if u16_at(frame, 20)? != AUTH_OPCODE {
+            return None;
+        }
+        match AuthMsg::parse(frame.get(HEADER_LEN..)?)? {
+            AuthMsg::Response { target, nonce } if target == self.me => Some(nonce),
+            _ => None,
+        }
+    }
+
+    fn heard_verified(&mut self, sender: DeviceUid, now: Instant) {
+        self.last_verified.insert(sender, now);
+        if self.rec.pin.is_some_and(|p| p.uid == sender) {
+            self.pinned_heard = Some(now);
+        }
+    }
+
+    fn verified(&mut self, sender: DeviceUid, frame: Vec<u8>, now: Instant) -> Verdict {
+        self.heard_verified(sender, now);
+        Verdict::Pass {
+            frame,
+            verified: true,
+            authority: true,
+        }
+    }
+
+    fn report_stale(&mut self, peer: DeviceUid, now: Instant) {
+        let due = self.stale_reported.get(&peer).map_or(true, |t| {
+            now.saturating_duration_since(*t) >= STALE_EPOCH_EVERY
+        });
+        if due {
+            self.stale_reported.insert(peer, now);
+            self.events.push(AuthEvent::StaleEpoch { peer });
+        }
+    }
+
+    /// Rules 7-9, for a frame that carries no tag this unit verified.
+    fn plain(&mut self, frame: Vec<u8>, now: Instant) -> Verdict {
+        let pass = |authority| Verdict::Pass {
+            frame: Vec::new(),
+            verified: false,
+            authority,
+        };
+        let sender = sender_of(&frame);
+        if self.rec.pin.is_some_and(|p| p.uid == sender) && self.rec.mode == AuthMode::Off {
+            self.pinned_heard = Some(now);
+        }
+        let verdict = if self.current.is_none() || self.rec.mode == AuthMode::Off {
+            pass(true)
+        } else if self.is_member(sender) {
+            self.plain_from_member(&frame, sender, now)
+        } else if self.changes_my_membership(&frame) {
+            Verdict::Drop
+        } else {
+            pass(self.rec.mode == AuthMode::Signing)
+        };
+        match verdict {
+            Verdict::Pass {
+                verified,
+                authority,
+                ..
+            } => Verdict::Pass {
+                frame,
+                verified,
+                authority,
+            },
+            Verdict::Drop => Verdict::Drop,
+        }
+    }
+
+    fn quiet_since(&self, sender: DeviceUid, now: Instant) -> Duration {
+        let last = self
+            .last_verified
+            .get(&sender)
+            .copied()
+            .unwrap_or(self.started);
+        now.saturating_duration_since(last)
+    }
+
+    fn plain_from_member(&mut self, frame: &[u8], sender: DeviceUid, now: Instant) -> Verdict {
+        let opcode = u16_at(frame, 20).unwrap_or(u16::MAX);
+        let quiet = self.quiet_since(sender, now) >= PRESENCE_AFTER;
+        if opcode != OP_HELLO && quiet {
+            self.count_plain(sender, now);
+        }
+        let key_management = opcode == AUTH_OPCODE
+            && matches!(
+                frame.get(HEADER_LEN).copied(),
+                Some(
+                    auth_op::CHALLENGE
+                        | auth_op::PUBKEY
+                        | auth_op::KEY
+                        | auth_op::MEMBERS
+                        | auth_op::HANDOVER
+                        | auth_op::PAIR
+                        | auth_op::SUCCESSION
+                )
+            );
+        if key_management || (opcode == OP_HELLO && quiet) {
+            Verdict::Pass {
+                frame: Vec::new(),
+                verified: false,
+                authority: false,
+            }
+        } else {
+            Verdict::Drop
+        }
+    }
+
+    fn count_plain(&mut self, sender: DeviceUid, now: Instant) {
+        let hour = now.saturating_duration_since(self.started).as_secs() / HOUR.as_secs();
+        let c = self.plain.entry(sender).or_default();
+        if c.hour != hour {
+            c.last = if c.hour + 1 == hour { c.this } else { 0 };
+            c.this = 0;
+            c.hour = hour;
+        }
+        c.this = c.this.saturating_add(1);
+    }
+
+    /// The plain frames a keyed peer sent while it had sent no verified frame
+    /// for a minute: this hour and the hour before.
+    pub(crate) fn plain_frames(&self, peer: DeviceUid, now: Instant) -> (u32, u32) {
+        let hour = now.saturating_duration_since(self.started).as_secs() / HOUR.as_secs();
+        match self.plain.get(&peer) {
+            Some(c) if c.hour == hour => (c.this, c.last),
+            Some(c) if c.hour + 1 == hour => (0, c.this),
+            _ => (0, 0),
+        }
+    }
+
+    /// Rule 8: a plain mesh operation that would change this unit's membership
+    /// or controller.
+    fn changes_my_membership(&self, frame: &[u8]) -> bool {
+        if u16_at(frame, 20) != Some(OP_MESH_OPERATION) {
+            return false;
+        }
+        let p = &frame[HEADER_LEN.min(frame.len())..];
+        if p.len() < MESH_OPERATION_LEN {
+            return false;
+        }
+        let target = &p[4..20];
+        match p[0] {
+            MESH_REGISTER | MESH_UNREGISTER => target == self.me.as_bytes(),
+            MESH_REPLACE | MESH_PROMOTE => true,
+            _ => false,
+        }
+    }
+
+    // ---- send ----------------------------------------------------------
+
+    /// The datagrams to write for `frame`, an unsigned frame this unit built.
+    /// `direct_to` is the one unit it goes to alone, if any.
+    pub(crate) fn outbound(
+        &mut self,
+        frame: Vec<u8>,
+        direct_to: Option<DeviceUid>,
+    ) -> Vec<Vec<u8>> {
+        let opcode = u16_at(&frame, 20).unwrap_or(u16::MAX);
+        let op = frame.get(HEADER_LEN).copied();
+        let always_signed =
+            opcode == AUTH_OPCODE && matches!(op, Some(auth_op::RESPONSE | auth_op::KEY_ACK));
+        let never_signed = opcode == AUTH_OPCODE && !always_signed;
+        if self.current.is_none() || never_signed {
+            return vec![frame];
+        }
+        if always_signed {
+            return vec![self.sign(&frame)];
+        }
+        if !self.signing() || direct_to.is_some_and(|u| !self.is_member(u)) {
+            return vec![frame];
+        }
+        let signed = self.sign(&frame);
+        if opcode == OP_HELLO {
+            vec![signed, frame]
+        } else {
+            vec![signed]
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_counter(&mut self, counter: u32) {
+        self.counter = counter;
+    }
+
+    fn sign(&mut self, frame: &[u8]) -> Vec<u8> {
+        if self.counter == u32::MAX {
+            self.session = self.fresh_session();
+            self.counter = 0;
+        }
+        self.counter += 1;
+        let keys = self.current.as_ref().expect("signing needs a current key");
+        sign(frame, keys, self.session, self.counter, false)
+    }
+
+    // ---- key management, member side ------------------------------------
+
+    /// Handles a 0x5A frame from a sender whose hello this unit has.
+    /// `frame` is the frame as handed on: unsigned, flags cleared.
+    /// `mesh_controller` is the unit this one stores as its mesh controller.
+    pub(crate) fn on_auth(
+        &mut self,
+        frame: &[u8],
+        verified: bool,
+        mesh_controller: DeviceUid,
+        now: Instant,
+        out: &mut Vec<Outbound>,
+    ) {
+        let Some(m) = frame.get(HEADER_LEN..).and_then(AuthMsg::parse) else {
+            return;
+        };
+        let target = m.target();
+        if !(target.is_zero() || target == self.me) {
+            return;
+        }
+        let sender = sender_of(frame);
+        let header = &frame[..HEADER_LEN];
+        match m {
+            AuthMsg::Challenge { nonce, .. } => {
+                if self.current.is_some() && self.responses.allow(sender, now) {
+                    out.push(Outbound {
+                        opcode: AUTH_OPCODE,
+                        payload: msg::challenge(auth_op::RESPONSE, sender, &nonce),
+                        to: sender,
+                    });
+                }
+            }
+            AuthMsg::Pair { .. } => {
+                let asked = sender == mesh_controller || Some(sender) == self.expect_pairing;
+                if self.rec.pin.is_none() && asked {
+                    let public = *self.key_pair().public();
+                    self.pair_asked_by = Some(sender);
+                    out.push(Outbound {
+                        opcode: AUTH_OPCODE,
+                        payload: msg::pubkey(sender, &public),
+                        to: sender,
+                    });
+                }
+            }
+            AuthMsg::Key(k) => self.take_key(sender, header, &k, out),
+            AuthMsg::Members(p) => self.take_members(sender, header, &p, out),
+            AuthMsg::Handover(h) => self.take_handover(sender, header, &h, out),
+            AuthMsg::Succession(s) => self.take_succession(sender, header, &s, now, out),
+            AuthMsg::KeyAck { epoch, seq, .. } if verified => {
+                self.events.push(AuthEvent::KeyAck {
+                    from: sender,
+                    epoch,
+                    seq,
+                });
+            }
+            AuthMsg::Pubkey { public, .. } => {
+                self.events.push(AuthEvent::Pubkey {
+                    from: sender,
+                    public,
+                });
+            }
+            AuthMsg::KeyAck { .. } | AuthMsg::Response { .. } => {}
+        }
+    }
+
+    fn ack(&self, to: DeviceUid, epoch: u32, seq: u32, out: &mut Vec<Outbound>) {
+        out.push(Outbound {
+            opcode: AUTH_OPCODE,
+            payload: msg::key_ack(to, epoch, seq),
+            to,
+        });
+    }
+
+    fn take_key(
+        &mut self,
+        sender: DeviceUid,
+        header: &[u8],
+        k: &msg::LockedKey,
+        out: &mut Vec<Outbound>,
+    ) {
+        let Some(mode) = AuthMode::from_wire(k.mode) else {
+            return;
+        };
+        let pair_key = match self.rec.pin {
+            Some(pin) if pin.uid == sender && pin.public == k.controller_public => pin.pair_key,
+            Some(_) => return,
+            None if self.pair_asked_by == Some(sender) => {
+                let me = self.me;
+                let keys = self.key_pair();
+                match keys.pair_key(sender, &k.controller_public, me, keys.public()) {
+                    Some(pk) => pk,
+                    None => return,
+                }
+            }
+            None => return,
+        };
+        let Some(mesh_key) = k.unlock(header, &pair_key) else {
+            return;
+        };
+        if self.rec.pin.is_some() {
+            if k.seq < self.rec.last_key_seq {
+                return;
+            }
+            if k.seq == self.rec.last_key_seq {
+                self.ack(sender, k.epoch, k.seq, out);
+                return;
+            }
+        }
+        let mut rec = self.rec.clone();
+        rec.pin = Some(Pin {
+            uid: sender,
+            public: k.controller_public,
+            pair_key,
+        });
+        rec.mode = mode;
+        rec.last_key_seq = k.seq;
+        let epoch = Epoch {
+            number: k.epoch,
+            key: mesh_key,
+        };
+        let current = rec.current.map_or(0, |e| e.number);
+        if k.epoch == current && current != 0 {
+            rec.current = Some(epoch);
+        } else if k.epoch > current {
+            if k.activate() {
+                rec.current = Some(epoch);
+                rec.next = None;
+            } else {
+                rec.next = Some(epoch);
+            }
+        }
+        self.pair_asked_by = None;
+        self.adopt(rec);
+        self.persist();
+        self.ack(sender, k.epoch, k.seq, out);
+    }
+
+    fn take_members(
+        &mut self,
+        sender: DeviceUid,
+        header: &[u8],
+        p: &msg::LockedMembers,
+        out: &mut Vec<Outbound>,
+    ) {
+        let Some(pin) = self.rec.pin.filter(|pin| pin.uid == sender) else {
+            return;
+        };
+        if p.pages == 0 || p.page >= p.pages || usize::from(p.count) > MEMBERS_PER_PAGE {
+            return;
+        }
+        let Some(entries) = p.unlock(header, &pin.pair_key) else {
+            return;
+        };
+        let first = p.seq.wrapping_sub(u32::from(p.page));
+        let last = first.wrapping_add(u32::from(p.pages) - 1);
+        if last <= self.rec.last_members_seq {
+            if last == self.rec.last_members_seq {
+                self.ack(sender, self.epoch(), last, out);
+            }
+            return;
+        }
+        let batch = match &mut self.members_rx {
+            Some(b) if b.first == first && b.pages == p.pages => b,
+            slot => slot.insert(MembersBatch {
+                first,
+                pages: p.pages,
+                got: vec![None; usize::from(p.pages)],
+            }),
+        };
+        batch.got[usize::from(p.page)] = Some(entries);
+        if batch.got.iter().any(Option::is_none) {
+            return;
+        }
+        let members = batch.got.iter().flatten().flatten().copied().collect();
+        self.members_rx = None;
+        self.rec.members = members;
+        self.rec.last_members_seq = last;
+        self.persist();
+        self.ack(sender, self.epoch(), last, out);
+    }
+
+    fn take_handover(
+        &mut self,
+        sender: DeviceUid,
+        header: &[u8],
+        h: &msg::LockedHandover,
+        out: &mut Vec<Outbound>,
+    ) {
+        if self.handed_over_from == Some((sender, h.seq))
+            && self.rec.pin.is_some_and(|p| p.uid == h.controller)
+        {
+            self.ack(sender, self.epoch(), h.seq, out);
+            return;
+        }
+        let Some(pin) = self.rec.pin.filter(|pin| pin.uid == sender) else {
+            return;
+        };
+        if !h.verify(header, &pin.pair_key)
+            || h.seq <= self.rec.last_key_seq
+            || self.member_public(h.controller) != Some(h.controller_public)
+        {
+            return;
+        }
+        let me = self.me;
+        let keys = self.key_pair();
+        let pair_key = if h.controller == me {
+            [0u8; 32]
+        } else {
+            match keys.pair_key(h.controller, &h.controller_public, me, keys.public()) {
+                Some(pk) => pk,
+                None => return,
+            }
+        };
+        self.rec.pin = Some(Pin {
+            uid: h.controller,
+            public: h.controller_public,
+            pair_key,
+        });
+        self.rec.last_key_seq = h.seq;
+        self.handed_over_from = Some((sender, h.seq));
+        self.persist();
+        self.ack(sender, self.epoch(), h.seq, out);
+    }
+
+    fn take_succession(
+        &mut self,
+        sender: DeviceUid,
+        header: &[u8],
+        s: &msg::LockedSuccession,
+        now: Instant,
+        out: &mut Vec<Outbound>,
+    ) {
+        let Some(pin) = self.rec.pin else {
+            return;
+        };
+        let quiet = self
+            .pinned_heard
+            .map_or(now.saturating_duration_since(self.started), |t| {
+                now.saturating_duration_since(t)
+            });
+        if pin.uid == self.me
+            || quiet < SUCCESSION_AFTER
+            || self.member_public(sender) != Some(s.controller_public)
+            || s.seq <= self.rec.last_key_seq
+        {
+            return;
+        }
+        let me = self.me;
+        let keys = self.key_pair();
+        let Some(pair_key) = keys.pair_key(sender, &s.controller_public, me, keys.public()) else {
+            return;
+        };
+        if !s.verify(header, &pair_key) {
+            return;
+        }
+        self.rec.pin = Some(Pin {
+            uid: sender,
+            public: s.controller_public,
+            pair_key,
+        });
+        self.rec.last_key_seq = s.seq;
+        self.pinned_heard = Some(now);
+        self.persist();
+        self.ack(sender, self.epoch(), s.seq, out);
+    }
+}
