@@ -457,7 +457,17 @@ impl Engine {
                     }),
                     Unknown::Dropped => {}
                 }
-                Verdict::Drop
+                // While its session is being learnt, a hello that
+                // verifies makes its sender known, and carries nothing else.
+                if u16_at(&frame, 20) == Some(OP_HELLO) {
+                    Verdict::Pass {
+                        frame,
+                        verified: false,
+                        authority: false,
+                    }
+                } else {
+                    Verdict::Drop
+                }
             }
         }
     }

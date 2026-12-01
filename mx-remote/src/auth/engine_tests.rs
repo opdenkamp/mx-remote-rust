@@ -526,6 +526,38 @@ fn an_unknown_session_is_challenged_then_learnt() {
     assert_eq!(frame, ping(CTRL));
 }
 
+/// A hello that verifies under a session still being learnt makes its sender
+/// known at once, unverified and without authority; nothing else passes.
+#[test]
+fn a_hello_from_an_unknown_session_passes_for_presence() {
+    let mut c = Controller::new();
+    let mut m = Member::paired(&mut c, AuthMode::Enforced);
+    let v = m.receive(&c.signed(&hello(CTRL), &MESH_KEY));
+    assert_eq!(passed(&v), Some((false, false)));
+    let Verdict::Pass { frame, .. } = v else {
+        unreachable!()
+    };
+    assert_eq!(frame, hello(CTRL));
+    let sent = m.sent();
+    assert!(
+        matches!(sent[..], [(_, Some(AuthMsg::Challenge { .. }), CTRL)]),
+        "{sent:?}"
+    );
+    assert_eq!(m.engine.verified_frames(), 0);
+
+    // While the challenge stands: another hello passes, a ping does not.
+    let again = m.receive(&c.signed(&hello(CTRL), &MESH_KEY));
+    assert_eq!(passed(&again), Some((false, false)));
+    assert_eq!(m.receive(&c.signed(&ping(CTRL), &MESH_KEY)), Verdict::Drop);
+    assert_eq!(m.sent(), vec![]);
+
+    // A hello whose tag fails is dropped.
+    let mut bad = c.signed(&hello(CTRL), &MESH_KEY);
+    let last = bad.len() - 1;
+    bad[last] ^= 1;
+    assert_eq!(m.receive(&bad), Verdict::Drop);
+}
+
 /// A tag that does not verify is dropped and answered with nothing.
 #[test]
 fn a_bad_tag_is_dropped_silently() {
