@@ -136,10 +136,6 @@ impl KeyPair {
         Self { secret, public }
     }
 
-    pub(crate) fn secret(&self) -> [u8; 32] {
-        self.secret.to_bytes()
-    }
-
     pub(crate) fn public(&self) -> &Public {
         &self.public
     }

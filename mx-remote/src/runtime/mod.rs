@@ -4,6 +4,8 @@
 //! The running client: the socket, the two threads that drive it, and the
 //! read surface over what they discover.
 
+#[cfg(feature = "auth")]
+mod auth;
 mod control;
 mod controller;
 mod info;
@@ -16,6 +18,8 @@ mod proxy;
 mod relay;
 mod schedule;
 
+#[cfg(all(test, feature = "auth"))]
+mod auth_tests;
 #[cfg(test)]
 mod control_tests;
 #[cfg(test)]
@@ -43,9 +47,11 @@ use crate::types::*;
 use crate::wire::{
     build_controller_hello, build_hello, op, Addressee, Announcer, BayUid, Capture, Conn,
     DeviceFeature, DeviceUid, FirmwareType, Opcode, Path, Reach, SendError, Tx, V2ipFpgaFeature,
-    MULTICAST_IP, MULTICAST_PORT, PROTOCOL_VERSION, VERSION,
+    MULTICAST_IP, MULTICAST_PORT, VERSION,
 };
 
+#[cfg(feature = "auth")]
+pub use auth::{AuthFrame, AuthPeer, AuthResend, AuthStatus, KeyControllerState};
 pub use control::ControlError;
 pub use info::{BayInfo, DeviceInfo, DeviceTreeEntry};
 use osd::OsdSender;
@@ -333,6 +339,19 @@ pub struct Config {
     /// messages pass.
     #[cfg(feature = "proxy")]
     pub proxy: Option<ProxyConfig>,
+    /// Run frame authentication, keeping its record in this store.
+    ///
+    /// This client then announces the protocol version that pairs, answers
+    /// a PAIR from the mesh controller it follows
+    /// ([`Remote::set_mesh_controller`]) or from the controller
+    /// [`Remote::auth_expect_pairing`] names, takes the mesh keys the
+    /// controller of the keys sends it, and signs and checks frames as the
+    /// mesh's mode says. [`EventHandler::on_auth`] reports what changes.
+    ///
+    /// While frames are authenticated, a payload is at most 1420 bytes.
+    /// [`Remote::new`] refuses it beside [`Config::proxy`].
+    #[cfg(feature = "auth")]
+    pub auth: Option<Arc<dyn crate::AuthStore>>,
 }
 
 impl Default for Config {
@@ -358,6 +377,8 @@ impl Default for Config {
             announce_interfaces: Vec::new(),
             #[cfg(feature = "proxy")]
             proxy: None,
+            #[cfg(feature = "auth")]
+            auth: None,
         }
     }
 }
@@ -412,6 +433,9 @@ struct Shared {
     /// The proxy side while running in peer mode.
     #[cfg(feature = "proxy")]
     peer: Mutex<Option<Arc<proxy::Peer>>>,
+    /// Frame authentication, when this client runs it.
+    #[cfg(feature = "auth")]
+    auth: Option<crate::auth::Shared>,
 }
 
 /// The network parameters the socket was opened with, so it can be reopened.
@@ -544,6 +568,31 @@ impl Remote {
         let through_proxy = false;
         let mut state = State::new(uid);
         state.announce_uid = config.announce_uid;
+        // Configured further only by frame authentication.
+        #[cfg_attr(not(feature = "auth"), allow(unused_mut))]
+        let mut tx = Tx::default();
+        #[cfg(feature = "auth")]
+        let auth = match config.auth {
+            Some(_) if through_proxy => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "peer mode does not authenticate frames",
+                ));
+            }
+            Some(store) => {
+                let engine = crate::auth::engine::Engine::new(
+                    store,
+                    uid,
+                    crate::auth::engine::os_random,
+                    Instant::now(),
+                );
+                let shared: crate::auth::Shared = Arc::new(Mutex::new(engine));
+                state.auth = Some(Arc::clone(&shared));
+                tx.set_auth(Some(Arc::clone(&shared)));
+                Some(shared)
+            }
+            None => None,
+        };
         let name = config.name.unwrap_or_else(|| DEFAULT_NAME.to_owned());
         let serial = config.serial.unwrap_or_else(|| CLIENT_SERIAL.to_owned());
         let version = config.version.unwrap_or_else(|| VERSION.to_owned());
@@ -564,7 +613,7 @@ impl Remote {
                 setup_completed: AtomicBool::new(false),
                 handler,
                 state: Mutex::new(state),
-                tx: Mutex::new(Tx::default()),
+                tx: Mutex::new(tx),
                 schedule: Mutex::new(Schedule::new()),
                 network: Mutex::new(Network {
                     target_ip: config.target_ip,
@@ -586,6 +635,8 @@ impl Remote {
                 proxy_config: config.proxy,
                 #[cfg(feature = "proxy")]
                 peer: Mutex::new(None),
+                #[cfg(feature = "auth")]
+                auth,
             }),
             workers: Mutex::new(Vec::new()),
         })
@@ -1268,6 +1319,15 @@ impl Shared {
             let mut state = lock(&self.state);
             let now = Instant::now();
             let events = process_frame_on(&mut state, data, Some(from), path, now);
+            #[cfg(feature = "auth")]
+            let auth_outbox = std::mem::take(&mut state.auth_outbox);
+            #[cfg(feature = "auth")]
+            {
+                drop(state);
+                self.send_auth_outbox(auth_outbox);
+                self.deliver_auth_events();
+                state = lock(&self.state);
+            }
             let fault_changed = self.judge_paths(&state, now);
             (
                 events,
@@ -1361,6 +1421,12 @@ impl Shared {
         }
     }
 
+    /// The protocol version this client's hello announces.
+    #[cfg(not(feature = "auth"))]
+    fn announced_protocol(&self) -> u16 {
+        crate::wire::PROTOCOL_VERSION
+    }
+
     /// Sends a frame, refusing one the addressee cannot decode.
     fn send(&self, to: &Addressee, opcode: Opcode, payload: &[u8]) -> Result<usize, SendError> {
         let both = self.broadcast_needed.load(Ordering::SeqCst);
@@ -1419,7 +1485,7 @@ impl Shared {
     /// ago or more, as a unit's does; otherwise as any other frame.
     fn announce(&self) {
         let payload = build_hello(
-            PROTOCOL_VERSION,
+            self.announced_protocol(),
             &self.name,
             &self.serial,
             &self.version,
@@ -1442,7 +1508,7 @@ impl Shared {
             *lock(&self.hello_on_broadcast) = Some(now);
         }
         let only_announced = build_hello(
-            PROTOCOL_VERSION,
+            self.announced_protocol(),
             &self.name,
             &self.serial,
             &self.version,
@@ -1688,6 +1754,10 @@ fn load_uid(path: Option<PathBuf>) -> io::Result<DeviceUid> {
 
 /// The protocol floor is checked against what the device says it can decode.
 impl crate::wire::ProtocolTarget for Device {
+    fn uid(&self) -> DeviceUid {
+        self.uid
+    }
+
     fn serial(&self) -> &str {
         Device::serial(self)
     }

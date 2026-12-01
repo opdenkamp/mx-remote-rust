@@ -277,7 +277,10 @@ fn settings_frame(
                 config,
             });
         }
-        _ if subject == state.uid && sender == state.mesh_controller => {
+        _ if subject == state.uid
+            && state.manages_this_client(sender)
+            && sender == state.mesh_controller =>
+        {
             ev.push(Event::MeshConfigSetRequested {
                 device: sender,
                 settings,

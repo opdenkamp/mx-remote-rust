@@ -16,6 +16,17 @@ pub(crate) mod replay;
 pub(crate) mod store;
 
 pub use engine::AuthEvent;
+
+/// The engine, shared by the receive path and the transmit path.
+pub(crate) type Shared = std::sync::Arc<std::sync::Mutex<engine::Engine>>;
+
+/// Locks the engine. A panic while it was held leaves nothing half-written
+/// that a later frame could trip over: every change it makes is one
+/// assignment of a record, so the lock is taken as it stands.
+pub(crate) fn lock(auth: &Shared) -> std::sync::MutexGuard<'_, engine::Engine> {
+    auth.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
 pub use store::{AuthMode, AuthStore, FileAuthStore};
 
 #[cfg(test)]

@@ -31,7 +31,7 @@ fn counting(buf: &mut [u8]) {
     }
 }
 
-#[derive(Default)]
+#[derive(Debug, Default)]
 struct MemStore(Mutex<Option<Vec<u8>>>);
 
 impl AuthStore for MemStore {

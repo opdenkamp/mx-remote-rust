@@ -129,6 +129,11 @@ macro_rules! events {
             /// session ends.
             #[cfg(feature = "proxy")]
             fn on_proxy_join_status(&self, status: crate::ProxyJoinStatus) {}
+
+            /// Something frame authentication reports
+            /// ([`Config::auth`](crate::Config::auth)).
+            #[cfg(feature = "auth")]
+            fn on_auth(&self, event: crate::AuthEvent) {}
         }
 
         impl Event {

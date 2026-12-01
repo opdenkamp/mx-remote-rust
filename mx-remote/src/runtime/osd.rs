@@ -202,7 +202,7 @@ impl OsdSender {
 impl Shared {
     /// A unit addressed alone, by the endpoint it is heard by, as a unit
     /// sends an overlay frame meant for one unit.
-    fn addressee(&self, unit: DeviceUid) -> Option<Addressee> {
+    pub(super) fn addressee(&self, unit: DeviceUid) -> Option<Addressee> {
         let now = Instant::now();
         self.read(|state| {
             state

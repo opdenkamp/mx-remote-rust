@@ -169,6 +169,9 @@ fn asked_settings(state: &State, sender: DeviceUid, seq: u16, target: DeviceUid)
 /// [`DeviceFeature::MANAGER`], or it is the controller units follow, or, while
 /// no unit has said whom it follows, it announces itself as one.
 fn is_management(state: &State, uid: DeviceUid) -> bool {
+    if state.authority_withheld {
+        return false;
+    }
     let Some(device) = state.device(uid) else {
         return false;
     };

@@ -47,6 +47,9 @@ pub(crate) struct Rx<'a> {
     /// Where the datagram came from, when the caller knew.
     pub(crate) address: Option<Ipv4Addr>,
     pub(crate) timestamp: Instant,
+    /// Its tag verified under a mesh key this client holds.
+    #[cfg_attr(not(feature = "auth"), allow(dead_code))]
+    pub(crate) verified: bool,
 }
 
 impl Rx<'_> {
@@ -85,9 +88,14 @@ pub(crate) fn process_frame(
 /// frame stamped with a layout newer than the one it knows, or with the
 /// version a broken revision once stamped.
 pub(crate) fn accepted(data: &[u8]) -> Option<Frame<'_>> {
+    accepted_under(data, PROTOCOL_VERSION)
+}
+
+/// [`accepted`], for a receiver whose newest stamp is `ceiling`.
+fn accepted_under(data: &[u8], ceiling: u16) -> Option<Frame<'_>> {
     let frame = Frame::parse(data).ok()?;
     let whole = data.len() == HEADER_LEN + usize::from(frame.payload_len());
-    let readable = frame.protocol() <= PROTOCOL_VERSION && frame.protocol() != BROKEN_PROTOCOL;
+    let readable = frame.protocol() <= ceiling && frame.protocol() != BROKEN_PROTOCOL;
     (whole && readable).then_some(frame)
 }
 
@@ -134,7 +142,33 @@ pub(crate) fn process_frame_on(
     path: Option<Path>,
     timestamp: Instant,
 ) -> Vec<Event> {
-    let Some(frame) = accepted(data) else {
+    // A signed frame is checked, and handled as it would have arrived
+    // unsigned; a frame authentication drops goes no further.
+    #[cfg(feature = "auth")]
+    let unsigned;
+    #[cfg(feature = "auth")]
+    let (data, verified, authority) = match state.auth.clone() {
+        Some(auth) => {
+            let ceiling = state.ceiling();
+            let verdict =
+                crate::auth::lock(&auth).inbound(data, ceiling, timestamp, &mut state.auth_outbox);
+            match verdict {
+                crate::auth::engine::Verdict::Drop => return Vec::new(),
+                crate::auth::engine::Verdict::Pass {
+                    frame,
+                    verified,
+                    authority,
+                } => {
+                    unsigned = frame;
+                    (&unsigned[..], verified, authority)
+                }
+            }
+        }
+        None => (data, false, true),
+    };
+    #[cfg(not(feature = "auth"))]
+    let (verified, authority) = (false, true);
+    let Some(frame) = accepted_under(data, state.ceiling()) else {
         return Vec::new();
     };
     let sender = frame.remote_id();
@@ -183,9 +217,12 @@ pub(crate) fn process_frame_on(
         frame,
         address,
         timestamp,
+        verified,
     };
     let mut ev = Vec::new();
+    state.authority_withheld = !authority;
     dispatch(state, &rx, &mut ev);
+    state.authority_withheld = false;
     // A source unit's video processor picks a new key generator every boot,
     // and the reports it sent while this client could not hear it are lost,
     // so what it reported before would decrypt its new streams as noise.
@@ -260,6 +297,21 @@ impl Heard {
 }
 
 /// Routes a frame to the handler for its opcode.
+/// Hands a 0x5A frame to frame authentication, which a frame only reaches
+/// from a sender whose hello this client has.
+#[cfg(feature = "auth")]
+fn auth_frame(state: &mut State, rx: &Rx<'_>) {
+    if let Some(auth) = state.auth.clone() {
+        crate::auth::lock(&auth).on_auth(
+            rx.frame.bytes(),
+            rx.verified,
+            state.mesh_controller,
+            rx.timestamp,
+            &mut state.auth_outbox,
+        );
+    }
+}
+
 fn dispatch(state: &mut State, rx: &Rx<'_>, ev: &mut Vec<Event>) {
     match rx.frame.opcode() {
         op::SYS_HELLO => handlers::hello(state, rx, ev),
@@ -335,6 +387,8 @@ fn dispatch(state: &mut State, rx: &Rx<'_>, ev: &mut Vec<Event>) {
         op::MESH_CONFIG => mesh::mesh_config(state, rx, ev),
         op::CONTROLLER_STATE => mesh::controller_state(state, rx, ev),
         op::PROXY => proxy::announce(state, rx, ev),
+        #[cfg(feature = "auth")]
+        Opcode(crate::auth::msg::AUTH_OPCODE) => auth_frame(state, rx),
         Opcode(_) => {}
     }
 }

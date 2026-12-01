@@ -239,6 +239,7 @@ impl Engine {
         core::mem::take(&mut self.events)
     }
 
+    #[cfg(test)]
     pub(crate) fn mode(&self) -> AuthMode {
         self.rec.mode
     }

@@ -18,7 +18,7 @@ use crate::wire::DeviceUid;
 /// The record holds the client's secret key and the mesh keys, so whatever
 /// keeps it should be readable by this client alone. [`FileAuthStore`] keeps
 /// it in a file only its owner can read.
-pub trait AuthStore: Send + Sync {
+pub trait AuthStore: Send + Sync + std::fmt::Debug {
     /// The record last saved, or `None` when none has been.
     fn load(&self) -> io::Result<Option<Vec<u8>>>;
     /// Replaces the record. Called on the receive thread whenever it changes.

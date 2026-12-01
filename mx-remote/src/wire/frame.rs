@@ -70,6 +70,12 @@ impl<'a> Frame<'a> {
         }
     }
 
+    /// The whole frame, header included.
+    #[cfg(feature = "auth")]
+    pub(crate) fn bytes(&self) -> &'a [u8] {
+        self.data
+    }
+
     /// The protocol version the sender stamped on this frame.
     pub(crate) fn protocol(&self) -> u16 {
         self.header_u16(2)

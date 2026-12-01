@@ -46,6 +46,15 @@ pub enum SendError {
     /// A frame handed over whole is not one a unit takes, or claims to come
     /// from this client ([`Remote::send_raw`](crate::Remote::send_raw)).
     InvalidFrame,
+    /// The payload is longer than a frame may carry while frames are
+    /// authenticated, which leaves room for the trailer a signed frame adds.
+    #[cfg(feature = "auth")]
+    PayloadTooLong {
+        /// The payload's length.
+        len: usize,
+        /// The longest payload a frame carries.
+        max: usize,
+    },
     /// The socket write failed.
     Io(io::Error),
 }
@@ -67,6 +76,13 @@ impl fmt::Display for SendError {
             }
             Self::NotConnected => write!(f, "not connected"),
             Self::InvalidFrame => write!(f, "not a frame a unit takes"),
+            #[cfg(feature = "auth")]
+            Self::PayloadTooLong { len, max } => {
+                write!(
+                    f,
+                    "a {len}-byte payload is longer than the {max} bytes a frame carries"
+                )
+            }
             Self::Io(e) => write!(f, "{e}"),
         }
     }
@@ -91,6 +107,8 @@ impl From<io::Error> for SendError {
 ///
 /// A device reports the highest protocol version it can decode in its hello.
 pub(crate) trait ProtocolTarget {
+    /// The device's identifier.
+    fn uid(&self) -> DeviceUid;
     /// Serial number, for the error message.
     fn serial(&self) -> &str;
     /// The version the device reports, or zero when it has not said.
@@ -108,6 +126,9 @@ pub(crate) trait ProtocolTarget {
 pub(crate) enum Addressee {
     /// Addressed to one device, whose protocol floor is checked.
     Device {
+        /// The device.
+        #[cfg_attr(not(feature = "auth"), allow(dead_code))]
+        uid: DeviceUid,
         /// Serial number, for the error message.
         serial: String,
         /// The version the device reports.
@@ -125,6 +146,7 @@ impl Addressee {
     /// Addresses a frame to a device.
     pub(crate) fn device(target: &dyn ProtocolTarget) -> Self {
         Self::Device {
+            uid: target.uid(),
             serial: target.serial().to_owned(),
             protocol: target.supported_protocol(),
             heard_by: None,
@@ -135,6 +157,7 @@ impl Addressee {
     /// unit sends a frame meant for one unit alone (`MX_TX_DIRECT`).
     pub(crate) fn direct(target: &dyn ProtocolTarget, heard_by: Path) -> Self {
         Self::Device {
+            uid: target.uid(),
             serial: target.serial().to_owned(),
             protocol: target.supported_protocol(),
             heard_by: Some(heard_by),
@@ -243,6 +266,9 @@ pub(crate) struct Tx {
     /// The endpoints each frame that passed the gate was meant for.
     #[cfg(test)]
     pub(crate) sent_on: Vec<Endpoints>,
+    /// Signs what leaves, while frames are authenticated.
+    #[cfg(feature = "auth")]
+    auth: Option<crate::auth::Shared>,
 }
 
 impl Tx {
@@ -297,6 +323,12 @@ impl Tx {
             .count()
     }
 
+    /// Signs every frame [`Tx::send`] sends from now on, as `auth` decides.
+    #[cfg(feature = "auth")]
+    pub(crate) fn set_auth(&mut self, auth: Option<crate::auth::Shared>) {
+        self.auth = auth;
+    }
+
     #[cfg(test)]
     pub(crate) fn set_tap(&mut self, tap: TxTap) {
         self.tap = Some(tap);
@@ -321,6 +353,40 @@ impl Tx {
         broadcast_needed: bool,
     ) -> Result<Sent, SendError> {
         let need = stamp_for(opcode).ok_or(SendError::UnknownOpcode { opcode: opcode.0 })?;
+        self.send_stamped(to, uid, opcode, need, payload, broadcast_needed)
+    }
+
+    /// Sends a frame of opcode 0x5A, which has no entry in the opcode table: it
+    /// exists only while frames are authenticated, and is stamped with the
+    /// version that announces it.
+    #[cfg(feature = "auth")]
+    pub(crate) fn send_auth(
+        &mut self,
+        to: &Addressee,
+        uid: DeviceUid,
+        payload: &[u8],
+        broadcast_needed: bool,
+    ) -> Result<Sent, SendError> {
+        use crate::auth::msg::{AUTH_OPCODE, AUTH_PROTOCOL};
+        self.send_stamped(
+            to,
+            uid,
+            Opcode(AUTH_OPCODE),
+            AUTH_PROTOCOL,
+            payload,
+            broadcast_needed,
+        )
+    }
+
+    fn send_stamped(
+        &mut self,
+        to: &Addressee,
+        uid: DeviceUid,
+        opcode: Opcode,
+        need: u16,
+        payload: &[u8],
+        broadcast_needed: bool,
+    ) -> Result<Sent, SendError> {
         if let Addressee::Device {
             serial, protocol, ..
         } = to
@@ -339,6 +405,35 @@ impl Tx {
 
         let endpoints = endpoints_for(to, opcode, payload, broadcast_needed);
         let frame = build_frame(uid, opcode, need, payload);
+        #[cfg(feature = "auth")]
+        if let Some(auth) = &self.auth {
+            let max = crate::auth::frame::MAX_PAYLOAD;
+            if payload.len() > max {
+                return Err(SendError::PayloadTooLong {
+                    len: payload.len(),
+                    max,
+                });
+            }
+            let direct_to = match to {
+                Addressee::Device {
+                    uid,
+                    heard_by: Some(_),
+                    ..
+                } => Some(*uid),
+                _ => None,
+            };
+            let datagrams = crate::auth::lock(auth).outbound(frame, direct_to);
+            let mut first = None;
+            for datagram in datagrams {
+                let sent = self.tapped_write(datagram, endpoints);
+                first.get_or_insert(sent);
+            }
+            return first.expect("outbound returns at least the frame");
+        }
+        self.tapped_write(frame, endpoints)
+    }
+
+    fn tapped_write(&mut self, frame: Vec<u8>, endpoints: Endpoints) -> Result<Sent, SendError> {
         #[cfg(test)]
         {
             if let Some(tap) = &self.tap {
@@ -395,6 +490,10 @@ mod tests {
     struct Unit;
 
     impl ProtocolTarget for Unit {
+        fn uid(&self) -> DeviceUid {
+            DeviceUid::from_array([0x31; 16])
+        }
+
         fn serial(&self) -> &str {
             "EP0001"
         }

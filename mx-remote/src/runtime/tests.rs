@@ -48,6 +48,14 @@ impl Tap {
             .clone()
     }
 
+    #[cfg(feature = "auth")]
+    pub(super) fn push(&self, frame: &[u8]) {
+        self.0
+            .lock()
+            .expect("the tap is only ever locked to push or read")
+            .push(frame.to_vec());
+    }
+
     /// Forgets what was captured, so the next call is read on its own.
     pub(super) fn clear(&self) {
         self.0

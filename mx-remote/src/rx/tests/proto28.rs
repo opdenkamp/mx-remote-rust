@@ -1264,3 +1264,29 @@ fn a_controller_a_device_names_is_trusted_for_that_device() {
         .expect("the controller the device names was not trusted for it");
     assert_eq!(named.tx_rate, Some(60));
 }
+
+/// In enforced mode a plain write from management to another device carries
+/// no authority, and the record it names is left as it was.
+#[cfg(feature = "auth")]
+#[test]
+fn an_enforced_mesh_takes_no_plain_managed_write() {
+    for (mode, taken) in [
+        (crate::AuthMode::Signing, true),
+        (crate::AuthMode::Enforced, false),
+    ] {
+        let mut h = v2ip_device(30);
+        let sink = h.sender;
+        let controller = uid_n(31);
+        h.feed_as(
+            controller,
+            op::SYS_HELLO,
+            &hello_payload(0x28, "Ctrl", "CTRL0001", "4.8.0", DeviceFeature::MANAGER),
+        );
+        h.authenticate(mode);
+        let mut cfg = Cfg::addresses(sink, "239.1.2.3");
+        cfg.rate = 40;
+        h.feed_as(controller, op::V2IP_DEVICE_CFG, &cfg.bytes());
+        let written = h.state.device(sink).and_then(|d| d.v2ip_details).is_some();
+        assert_eq!(written, taken, "{mode:?}");
+    }
+}

@@ -1,0 +1,467 @@
+// Author: Lars Op den Kamp (lars@opdenkamp-it.nl)
+// Copyright (c) 2026 Op den Kamp IT Solutions
+
+//! Frame authentication on a running client ([`Config::auth`](crate::Config::auth)).
+
+use std::time::Instant;
+
+use super::{ControlError, Remote, Shared};
+use crate::auth::crypto::{fingerprint, Key, Nonce24};
+use crate::auth::engine::Outbound;
+use crate::auth::msg;
+use crate::auth::store::{Epoch, Pin};
+use crate::auth::{lock, AuthMode};
+use crate::wire::{op, Addressee, DeviceUid};
+
+/// A keyed peer: a unit that holds the mesh keys.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct AuthPeer {
+    /// Its identifier.
+    pub uid: DeviceUid,
+    /// Its X25519 public key.
+    pub public: [u8; 32],
+    /// The first 8 bytes of the SHA-256 of its public key, as 16 hex digits:
+    /// what an installer compares against what the unit itself shows.
+    pub fingerprint: String,
+}
+
+impl AuthPeer {
+    fn new(uid: DeviceUid, public: [u8; 32]) -> Self {
+        Self {
+            uid,
+            public,
+            fingerprint: fingerprint(&public),
+        }
+    }
+}
+
+/// Where this client's frame authentication stands.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct AuthStatus {
+    /// The mesh's mode, as the last KEY set it.
+    pub mode: AuthMode,
+    /// The current epoch, 0 while no mesh key is held.
+    pub epoch: u32,
+    /// The epoch held as next, 0 for none.
+    pub next_epoch: u32,
+    /// This client's own fingerprint, `None` before its first pairing made a
+    /// key pair.
+    pub fingerprint: Option<String>,
+    /// The controller of the keys this client takes key management from,
+    /// `None` while nothing is pinned.
+    pub controller: Option<AuthPeer>,
+    /// Whether this client is the controller of the keys.
+    pub key_controller: bool,
+    /// Every keyed peer, this client and the controller included.
+    pub peers: Vec<AuthPeer>,
+}
+
+impl Shared {
+    /// Sends what frame authentication asked for: a 0x5A op to the unit it
+    /// names alone when that unit is known, else to every unit; a discover
+    /// naming a unit as any other.
+    pub(super) fn send_auth_outbox(&self, outbox: Vec<Outbound>) {
+        for o in outbox {
+            if o.opcode == crate::auth::msg::AUTH_OPCODE {
+                let to = self.addressee(o.to).unwrap_or(Addressee::Broadcast);
+                let _ = self.send_auth(&to, &o.payload);
+            } else {
+                let _ = self.send(&Addressee::Broadcast, op::SYS_DISCOVER, &o.payload);
+            }
+        }
+    }
+
+    pub(super) fn send_auth(
+        &self,
+        to: &Addressee,
+        payload: &[u8],
+    ) -> Result<usize, crate::SendError> {
+        let both = self
+            .broadcast_needed
+            .load(std::sync::atomic::Ordering::SeqCst);
+        let sent = super::lock(&self.tx).send_auth(to, self.uid, payload, both)?;
+        self.tap_sent(&sent);
+        Ok(sent.bytes)
+    }
+
+    /// Delivers what frame authentication reported.
+    pub(super) fn deliver_auth_events(&self) {
+        let Some(auth) = &self.auth else {
+            return;
+        };
+        let events = lock(auth).take_events();
+        for event in events {
+            self.handler.on_auth(event);
+        }
+    }
+
+    /// The protocol version this client's hello announces.
+    pub(super) fn announced_protocol(&self) -> u16 {
+        if self.auth.is_some() {
+            crate::auth::msg::AUTH_PROTOCOL
+        } else {
+            crate::wire::PROTOCOL_VERSION
+        }
+    }
+}
+
+impl Remote {
+    /// Where frame authentication stands, or `None` when this client does
+    /// not run it ([`Config::auth`](crate::Config::auth) unset).
+    pub fn auth_status(&self) -> Option<AuthStatus> {
+        let auth = self.shared.auth.as_ref()?;
+        let e = lock(auth);
+        let rec = e.record();
+        let controller = rec.pin.map(|p| AuthPeer::new(p.uid, p.public));
+        Some(AuthStatus {
+            mode: rec.mode,
+            epoch: e.epoch(),
+            next_epoch: rec.next.map_or(0, |n| n.number),
+            fingerprint: e.public().map(fingerprint),
+            key_controller: rec.pin.is_some_and(|p| p.uid == self.shared.uid),
+            controller,
+            peers: rec
+                .members
+                .iter()
+                .map(|(uid, public)| AuthPeer::new(*uid, *public))
+                .collect(),
+        })
+    }
+
+    /// Lets the controller of the keys `controller` pair this client, as a
+    /// management application: its PAIR is answered while nothing is pinned.
+    /// `None` stops that. The mesh controller this client follows
+    /// ([`Remote::set_mesh_controller`]) may pair it either way.
+    pub fn auth_expect_pairing(&self, controller: Option<DeviceUid>) {
+        if let Some(auth) = &self.shared.auth {
+            lock(auth).expect_pairing(controller);
+        }
+    }
+
+    /// Deletes this client's key pair, mesh keys, pin and member list. It
+    /// signs nothing afterwards, and pairs again as a new unit.
+    pub fn auth_forget(&self) {
+        if let Some(auth) = &self.shared.auth {
+            lock(auth).forget();
+        }
+        self.shared.deliver_auth_events();
+    }
+
+    /// The plain frames a keyed peer sent while it had sent no verified frame
+    /// for a minute, this hour and the hour before: a peer that keeps sending
+    /// plain has lost its key.
+    pub fn auth_plain_frames(&self, peer: DeviceUid) -> (u32, u32) {
+        self.shared
+            .auth
+            .as_ref()
+            .map_or((0, 0), |auth| lock(auth).plain_frames(peer, Instant::now()))
+    }
+}
+
+/// A key-management frame built for one unit, kept to be sent again byte for
+/// byte until that unit acks it ([`Remote::auth_send`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct AuthFrame {
+    /// The unit it is for.
+    pub to: DeviceUid,
+    /// The seq it carries, which the unit's KEY_ACK names.
+    pub seq: u32,
+    /// The 0x5A payload.
+    pub payload: Vec<u8>,
+}
+
+/// When an unacked key-management frame goes again: every 2 s four times,
+/// then once a minute.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AuthResend {
+    sent: Instant,
+    times: u32,
+}
+
+impl AuthResend {
+    const FAST: std::time::Duration = std::time::Duration::from_secs(2);
+    const FAST_TIMES: u32 = 4;
+    const SLOW: std::time::Duration = std::time::Duration::from_secs(60);
+
+    /// A frame first sent at `now`.
+    pub fn new(now: Instant) -> Self {
+        Self {
+            sent: now,
+            times: 0,
+        }
+    }
+
+    /// Whether the frame is due again at `now`; counts the resend if so.
+    pub fn due(&mut self, now: Instant) -> bool {
+        let wait = if self.times < Self::FAST_TIMES {
+            Self::FAST
+        } else {
+            Self::SLOW
+        };
+        if now.saturating_duration_since(self.sent) < wait {
+            return false;
+        }
+        self.sent = now;
+        self.times += 1;
+        true
+    }
+}
+
+/// What the controller of the keys holds itself.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct KeyControllerState {
+    /// The current epoch and its mesh key.
+    pub current: (u32, [u8; 32]),
+    /// An epoch held as next during a routine rekey, and its key.
+    pub next: Option<(u32, [u8; 32])>,
+    /// The mesh's mode.
+    pub mode: AuthMode,
+    /// Every keyed peer, the controller included.
+    pub members: Vec<(DeviceUid, [u8; 32])>,
+}
+
+impl KeyControllerState {
+    /// The state of a controller at epoch `current` in `mode`, with `members`.
+    pub fn new(
+        current: (u32, [u8; 32]),
+        mode: AuthMode,
+        members: Vec<(DeviceUid, [u8; 32])>,
+    ) -> Self {
+        Self {
+            current,
+            next: None,
+            mode,
+            members,
+        }
+    }
+}
+
+impl Remote {
+    fn auth_engine(&self) -> Result<&crate::auth::Shared, ControlError> {
+        self.shared.auth.as_ref().ok_or(ControlError::Unsupported(
+            "frame authentication is not configured",
+        ))
+    }
+
+    /// This client's X25519 public key, making its key pair now if it has
+    /// none.
+    pub fn auth_public_key(&self) -> Result<[u8; 32], ControlError> {
+        let auth = self.auth_engine()?;
+        let public = *lock(auth).key_pair().public();
+        self.shared.deliver_auth_events();
+        Ok(public)
+    }
+
+    /// Makes this client the controller of the keys, holding `state`: it pins
+    /// itself and signs with `state.current`, as the mode says. The seqs it
+    /// took as a member are kept.
+    pub fn auth_set_key_controller(&self, state: &KeyControllerState) -> Result<(), ControlError> {
+        let auth = self.auth_engine()?;
+        {
+            let mut e = lock(auth);
+            let keys = e.key_pair();
+            let mut rec = e.record().clone();
+            rec.pin = Some(Pin {
+                uid: self.shared.uid,
+                public: *keys.public(),
+                pair_key: [0; 32],
+            });
+            rec.current = Some(Epoch {
+                number: state.current.0,
+                key: state.current.1,
+            });
+            rec.next = state.next.map(|(number, key)| Epoch { number, key });
+            rec.mode = state.mode;
+            rec.members.clone_from(&state.members);
+            e.set_record(rec);
+        }
+        self.shared.deliver_auth_events();
+        Ok(())
+    }
+
+    /// The seq a successor continues at: 65536 above the newest KEY-kind or
+    /// MEMBERS seq this client took, which is above every seq the controller
+    /// it succeeds gave any peer.
+    pub fn auth_succession_seq(&self) -> Result<u32, ControlError> {
+        let auth = self.auth_engine()?;
+        let e = lock(auth);
+        let rec = e.record();
+        Ok(rec
+            .last_key_seq
+            .max(rec.last_members_seq)
+            .wrapping_add(65536))
+    }
+
+    fn pair_key_with(
+        &self,
+        member: DeviceUid,
+        member_public: &[u8; 32],
+    ) -> Result<Key, ControlError> {
+        let auth = self.auth_engine()?;
+        let keys = lock(auth).key_pair();
+        keys.pair_key(self.shared.uid, keys.public(), member, member_public)
+            .ok_or(ControlError::InvalidRequest(
+                "a low-order public key refuses pairing",
+            ))
+    }
+
+    fn nonce() -> Nonce24 {
+        let mut n = [0u8; 24];
+        crate::auth::engine::os_random(&mut n);
+        n
+    }
+
+    /// Asks `member` for its public key (PAIR). A unit answers once nothing
+    /// is pinned and this client is the mesh controller it follows, or the
+    /// controller it was told to pair with; the answer arrives as
+    /// [`AuthEvent::Pubkey`](crate::AuthEvent::Pubkey).
+    pub fn auth_send_pair(&self, member: DeviceUid) -> Result<(), ControlError> {
+        self.auth_send(&AuthFrame {
+            to: member,
+            seq: 0,
+            payload: msg::pair(member),
+        })
+    }
+
+    /// Builds a KEY for `member`, locked under the pair key with it. The KEY
+    /// that pairs a unit must carry `activate`: a unit holding no current key
+    /// cannot sign its ack.
+    #[allow(clippy::too_many_arguments)]
+    pub fn auth_build_key(
+        &self,
+        member: DeviceUid,
+        member_public: &[u8; 32],
+        epoch: u32,
+        mesh_key: &[u8; 32],
+        mode: AuthMode,
+        activate: bool,
+        seq: u32,
+    ) -> Result<AuthFrame, ControlError> {
+        let pair_key = self.pair_key_with(member, member_public)?;
+        let public = self.auth_public_key()?;
+        let fields = msg::KeyFields {
+            target: member,
+            controller_public: &public,
+            epoch,
+            seq,
+            mode: mode.to_wire(),
+            flags: if activate { msg::KEY_FLAG_ACTIVATE } else { 0 },
+            mesh_key,
+        };
+        Ok(AuthFrame {
+            to: member,
+            seq,
+            payload: msg::key(self.shared.uid, &fields, &Self::nonce(), &pair_key),
+        })
+    }
+
+    /// Builds the MEMBERS pages of `list` for `member`, the first carrying
+    /// `first_seq` and each next one the seq after. The unit acks the batch
+    /// once with the last page's seq.
+    pub fn auth_build_members(
+        &self,
+        member: DeviceUid,
+        member_public: &[u8; 32],
+        first_seq: u32,
+        list: &[(DeviceUid, [u8; 32])],
+    ) -> Result<Vec<AuthFrame>, ControlError> {
+        let pair_key = self.pair_key_with(member, member_public)?;
+        let chunks: Vec<_> = list.chunks(msg::MEMBERS_PER_PAGE).collect();
+        let pages = u8::try_from(chunks.len().max(1))
+            .map_err(|_| ControlError::InvalidRequest("more members than 255 pages carry"))?;
+        let chunks = if chunks.is_empty() {
+            vec![&list[..0]]
+        } else {
+            chunks
+        };
+        Ok(chunks
+            .into_iter()
+            .enumerate()
+            .map(|(page, entries)| {
+                let seq = first_seq.wrapping_add(page as u32);
+                AuthFrame {
+                    to: member,
+                    seq,
+                    payload: msg::members(
+                        self.shared.uid,
+                        member,
+                        page as u8,
+                        pages,
+                        seq,
+                        entries,
+                        &Self::nonce(),
+                        &pair_key,
+                    ),
+                }
+            })
+            .collect())
+    }
+
+    /// Builds a HANDOVER for `member`, naming `controller` and its public key
+    /// as the new controller of the keys.
+    pub fn auth_build_handover(
+        &self,
+        member: DeviceUid,
+        member_public: &[u8; 32],
+        controller: DeviceUid,
+        controller_public: &[u8; 32],
+        seq: u32,
+    ) -> Result<AuthFrame, ControlError> {
+        let pair_key = self.pair_key_with(member, member_public)?;
+        Ok(AuthFrame {
+            to: member,
+            seq,
+            payload: msg::handover(
+                self.shared.uid,
+                member,
+                controller,
+                controller_public,
+                seq,
+                &Self::nonce(),
+                &pair_key,
+            ),
+        })
+    }
+
+    /// Builds a SUCCESSION for `member`: this client takes the keys of a
+    /// controller gone silent. `seq` is [`Remote::auth_succession_seq`] or
+    /// above.
+    pub fn auth_build_succession(
+        &self,
+        member: DeviceUid,
+        member_public: &[u8; 32],
+        seq: u32,
+    ) -> Result<AuthFrame, ControlError> {
+        let pair_key = self.pair_key_with(member, member_public)?;
+        let public = self.auth_public_key()?;
+        Ok(AuthFrame {
+            to: member,
+            seq,
+            payload: msg::succession(
+                self.shared.uid,
+                member,
+                &public,
+                seq,
+                &Self::nonce(),
+                &pair_key,
+            ),
+        })
+    }
+
+    /// Sends a key-management frame: to its unit alone when that unit is
+    /// known, else to every unit. Sending the same [`AuthFrame`] again is a
+    /// resend: same seq, same nonce.
+    pub fn auth_send(&self, frame: &AuthFrame) -> Result<(), ControlError> {
+        self.auth_engine()?;
+        let to = self
+            .shared
+            .addressee(frame.to)
+            .unwrap_or(Addressee::Broadcast);
+        self.shared.send_auth(&to, &frame.payload)?;
+        Ok(())
+    }
+}

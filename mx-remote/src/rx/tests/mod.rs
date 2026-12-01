@@ -38,6 +38,42 @@ pub(super) struct Harness {
 }
 
 impl Harness {
+    /// Runs frame authentication holding a mesh key in `mode`, with no keyed
+    /// peer: every frame fed after is plain from a stranger.
+    #[cfg(feature = "auth")]
+    pub(super) fn authenticate(&mut self, mode: crate::AuthMode) {
+        use crate::auth::engine::{os_random, Engine};
+        use crate::auth::store::{Epoch, Record};
+        #[derive(Debug)]
+        struct Nowhere;
+        impl crate::AuthStore for Nowhere {
+            fn load(&self) -> std::io::Result<Option<Vec<u8>>> {
+                Ok(None)
+            }
+            fn save(&self, _: &[u8]) -> std::io::Result<()> {
+                Ok(())
+            }
+            fn clear(&self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut engine = Engine::new(
+            std::sync::Arc::new(Nowhere),
+            self.state.uid,
+            os_random,
+            std::time::Instant::now(),
+        );
+        engine.set_record(Record {
+            current: Some(Epoch {
+                number: 1,
+                key: [0xC0; 32],
+            }),
+            mode,
+            ..Record::default()
+        });
+        self.state.auth = Some(std::sync::Arc::new(std::sync::Mutex::new(engine)));
+    }
+
     /// A registry whose only known peer will be `uid_n(n)`.
     pub(super) fn new(n: u8) -> Self {
         Self {

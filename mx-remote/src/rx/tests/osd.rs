@@ -558,3 +558,22 @@ fn a_setting_of_a_sync_this_client_did_not_ask_about_is_not_read() {
         assert!(settings(&h).is_empty(), "{why}: the setting was read");
     }
 }
+
+/// In enforced mode a plain sync from management carries no authority.
+#[cfg(feature = "auth")]
+#[test]
+fn an_enforced_mesh_takes_no_plain_sync_from_management() {
+    for (mode, taken) in [
+        (crate::AuthMode::Signing, 1),
+        (crate::AuthMode::Enforced, 0),
+    ] {
+        let (mut h, source, unit) = mesh();
+        h.authenticate(mode);
+        h.feed_as(
+            source,
+            op::V2IP_OSD_SYNC,
+            &sync_frame(0x1234, unit, 0x0F, 128),
+        );
+        assert_eq!(sync_events(&h), taken, "{mode:?}");
+    }
+}

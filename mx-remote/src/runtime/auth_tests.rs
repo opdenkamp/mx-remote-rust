@@ -1,0 +1,343 @@
+// Author: Lars Op den Kamp (lars@opdenkamp-it.nl)
+// Copyright (c) 2026 Op den Kamp IT Solutions
+
+//! Frame authentication on running clients: a controller of the keys and a
+//! member, each frame one sends handed to the other's receive entry point.
+
+use std::io;
+use std::sync::{Arc, Mutex};
+
+use crate::auth::frame::Signed;
+use crate::auth::msg::{auth_op, AUTH_OPCODE, AUTH_PROTOCOL};
+use crate::testing::{fixed_str, uid_n};
+use crate::wire::{op, DeviceUid, HEADER_LEN};
+use crate::{AuthEvent, AuthMode, AuthStore, KeyControllerState};
+
+use super::tests::Tap;
+use super::*;
+
+const FROM: Ipv4Addr = Ipv4Addr::new(10, 8, 8, 9);
+
+#[derive(Debug, Default)]
+struct MemStore(Mutex<Option<Vec<u8>>>);
+
+impl AuthStore for MemStore {
+    fn load(&self) -> io::Result<Option<Vec<u8>>> {
+        Ok(self.0.lock().expect("lock").clone())
+    }
+    fn save(&self, record: &[u8]) -> io::Result<()> {
+        *self.0.lock().expect("lock") = Some(record.to_vec());
+        Ok(())
+    }
+    fn clear(&self) -> io::Result<()> {
+        *self.0.lock().expect("lock") = None;
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct Events(Mutex<Vec<AuthEvent>>, Mutex<u32>);
+
+impl EventHandler for Events {
+    fn on_auth(&self, event: AuthEvent) {
+        self.0.lock().expect("lock").push(event);
+    }
+
+    fn on_reboot_requested(&self, _device: DeviceUid, _request: crate::types::RebootRequest) {
+        *self.1.lock().expect("lock") += 1;
+    }
+}
+
+impl Events {
+    fn take(&self) -> Vec<AuthEvent> {
+        std::mem::take(&mut *self.0.lock().expect("lock"))
+    }
+}
+
+struct Unit {
+    remote: Remote,
+    tap: Arc<Tap>,
+    events: Arc<Events>,
+}
+
+impl Unit {
+    fn new(n: u8) -> Self {
+        let events = Arc::new(Events::default());
+        let remote = Remote::new(
+            Config {
+                uid: Some(uid_n(n)),
+                auth: Some(Arc::new(MemStore::default())),
+                ..Config::default()
+            },
+            Arc::clone(&events) as Arc<dyn EventHandler>,
+        )
+        .expect("a client");
+        let tap = Arc::new(Tap::default());
+        let sink = Arc::clone(&tap);
+        lock(&remote.shared.tx).set_tap(Arc::new(move |frame: &[u8]| sink.push(frame)));
+        Self {
+            remote,
+            tap,
+            events,
+        }
+    }
+
+    fn uid(&self) -> DeviceUid {
+        self.remote.uid()
+    }
+
+    /// Hands every frame `from` sent since the last call to this unit.
+    fn hear(&self, from: &Unit) -> Vec<Vec<u8>> {
+        let frames = from.tap.frames();
+        from.tap.clear();
+        for f in &frames {
+            self.remote.shared.process_datagram(f, FROM);
+        }
+        frames
+    }
+
+    /// Knows `other` from a hello announcing the version that pairs.
+    fn knows(&self, other: &Unit) {
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&AUTH_PROTOCOL.to_le_bytes());
+        fixed_str(&mut payload, "Unit", 16);
+        fixed_str(&mut payload, "P9SN12345678", 16);
+        fixed_str(&mut payload, "1.0", 16);
+        payload.extend_from_slice(&0u32.to_le_bytes());
+        let mut f = b"P8".to_vec();
+        f.extend_from_slice(&1u16.to_le_bytes());
+        f.extend_from_slice(other.uid().as_bytes());
+        f.extend_from_slice(&op::SYS_HELLO.0.to_le_bytes());
+        f.extend_from_slice(&(payload.len() as u16).to_le_bytes());
+        f.extend_from_slice(&payload);
+        self.remote.shared.process_datagram(&f, FROM);
+        // Hearing a new device asks it for its state; that is not under test.
+        self.tap.clear();
+    }
+}
+
+fn auth_op_of(frame: &[u8]) -> Option<(u8, bool)> {
+    let signed = Signed::parse(frame);
+    let stamp = u16::from_le_bytes([frame[2], frame[3]]) & 0x3FFF;
+    let opcode = u16::from_le_bytes([frame[20], frame[21]]);
+    (opcode == AUTH_OPCODE && stamp == AUTH_PROTOCOL).then(|| (frame[HEADER_LEN], signed.is_some()))
+}
+
+#[test]
+fn a_member_pairs_with_a_controller_of_the_keys() {
+    let ctrl = Unit::new(10);
+    let member = Unit::new(30);
+    ctrl.knows(&member);
+    member.knows(&ctrl);
+    member.remote.set_mesh_controller(ctrl.uid());
+
+    let ctrl_public = ctrl.remote.auth_public_key().expect("auth");
+    let mesh_key = [0xC0; 32];
+    ctrl.remote
+        .auth_set_key_controller(&KeyControllerState::new(
+            (1, mesh_key),
+            AuthMode::Off,
+            vec![(ctrl.uid(), ctrl_public)],
+        ))
+        .expect("auth");
+    ctrl.events.take();
+
+    // PAIR, answered with PUBKEY.
+    let _ = ctrl.remote.auth_send_pair(member.uid());
+    assert_eq!(
+        auth_op_of(&ctrl.tap.frames()[0]),
+        Some((auth_op::PAIR, false))
+    );
+    let sent = member.hear(&ctrl);
+    assert_eq!(sent.len(), 1);
+    ctrl.hear(&member);
+    let events = ctrl.events.take();
+    let Some(AuthEvent::Pubkey { from, public }) = events.first().cloned() else {
+        panic!("no PUBKEY: {events:?}");
+    };
+    assert_eq!(from, member.uid());
+
+    // KEY, answered with a signed KEY_ACK, which the controller cannot yet
+    // verify: an unknown session is challenged first.
+    let key = ctrl
+        .remote
+        .auth_build_key(
+            member.uid(),
+            &public,
+            1,
+            &mesh_key,
+            AuthMode::Signing,
+            true,
+            1,
+        )
+        .expect("key");
+    let _ = ctrl.remote.auth_send(&key);
+    member.hear(&ctrl);
+    let acks = member.tap.frames();
+    assert_eq!(
+        acks.iter().map(|f| auth_op_of(f)).collect::<Vec<_>>(),
+        [Some((auth_op::KEY_ACK, true))]
+    );
+    let status = member.remote.auth_status().expect("status");
+    assert_eq!((status.epoch, status.mode), (1, AuthMode::Signing));
+    assert_eq!(status.controller.map(|c| c.uid), Some(ctrl.uid()));
+
+    ctrl.hear(&member);
+    assert_eq!(ctrl.events.take(), vec![]);
+    let challenge = ctrl.tap.frames();
+    assert_eq!(auth_op_of(&challenge[0]), Some((auth_op::CHALLENGE, false)));
+
+    // The member answers the challenge; the controller learns its session and
+    // asks for its state with a discover naming it.
+    member.hear(&ctrl);
+    assert_eq!(
+        member
+            .tap
+            .frames()
+            .iter()
+            .map(|f| auth_op_of(f))
+            .collect::<Vec<_>>(),
+        [Some((auth_op::RESPONSE, true))]
+    );
+    ctrl.hear(&member);
+    let discover = ctrl.tap.frames();
+    assert_eq!(
+        u16::from_le_bytes([discover[0][20], discover[0][21]]),
+        op::SYS_DISCOVER.0
+    );
+    assert_eq!(&discover[0][HEADER_LEN..], member.uid().as_bytes());
+    ctrl.tap.clear();
+
+    // The KEY again, byte for byte: re-acked, and this ack verifies.
+    let _ = ctrl.remote.auth_send(&key);
+    member.hear(&ctrl);
+    ctrl.hear(&member);
+    assert_eq!(
+        ctrl.events.take(),
+        vec![AuthEvent::KeyAck {
+            from: member.uid(),
+            epoch: 1,
+            seq: 1
+        }]
+    );
+}
+
+#[test]
+fn a_keyed_client_announces_the_pairing_version_and_signs_its_hello() {
+    let ctrl = Unit::new(10);
+    let member = Unit::new(30);
+    member.knows(&ctrl);
+    let ctrl_public = ctrl.remote.auth_public_key().expect("auth");
+    let member_public = member.remote.auth_public_key().expect("auth");
+
+    member.remote.shared.announce();
+    let hello = member.tap.frames();
+    assert_eq!(hello.len(), 1, "{:?}", member.tap.opcodes());
+    assert_eq!(
+        u16::from_le_bytes([hello[0][24], hello[0][25]]),
+        AUTH_PROTOCOL
+    );
+    member.tap.clear();
+
+    // Keyed by hand: the controller pins itself, and the member is told it.
+    let mesh_key = [0xC0; 32];
+    ctrl.remote
+        .auth_set_key_controller(&KeyControllerState::new(
+            (1, mesh_key),
+            AuthMode::Signing,
+            vec![(ctrl.uid(), ctrl_public), (member.uid(), member_public)],
+        ))
+        .expect("auth");
+    member.remote.set_mesh_controller(ctrl.uid());
+    ctrl.knows(&member);
+    let _ = ctrl.remote.auth_send_pair(member.uid());
+    member.hear(&ctrl);
+    member.tap.clear();
+    let key = ctrl
+        .remote
+        .auth_build_key(
+            member.uid(),
+            &member_public,
+            1,
+            &mesh_key,
+            AuthMode::Signing,
+            true,
+            1,
+        )
+        .expect("key");
+    let _ = ctrl.remote.auth_send(&key);
+    member.hear(&ctrl);
+    member.tap.clear();
+
+    member.remote.shared.announce();
+    let hello = member.tap.frames();
+    assert_eq!(hello.len(), 2, "a signed hello and its plain copy");
+    assert!(Signed::parse(&hello[0]).is_some());
+    assert!(Signed::parse(&hello[1]).is_none());
+    assert_eq!(&hello[0][..2], b"P8");
+}
+
+#[test]
+fn a_payload_too_long_to_sign_is_refused() {
+    let unit = Unit::new(10);
+    let err = unit
+        .remote
+        .shared
+        .send(&Addressee::Broadcast, op::THIRD_PARTY, &[0; 1421]);
+    assert!(
+        matches!(
+            err,
+            Err(SendError::PayloadTooLong {
+                len: 1421,
+                max: 1420
+            })
+        ),
+        "{err:?}"
+    );
+    assert!(unit.tap.frames().is_empty());
+    let _ = unit
+        .remote
+        .shared
+        .send(&Addressee::Broadcast, op::THIRD_PARTY, &[0; 1420]);
+    assert_eq!(unit.tap.frames().len(), 1);
+}
+
+/// In enforced mode a plain frame carries no management or controller
+/// authority: the mesh controller's plain reboot of this client is not taken.
+/// In signing mode it is, as it always was.
+#[test]
+fn enforced_mode_withholds_authority_from_a_plain_frame() {
+    for (mode, taken) in [(AuthMode::Signing, 1), (AuthMode::Enforced, 0)] {
+        let ctrl = Unit::new(10);
+        let member = Unit::new(30);
+        let stranger = Unit::new(50);
+        member.knows(&ctrl);
+        member.knows(&stranger);
+        ctrl.knows(&member);
+        member.remote.set_mesh_controller(ctrl.uid());
+        let member_public = member.remote.auth_public_key().expect("auth");
+        let mesh_key = [0xC0; 32];
+        ctrl.remote
+            .auth_set_key_controller(&KeyControllerState::new((1, mesh_key), mode, vec![]))
+            .expect("auth");
+        let _ = ctrl.remote.auth_send_pair(member.uid());
+        member.hear(&ctrl);
+        let key = ctrl
+            .remote
+            .auth_build_key(member.uid(), &member_public, 1, &mesh_key, mode, true, 1)
+            .expect("key");
+        let _ = ctrl.remote.auth_send(&key);
+        member.hear(&ctrl);
+        assert_eq!(member.remote.auth_status().map(|s| s.mode), Some(mode));
+
+        // The stranger, not keyed, is the mesh controller this client follows.
+        member.remote.set_mesh_controller(stranger.uid());
+        let _ = stranger.remote.shared.send(
+            &Addressee::Broadcast,
+            op::SYS_REBOOT,
+            member.uid().as_bytes(),
+        );
+        member.hear(&stranger);
+        assert_eq!(*member.events.1.lock().expect("lock"), taken, "{mode:?}");
+    }
+}

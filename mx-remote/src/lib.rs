@@ -76,8 +76,6 @@
 //! is no async runtime.
 
 #[cfg(feature = "auth")]
-// The receive and send paths do not call into it yet.
-#[allow(dead_code)]
 mod auth;
 mod event;
 pub mod raw;
@@ -93,6 +91,8 @@ mod wire;
 #[cfg(feature = "auth")]
 pub use auth::{AuthEvent, AuthMode, AuthStore, FileAuthStore};
 pub use event::{Event, EventHandler};
+#[cfg(feature = "auth")]
+pub use runtime::{AuthFrame, AuthPeer, AuthResend, AuthStatus, KeyControllerState};
 pub use runtime::{BayInfo, Config, ControlError, DeviceInfo, DeviceTreeEntry, Remote};
 #[cfg(feature = "proxy")]
 pub use runtime::{ProxyConfig, ProxyJoinStatus, ProxyResult};

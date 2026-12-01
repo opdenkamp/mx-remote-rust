@@ -534,6 +534,9 @@ pub(super) fn takes_command(state: &State, sender: DeviceUid, subject: DeviceUid
 /// broadcast period after this client starts, the controller's own
 /// announcement of [`DeviceFeature::MESH_MASTER`] stands in for it.
 pub(super) fn manages(state: &State, sender: DeviceUid, subject: DeviceUid) -> bool {
+    if state.authority_withheld {
+        return false;
+    }
     if subject == state.uid {
         return state.manages_this_client(sender);
     }

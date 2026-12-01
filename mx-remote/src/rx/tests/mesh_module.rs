@@ -617,3 +617,29 @@ fn lost_settings_are_flagged_on_a_hello_and_an_own_dump() {
     let copy = &h.state.mesh_configs[&uid_n(7)];
     assert!(copy.copy && !copy.lost, "a copy was taken as lost");
 }
+
+/// In enforced mode a plain set from this client's controller carries no
+/// authority; in signing mode it does, as it always did.
+#[cfg(feature = "auth")]
+#[test]
+fn an_enforced_mesh_takes_no_plain_set() {
+    for (mode, taken) in [
+        (crate::AuthMode::Signing, true),
+        (crate::AuthMode::Enforced, false),
+    ] {
+        let mut h = Harness::new(0x31);
+        mesh_unit(&mut h);
+        h.authenticate(mode);
+        h.state.mesh_controller = h.sender;
+        let own = h.state.uid;
+        let (list, bytes) = settings();
+        let crc = crate::wire::crc32(&bytes);
+        for frame in pages(3, 0, own, &bytes, crc) {
+            h.feed(op::MESH_CONFIG, &frame);
+        }
+        let saw = h.saw(
+            |e| matches!(e, Event::MeshConfigSetRequested { settings, .. } if settings == &list),
+        );
+        assert_eq!(saw, taken, "{mode:?}");
+    }
+}

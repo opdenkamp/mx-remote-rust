@@ -94,6 +94,15 @@ pub(crate) struct State {
     pub(crate) controller_state_allowed: Option<DeviceUid>,
     /// `CONTROLLER_STATE` requests to answer, as their sender and header.
     pub(crate) controller_state_requests: Vec<(DeviceUid, crate::wire::StateHeader)>,
+    /// Frame authentication, when this client runs it.
+    #[cfg(feature = "auth")]
+    pub(crate) auth: Option<crate::auth::Shared>,
+    /// What frame authentication asked to send while a datagram was handled.
+    #[cfg(feature = "auth")]
+    pub(crate) auth_outbox: Vec<crate::auth::engine::Outbound>,
+    /// Set while a frame that carries no management or controller authority
+    /// is handled: every check of either then fails for its sender.
+    pub(crate) authority_withheld: bool,
     /// The parts of other dedicated controllers' state being pulled.
     pub(crate) controller_pulls: Vec<controller::ControllerPull>,
     /// `CONTROLLER_STATE` requests the pulls raised, to send, as their
@@ -159,6 +168,11 @@ impl State {
             mesh_replace_queried: None,
             controller_state_allowed: None,
             controller_state_requests: Vec::new(),
+            #[cfg(feature = "auth")]
+            auth: None,
+            #[cfg(feature = "auth")]
+            auth_outbox: Vec::new(),
+            authority_withheld: false,
             controller_pulls: Vec::new(),
             controller_asks: Vec::new(),
             endpoints_opened: None,
@@ -222,10 +236,22 @@ impl State {
     /// against its own stored controller: that controller, or a management
     /// application.
     pub(crate) fn manages_this_client(&self, sender: DeviceUid) -> bool {
+        if self.authority_withheld {
+            return false;
+        }
         sender == self.mesh_controller
             || self
                 .device(sender)
                 .is_some_and(|d| d.hello.features.has(DeviceFeature::MANAGER))
+    }
+
+    /// The newest stamp this client takes: the version it announces.
+    pub(crate) fn ceiling(&self) -> u16 {
+        #[cfg(feature = "auth")]
+        if self.auth.is_some() {
+            return crate::auth::msg::AUTH_PROTOCOL;
+        }
+        crate::wire::PROTOCOL_VERSION
     }
 
     pub(crate) fn device(&self, uid: DeviceUid) -> Option<&Device> {
