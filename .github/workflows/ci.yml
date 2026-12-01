@@ -23,6 +23,9 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
+      # The optional features: the driver proxy and frame authentication.
+      - run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+      - run: cargo test --workspace --all-features
       - run: cargo doc --workspace --no-deps
         # Third parties read the docs, so a broken link in them is a defect.
         env:
