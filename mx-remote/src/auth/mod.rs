@@ -11,6 +11,7 @@
 pub(crate) mod crypto;
 pub(crate) mod frame;
 pub(crate) mod msg;
+pub(crate) mod replay;
 
 #[cfg(test)]
 mod vectors;
