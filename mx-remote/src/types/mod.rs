@@ -30,10 +30,12 @@ pub use commands::{
     VIDEO_WALL_POS_ALIGN, VIDEO_WALL_WIDTH_ALIGN,
 };
 pub use controller::{ControllerHello, ControllerPart, CONTROLLER_PARTS_MAX};
+pub(crate) use mesh::reserved_metadata_key;
 pub use mesh::{
-    MeshBay, MeshBays, MeshConfig, MeshConfigDigest, MeshPort, MeshReplaceUnit, MeshReplaceUnits,
-    MeshReplaceable, MeshSetting, PortMetadata, PortMetadataField, PortMetadataStore,
-    MESH_BAYS_MAX, MESH_CONFIG_MAX, MESH_REPLACE_NAME_MAX, MESH_REPLACE_UNITS_MAX,
+    port_name_matches, MeshBay, MeshBays, MeshConfig, MeshConfigDigest, MeshPort, MeshReplaceUnit,
+    MeshReplaceUnits, MeshReplaceable, MeshSetting, PortMetadata, PortMetadataField,
+    PortMetadataStore, BAY_NAME_WIRE_MAX, MESH_BAYS_MAX, MESH_CONFIG_MAX, MESH_REPLACE_NAME_MAX,
+    MESH_REPLACE_UNITS_MAX, PORT_LONG_NAME_KEY, PORT_LONG_NAME_MAX, PORT_LONG_NAME_MIN,
     PORT_METADATA_FIELDS_MAX, PORT_METADATA_KEY_MAX, PORT_METADATA_MAX, PORT_METADATA_VALUE_MAX,
 };
 pub use multiviewer::{MultiviewerStatus, MULTIVIEWER_INPUTS};

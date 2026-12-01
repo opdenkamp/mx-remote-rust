@@ -443,3 +443,222 @@ fn the_controllers_api_change_goes_out_with_its_index_a_second_later() {
         .set_port_metadata(port, twice, now, &mut ev)
         .is_err());
 }
+
+// ---- long names ------------------------------------------------------------
+
+const LONG: &str = "Living Room Projector";
+
+fn long_name_body(name: &str) -> Vec<u8> {
+    [b"_name\0", name.as_bytes(), b"\0"].concat()
+}
+
+fn long_names(h: &Harness) -> Vec<(MeshPort, Option<String>)> {
+    h.events
+        .iter()
+        .filter_map(|e| match e {
+            Event::PortLongNameChanged { port, name, .. } => Some((*port, name.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_system_key_is_neither_shown_nor_set_and_survives_a_set() {
+    let (mut h, _) = controller();
+    let port = MeshPort::input(uid_n(0x40));
+    let now = Instant::now();
+    let mut ev = Vec::new();
+    let refused =
+        h.state
+            .set_port_metadata(port, vec![PortMetadataField::new("_x", "y")], now, &mut ev);
+    assert_eq!(refused, Err(crate::state::MetadataRefusal::Reserved));
+    h.state
+        .set_port_long_name(port, Some(LONG), now, &mut ev)
+        .unwrap();
+    assert_eq!(h.state.metadata.get(port), None, "only the system's field");
+    assert_eq!(h.state.metadata.long_name(port), Some(LONG));
+    h.state
+        .set_port_metadata(port, tv_fields(), now, &mut ev)
+        .unwrap();
+    assert_eq!(h.state.metadata.get(port), Some(tv_fields()));
+    assert_eq!(
+        h.state.metadata.long_name(port),
+        Some(LONG),
+        "kept by a set"
+    );
+    // Removing the installer's fields leaves the long name.
+    h.state
+        .set_port_metadata(port, vec![], now, &mut ev)
+        .unwrap();
+    assert_eq!(h.state.metadata.get(port), None);
+    assert_eq!(h.state.metadata.long_name(port), Some(LONG));
+    let store = h.state.metadata.store();
+    assert_eq!(
+        store.ports[0].fields,
+        [PortMetadataField::new("_name", LONG)],
+        "the store keeps it"
+    );
+    // The installer's change event never carries the system's field.
+    for e in &ev {
+        if let Event::PortMetadataChanged { metadata, .. } = e {
+            assert!(metadata.fields.iter().all(|f| !f.key.starts_with('_')));
+        }
+    }
+}
+
+#[test]
+fn a_member_received_long_name_is_reported_apart() {
+    let (mut h, controller) = member();
+    let port = MeshPort::input(uid_n(0x33));
+    let body = [TV, &long_name_body(LONG)].concat();
+    h.feed_as(controller, op::MESH_CONFIG, &metadata_frame(port, &body));
+    assert_eq!(changes(&h)[0].fields, tv_fields());
+    assert_eq!(long_names(&h), [(port, Some(LONG.to_owned()))]);
+    // Only the long name goes: no change of the installer's fields.
+    h.feed_as(controller, op::MESH_CONFIG, &metadata_frame(port, TV));
+    assert_eq!(changes(&h).len(), 1);
+    assert_eq!(long_names(&h)[1], (port, None));
+}
+
+#[test]
+fn the_controller_takes_a_members_long_name_of_its_own_port_only() {
+    let (mut h, member) = controller();
+    let own = MeshPort::input(member);
+    let other = MeshPort::input(uid_n(0x40));
+    // Of another unit's port, from a non-member, too short or too long: no.
+    h.feed_as(
+        member,
+        op::MESH_CONFIG,
+        &metadata_frame(other, &long_name_body(LONG)),
+    );
+    h.feed_as(
+        member,
+        op::MESH_CONFIG,
+        &metadata_frame(own, &long_name_body("Fifteen bytes!!")),
+    );
+    h.feed_as(
+        member,
+        op::MESH_CONFIG,
+        &metadata_frame(own, &long_name_body(&"x".repeat(33))),
+    );
+    h.feed_as(
+        uid_n(0x55),
+        op::MESH_CONFIG,
+        &metadata_frame(MeshPort::input(uid_n(0x55)), &long_name_body(LONG)),
+    );
+    assert!(h.state.metadata.store().ports.is_empty());
+    assert!(outbox(&mut h).is_empty());
+    let generation = h.state.metadata.generation;
+    // The owner's: only the long name, the other fields ignored.
+    let body = [TV, &long_name_body(LONG)].concat();
+    h.feed_as(member, op::MESH_CONFIG, &metadata_frame(own, &body));
+    assert_eq!(h.state.metadata.long_name(own), Some(LONG));
+    assert_eq!(h.state.metadata.get(own), None);
+    assert_eq!(h.state.metadata.generation, generation + 1);
+    let sent = outbox(&mut h);
+    assert_eq!(sent.len(), 1);
+    assert_eq!(
+        sent[0],
+        (None, metadata_frame_of(own, &long_name_body(LONG)))
+    );
+}
+
+/// The frame a controller sends, its flags as the builder sets them.
+fn metadata_frame_of(port: MeshPort, body: &[u8]) -> Vec<u8> {
+    crate::wire::build_port_metadata(port, body)
+}
+
+#[test]
+fn a_members_metadata_within_its_index_pull_is_taken_whole() {
+    let (mut h, member) = controller();
+    let own = MeshPort::input(member);
+    let body = [TV, &long_name_body(LONG)].concat();
+    let frames = index_frames(member, 1, &[(own, crc32(&body))], 48);
+    h.feed_as(member, op::MESH_CONFIG, &frames[0]);
+    outbox(&mut h);
+    h.feed_as(member, op::MESH_CONFIG, &metadata_frame(own, &body));
+    assert_eq!(h.state.metadata.get(own), Some(tv_fields()));
+    assert_eq!(h.state.metadata.long_name(own), Some(LONG));
+}
+
+#[test]
+fn the_controller_drops_a_long_name_once_the_bay_reports_another() {
+    let (mut h, member) = controller();
+    let own = MeshPort::input(member);
+    let now = Instant::now();
+    let mut ev = Vec::new();
+    h.state
+        .set_port_long_name(own, Some(LONG), now, &mut ev)
+        .unwrap();
+    for kept in [LONG, &LONG[..15]] {
+        assert!(!h.state.port_name_reported(own, kept, now, &mut ev));
+    }
+    assert_eq!(h.state.metadata.long_name(own), Some(LONG));
+    outbox(&mut h);
+    let generation = h.state.metadata.generation;
+    assert!(h.state.port_name_reported(own, &LONG[..14], now, &mut ev));
+    assert_eq!(h.state.metadata.long_name(own), None);
+    assert_eq!(h.state.metadata.generation, generation + 1);
+    assert_eq!(outbox(&mut h), [(None, metadata_frame_of(own, b""))]);
+    // Nothing to drop any more.
+    assert!(!h.state.port_name_reported(own, "Other", now, &mut ev));
+}
+
+#[test]
+fn a_member_sends_its_own_long_name_every_10_s_until_the_controller_has_it() {
+    let (mut h, controller) = member();
+    let own = MeshPort::output(h.state.uid);
+    h.state.set_own_long_name(own, Some(LONG.to_owned()));
+    let start = Instant::now();
+    h.state.check_long_name_push(start);
+    let push = (
+        Some(controller),
+        metadata_frame_of(own, &long_name_body(LONG)),
+    );
+    assert_eq!(outbox(&mut h), std::slice::from_ref(&push));
+    h.state
+        .check_long_name_push(start + Duration::from_millis(9_900));
+    assert_eq!(outbox(&mut h), []);
+    h.state
+        .check_long_name_push(start + Duration::from_secs(10));
+    assert_eq!(outbox(&mut h), [push]);
+    // The controller's metadata comes back carrying it: nothing more.
+    let body = [TV, &long_name_body(LONG)].concat();
+    h.feed_as(controller, op::MESH_CONFIG, &metadata_frame(own, &body));
+    h.state
+        .check_long_name_push(start + Duration::from_secs(30));
+    assert_eq!(outbox(&mut h), []);
+    // Nor as a client in no mesh.
+    h.state
+        .set_own_long_name(own, Some("Another long bay name".to_owned()));
+    h.state.mesh_controller = DeviceUid::ZERO;
+    h.state
+        .check_long_name_push(start + Duration::from_secs(60));
+    assert_eq!(outbox(&mut h), []);
+}
+
+#[test]
+fn a_new_long_name_keeps_the_place_of_the_old() {
+    let (mut h, _) = controller();
+    let port = MeshPort::input(uid_n(0x40));
+    let held = vec![
+        PortMetadataField::new("_name", LONG),
+        PortMetadataField::new("device_type", "TV"),
+    ];
+    let store = crate::types::PortMetadataStore {
+        generation: 1,
+        ports: vec![PortMetadata { port, fields: held }],
+    };
+    h.state.metadata.restore(&store).unwrap();
+    let other = "Another long bay name";
+    h.state
+        .set_port_long_name(port, Some(other), Instant::now(), &mut Vec::new())
+        .unwrap();
+    assert_eq!(
+        h.state.metadata.store().ports[0].fields,
+        [
+            PortMetadataField::new("_name", other),
+            PortMetadataField::new("device_type", "TV"),
+        ]
+    );
+}

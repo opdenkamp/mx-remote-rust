@@ -334,6 +334,10 @@ events! {
         /// [`Remote::port_metadata`](crate::Remote::port_metadata) also reads
         /// it.
         PortMetadataChanged => on_port_metadata_changed(metadata: PortMetadata);
+        /// The long name of `port` this client holds changed, `None` when it
+        /// was removed. [`Remote::port_long_name`](crate::Remote::port_long_name)
+        /// also reads it.
+        PortLongNameChanged => on_port_long_name_changed(port: MeshPort, name: Option<String>);
         /// The generation of the port metadata this client holds changed:
         /// it took the device's index whole, or set metadata itself. What a
         /// controller persists, with

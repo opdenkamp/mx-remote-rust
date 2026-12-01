@@ -1722,6 +1722,7 @@ impl Shared {
             state.forget_silent(now, ev);
             state.check_controller_pulls(now, ev);
             state.check_metadata_index(now, metadata::next_index_interval());
+            state.check_long_name_push(now);
             let fault_changed = self.judge_paths(state, now);
             (state.devices.is_empty(), owed, fault_changed)
         });

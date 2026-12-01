@@ -165,6 +165,38 @@ pub const PORT_METADATA_KEY_MAX: usize = 31;
 /// The longest value of a port's metadata, in bytes of UTF-8.
 pub const PORT_METADATA_VALUE_MAX: usize = 255;
 
+/// The port metadata key holding a bay's long name.
+///
+/// A key starting with `_` is the system's: [`Remote::port_metadata`] does
+/// not show one and [`Remote::set_port_metadata`] neither sets nor drops one.
+///
+/// [`Remote::port_metadata`]: crate::Remote::port_metadata
+/// [`Remote::set_port_metadata`]: crate::Remote::set_port_metadata
+pub const PORT_LONG_NAME_KEY: &str = "_name";
+
+/// The shortest long name, in bytes: a name of up to
+/// [`BAY_NAME_WIRE_MAX`] is carried whole by every frame.
+pub const PORT_LONG_NAME_MIN: usize = BAY_NAME_WIRE_MAX + 1;
+
+/// The longest long name, in bytes.
+pub const PORT_LONG_NAME_MAX: usize = 32;
+
+/// The longest bay name the mesh's other frames carry, in bytes: a rename
+/// and a bay's status keep a longer one's first this many.
+pub const BAY_NAME_WIRE_MAX: usize = 15;
+
+/// Whether `reported`, a bay name as a frame carried it, is the bay's long
+/// name `long`: equal to it, or exactly its first [`BAY_NAME_WIRE_MAX`]
+/// bytes.
+pub fn port_name_matches(reported: &str, long: &str) -> bool {
+    reported == long || long.as_bytes().get(..BAY_NAME_WIRE_MAX) == Some(reported.as_bytes())
+}
+
+/// Whether `key` is a system key, which an installer neither sees nor sets.
+pub(crate) fn reserved_metadata_key(key: &str) -> bool {
+    key.starts_with('_')
+}
+
 /// A port of a mesh unit, as port metadata names it: the unit's input or its
 /// output.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -230,4 +262,19 @@ pub struct PortMetadataStore {
     pub generation: u32,
     /// Every port holding metadata, each with at least one field, by port.
     pub ports: Vec<PortMetadata>,
+}
+
+#[cfg(test)]
+mod long_name_tests {
+    use super::*;
+
+    #[test]
+    fn a_reported_name_matches_whole_or_as_the_first_15_bytes() {
+        let long = "Living Room Projector";
+        assert!(port_name_matches(long, long));
+        assert!(port_name_matches("Living Room Pro", long));
+        assert!(!port_name_matches("Living Room Pr", long), "14 bytes");
+        assert!(!port_name_matches("Living Room PrX", long));
+        assert!(!port_name_matches("", long));
+    }
 }

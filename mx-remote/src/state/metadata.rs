@@ -18,18 +18,28 @@
 //! mesh's metadata. Metadata is taken from the unit's own controller at any
 //! time, and from the sender of the index it last took for 30 s after the
 //! index started. Every unit answers a request for a port's metadata.
+//!
+//! A key starting with `_` is the system's, which the installer's API
+//! neither shows nor sets. `_name` holds a bay's long name, of 16 to 32
+//! bytes, where every other frame carries its first 15: the controller takes
+//! it from the member whose port it is, keeps it while that member reports
+//! the bay under it, and drops it once the member reports another name. A
+//! member sends its controller the long name of its own port while the
+//! controller's copy differs, at most every [`LONG_NAME_PUSH_EVERY`].
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
 use crate::event::Event;
 use crate::types::{
-    MeshPort, PortMetadata, PortMetadataField, PortMetadataStore, PORT_METADATA_MAX,
+    port_name_matches, reserved_metadata_key, MeshPort, PortMetadata, PortMetadataField,
+    PortMetadataStore, PORT_LONG_NAME_KEY, PORT_LONG_NAME_MAX, PORT_LONG_NAME_MIN,
+    PORT_METADATA_MAX,
 };
 use crate::wire::{
     build_metadata_index_pages, build_port_metadata, build_port_metadata_request, crc32,
-    decode_metadata_index, decode_port_metadata, encode_port_metadata, DeviceUid,
-    MetadataIndexEntry,
+    decode_metadata_index, decode_port_metadata, encode_port_metadata, valid_metadata_value,
+    DeviceUid, MetadataIndexEntry,
 };
 
 use super::State;
@@ -44,6 +54,33 @@ pub(crate) const METADATA_OFFER_EVERY: Duration = Duration::from_secs(60);
 
 /// How long after a change of its metadata the controller sends its index.
 pub(crate) const METADATA_INDEX_AFTER_CHANGE: Duration = Duration::from_secs(1);
+
+/// How often a member sends its controller the long names of its own ports,
+/// at most.
+pub(crate) const LONG_NAME_PUSH_EVERY: Duration = Duration::from_secs(10);
+
+/// Whether `name` is a long name: 16 to 32 bytes a port's metadata takes as
+/// a value.
+pub(crate) fn valid_long_name(name: &str) -> bool {
+    (PORT_LONG_NAME_MIN..=PORT_LONG_NAME_MAX).contains(&name.len()) && valid_metadata_value(name)
+}
+
+/// The value of `_name` in `fields`, the first when it repeats.
+fn long_name_of(fields: &[PortMetadataField]) -> Option<&str> {
+    fields
+        .iter()
+        .find(|f| f.key == PORT_LONG_NAME_KEY)
+        .map(|f| f.value.as_str())
+}
+
+/// The fields an installer sees: all but the system's.
+fn visible(fields: &[PortMetadataField]) -> Vec<PortMetadataField> {
+    fields
+        .iter()
+        .filter(|f| !reserved_metadata_key(&f.key))
+        .cloned()
+        .collect()
+}
 
 /// What a metadata or index frame carries past its kind, flags and subject:
 /// the offset, the length and the crc32 its header gives, and its body.
@@ -91,6 +128,11 @@ pub(crate) struct Metadata {
     pub(crate) index_due: Option<Instant>,
     /// Frames to send, each to one device or, with `None`, to every unit.
     pub(crate) outbox: Vec<(Option<DeviceUid>, Vec<u8>)>,
+    /// The long names this client's own ports took, which as a member it
+    /// sends its controller.
+    own_long_names: BTreeMap<MeshPort, String>,
+    /// When this client last sent its controller its long names.
+    long_names_pushed: Option<Instant>,
 }
 
 /// Why metadata can't be set or restored.
@@ -103,12 +145,27 @@ pub(crate) enum MetadataRefusal {
     /// A key is set twice, which a unit's API refuses though it takes one
     /// on the wire.
     RepeatedKey,
+    /// A key starts with `_`, which is the system's.
+    Reserved,
+    /// A long name is not 16 to 32 bytes a value takes.
+    LongName,
 }
 
 impl Metadata {
-    /// The fields of `port`, `None` when it holds none.
+    /// The fields of `port` an installer sees, `None` when it holds none.
     pub(crate) fn get(&self, port: MeshPort) -> Option<Vec<PortMetadataField>> {
-        self.ports.get(&port).map(|(fields, _)| fields.clone())
+        let fields = visible(&self.ports.get(&port)?.0);
+        (!fields.is_empty()).then_some(fields)
+    }
+
+    /// The long name of `port`, `None` when it holds none.
+    pub(crate) fn long_name(&self, port: MeshPort) -> Option<&str> {
+        long_name_of(&self.ports.get(&port)?.0)
+    }
+
+    /// Every field of `port`, the system's included.
+    fn fields(&self, port: MeshPort) -> &[PortMetadataField] {
+        self.ports.get(&port).map_or(&[], |(fields, _)| fields)
     }
 
     /// All the metadata held, with the generation.
@@ -181,7 +238,8 @@ impl Metadata {
     }
 
     /// Sets `port` to `fields`, no fields removing its metadata, reporting
-    /// a change as from `device`. Whether anything changed.
+    /// a change of the installer's fields or of the long name as from
+    /// `device`. Whether anything changed.
     fn put(
         &mut self,
         device: DeviceUid,
@@ -190,19 +248,34 @@ impl Metadata {
         crc: u32,
         ev: &mut Vec<Event>,
     ) -> bool {
-        let changed = if fields.is_empty() {
-            self.ports.remove(&port).is_some()
+        let old = if fields.is_empty() {
+            self.ports.remove(&port)
         } else {
-            let old = self.ports.insert(port, (fields.clone(), crc));
-            old.map_or(true, |(old, _)| old != fields)
+            self.ports.insert(port, (fields.clone(), crc))
         };
-        if changed {
+        let old = old.map(|(old, _)| old).unwrap_or_default();
+        if old == fields {
+            return false;
+        }
+        let shown = visible(&fields);
+        if visible(&old) != shown {
             ev.push(Event::PortMetadataChanged {
                 device,
-                metadata: PortMetadata { port, fields },
+                metadata: PortMetadata {
+                    port,
+                    fields: shown,
+                },
             });
         }
-        changed
+        let long = long_name_of(&fields);
+        if long_name_of(&old) != long {
+            ev.push(Event::PortLongNameChanged {
+                device,
+                port,
+                name: long.map(str::to_owned),
+            });
+        }
+        true
     }
 
     fn set_generation(&mut self, device: DeviceUid, generation: u32, ev: &mut Vec<Event>) {
@@ -224,14 +297,20 @@ impl State {
     /// changed, and as controller sends the port's metadata to every unit at
     /// once and the index [`METADATA_INDEX_AFTER_CHANGE`] later. No fields
     /// removes the port's metadata.
+    ///
+    /// `fields` are the installer's: one with a key starting with `_` is
+    /// refused, and the port's system fields are kept after them.
     pub(crate) fn set_port_metadata(
         &mut self,
         port: MeshPort,
-        fields: Vec<PortMetadataField>,
+        mut fields: Vec<PortMetadataField>,
         now: Instant,
         ev: &mut Vec<Event>,
     ) -> Result<(), MetadataRefusal> {
-        let encoded = encode_port_metadata(&fields).ok_or(MetadataRefusal::Invalid)?;
+        encode_port_metadata(&fields).ok_or(MetadataRefusal::Invalid)?;
+        if fields.iter().any(|f| reserved_metadata_key(&f.key)) {
+            return Err(MetadataRefusal::Reserved);
+        }
         let repeated = fields
             .iter()
             .enumerate()
@@ -239,6 +318,60 @@ impl State {
         if repeated {
             return Err(MetadataRefusal::RepeatedKey);
         }
+        let system = self.metadata.fields(port).iter();
+        fields.extend(system.filter(|f| reserved_metadata_key(&f.key)).cloned());
+        self.change_port(port, fields, now, ev)
+    }
+
+    /// Sets the long name of `port`, as [`State::set_port_metadata`] sets
+    /// its fields; `None` removes it. The installer's fields are kept, and a
+    /// long name the port holds keeps its place among them.
+    pub(crate) fn set_port_long_name(
+        &mut self,
+        port: MeshPort,
+        name: Option<&str>,
+        now: Instant,
+        ev: &mut Vec<Event>,
+    ) -> Result<(), MetadataRefusal> {
+        if name.is_some_and(|n| !valid_long_name(n)) {
+            return Err(MetadataRefusal::LongName);
+        }
+        let mut fields = self.metadata.fields(port).to_vec();
+        let at = fields.iter().position(|f| f.key == PORT_LONG_NAME_KEY);
+        fields.retain(|f| f.key != PORT_LONG_NAME_KEY);
+        if let Some(name) = name {
+            let field = PortMetadataField::new(PORT_LONG_NAME_KEY, name);
+            fields.insert(at.unwrap_or(fields.len()), field);
+        }
+        self.change_port(port, fields, now, ev)
+    }
+
+    /// Drops the long name of `port` when `reported`, the name its owner
+    /// reported for the bay, is not it. Whether it was dropped.
+    pub(crate) fn port_name_reported(
+        &mut self,
+        port: MeshPort,
+        reported: &str,
+        now: Instant,
+        ev: &mut Vec<Event>,
+    ) -> bool {
+        let stale = self
+            .metadata
+            .long_name(port)
+            .is_some_and(|long| !port_name_matches(reported, long));
+        stale && self.set_port_long_name(port, None, now, ev).is_ok()
+    }
+
+    /// Sets `port` to `fields` as this client's own change: see
+    /// [`State::set_port_metadata`].
+    fn change_port(
+        &mut self,
+        port: MeshPort,
+        fields: Vec<PortMetadataField>,
+        now: Instant,
+        ev: &mut Vec<Event>,
+    ) -> Result<(), MetadataRefusal> {
+        let encoded = encode_port_metadata(&fields).ok_or(MetadataRefusal::Invalid)?;
         let own = self.uid;
         let m = &mut self.metadata;
         if !m.put(own, port, fields, crc32(&encoded), ev) {
@@ -300,6 +433,10 @@ impl State {
     /// `crc` as its header gives them. Dropped from a sender it is not taken
     /// from, and when the body is not `total` bytes, fails the crc32, or
     /// holds a field a unit would refuse.
+    ///
+    /// As controller, from a member it does not take metadata from, only the
+    /// long name of the member's own port is taken, and set as this client
+    /// sets one.
     pub(crate) fn on_port_metadata(
         &mut self,
         sender: DeviceUid,
@@ -311,7 +448,8 @@ impl State {
         let MetadataFrame {
             total, crc, body, ..
         } = frame;
-        if !self.takes_metadata_from(sender, now) {
+        let pushed = !self.takes_metadata_from(sender, now);
+        if pushed && !(port.unit == sender && self.is_member(sender)) {
             return;
         }
         if body.len() != usize::from(total) || body.len() > PORT_METADATA_MAX {
@@ -323,7 +461,64 @@ impl State {
         let Some(fields) = decode_port_metadata(body) else {
             return;
         };
-        self.metadata.put(sender, port, fields, crc, ev);
+        if !pushed {
+            self.metadata.put(sender, port, fields, crc, ev);
+            return;
+        }
+        if let Some(name) = long_name_of(&fields).map(str::to_owned) {
+            let _ = self.set_port_long_name(port, Some(&name), now, ev);
+        }
+    }
+
+    /// Whether `sender` is a member of the mesh this client controls.
+    fn is_member(&self, sender: DeviceUid) -> bool {
+        self.controls_mesh()
+            && self
+                .device(sender)
+                .and_then(|d| d.reported_mesh_master())
+                .is_some_and(|master| master == self.uid)
+    }
+
+    /// Sets the long name this client's own `port` took, `None` when its
+    /// name is no longer long.
+    pub(crate) fn set_own_long_name(&mut self, port: MeshPort, name: Option<String>) {
+        match name {
+            Some(name) => self.metadata.own_long_names.insert(port, name),
+            None => self.metadata.own_long_names.remove(&port),
+        };
+    }
+
+    /// As a member, queues for its controller a metadata frame of each own
+    /// port whose long name the controller's copy lacks, holding only that
+    /// name, when [`LONG_NAME_PUSH_EVERY`] has passed since the last.
+    pub(crate) fn check_long_name_push(&mut self, now: Instant) {
+        let controller = self.mesh_controller;
+        if controller.is_zero() || self.controls_mesh() {
+            return;
+        }
+        let m = &mut self.metadata;
+        let due = m.long_names_pushed.map_or(true, |at| {
+            now.saturating_duration_since(at) >= LONG_NAME_PUSH_EVERY
+        });
+        if !due {
+            return;
+        }
+        let mut frames = Vec::new();
+        for (port, name) in &m.own_long_names {
+            if m.long_name(*port) == Some(name.as_str()) {
+                continue;
+            }
+            let field = PortMetadataField::new(PORT_LONG_NAME_KEY, name.as_str());
+            if let Some(encoded) = encode_port_metadata(&[field]) {
+                frames.push(build_port_metadata(*port, &encoded));
+            }
+        }
+        if frames.is_empty() {
+            return;
+        }
+        m.long_names_pushed = Some(now);
+        m.outbox
+            .extend(frames.into_iter().map(|f| (Some(controller), f)));
     }
 
     /// Takes a frame of an index from `sender`: `first` the index of its
@@ -415,11 +610,7 @@ impl State {
             return false;
         }
         if self.controls_mesh() {
-            let member = self
-                .device(sender)
-                .and_then(|d| d.reported_mesh_master())
-                .is_some_and(|master| master == self.uid);
-            return member && generation > self.metadata.generation;
+            return self.is_member(sender) && generation > self.metadata.generation;
         }
         if sender != controller {
             return false;

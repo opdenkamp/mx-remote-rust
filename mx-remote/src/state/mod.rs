@@ -35,7 +35,7 @@ pub(crate) use bay::Bay;
 pub(crate) use device::PROXY_ANNOUNCE_WINDOW;
 pub(crate) use device::{Device, HelloInfo, MeshBayChange, SdpPages, CONFIG_GRACE};
 pub(crate) use links::{BayLink, BayLinks};
-pub(crate) use metadata::{Metadata, MetadataFrame, MetadataRefusal};
+pub(crate) use metadata::{valid_long_name, Metadata, MetadataFrame, MetadataRefusal};
 use tree::Tree;
 
 /// How long a peer is heard before it counts towards a multicast fault, from
