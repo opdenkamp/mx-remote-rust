@@ -357,6 +357,28 @@ impl Remote {
         Ok(())
     }
 
+    /// Pins `controller` as the controller of the keys, under the pair key
+    /// with its public key: a controller that handed the keys over goes on as
+    /// a member of the new one. The epoch keys, mode, member list and seqs
+    /// stay as they are, so this client keeps signing and takes the new
+    /// controller's KEY and MEMBERS from the next seq on.
+    pub fn auth_pin_to(
+        &self,
+        controller: DeviceUid,
+        controller_public: &[u8; 32],
+    ) -> Result<(), ControlError> {
+        let auth = self.auth_engine()?;
+        let pinned = lock(auth).pin_to(controller, controller_public, Instant::now());
+        self.shared.deliver_auth_events();
+        if pinned {
+            Ok(())
+        } else {
+            Err(ControlError::InvalidRequest(
+                "a low-order public key refuses pairing",
+            ))
+        }
+    }
+
     /// The seq a successor continues at: 65536 above the newest KEY-kind or
     /// MEMBERS seq this client took, which is above every seq the controller
     /// it succeeds gave any peer.

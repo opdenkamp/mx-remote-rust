@@ -1115,3 +1115,54 @@ fn answers_for_a_driver_are_limited() {
     }
     assert_eq!(m.out.len(), 2);
 }
+
+/// A unit re-pinned to another controller takes that controller's KEY under
+/// the pair key with it, and keeps the keys it holds until then.
+#[test]
+fn a_unit_repinned_to_a_new_controller_takes_its_key() {
+    let mut c = Controller::new();
+    let mut m = Member::paired(&mut c, AuthMode::Signing);
+    let public = m.public();
+    let mut new = Controller::new();
+    new.keys = new_controller_keys();
+    new.seq = c.seq + 65536;
+    let new_public = *new.keys.public();
+
+    assert!(!m.engine.pin_to(OTHER, &[0; 32], m.now));
+    assert_eq!(m.engine.record().pin.map(|p| p.uid), Some(CTRL));
+
+    m.engine.take_events();
+    assert!(m.engine.pin_to(OTHER, &new_public, m.now));
+    assert_eq!(m.engine.take_events(), vec![AuthEvent::Changed]);
+    let pin = m.engine.record().pin.expect("pinned");
+    assert_eq!((pin.uid, pin.public), (OTHER, new_public));
+    assert_eq!(m.engine.controller_heard(), Some(m.now), "succession counts from the re-pin");
+    assert_eq!(m.engine.epoch(), 1);
+    assert_eq!(m.engine.record().members.len(), 3);
+
+    // The new controller's KEY, from its uid under its pair key, is taken.
+    let pair_key = new
+        .keys
+        .pair_key(OTHER, &new_public, ME, &public)
+        .expect("pair key");
+    new.seq += 1;
+    let f = KeyFields {
+        target: ME,
+        controller_public: &new_public,
+        epoch: 2,
+        seq: new.seq,
+        mode: 1,
+        flags: KEY_FLAG_ACTIVATE,
+        mesh_key: &MESH_KEY_2,
+    };
+    m.auth(&auth(OTHER, &msg::key(OTHER, &f, &[3; 24], &pair_key)));
+    assert_eq!(m.engine.epoch(), 2);
+    let ack = m.sent();
+    assert!(
+        matches!(
+            ack[..],
+            [(_, Some(AuthMsg::KeyAck { epoch: 2, .. }), OTHER)]
+        ),
+        "{ack:?}"
+    );
+}

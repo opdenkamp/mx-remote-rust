@@ -339,6 +339,26 @@ impl Engine {
         self.events.push(AuthEvent::Changed);
     }
 
+    /// Pins `controller` as the controller of the keys, keeping the epoch
+    /// keys, mode, member list and seqs: a controller that handed the keys
+    /// over goes on as a member. `false`, changing nothing, for a low-order
+    /// public key.
+    pub(crate) fn pin_to(&mut self, controller: DeviceUid, public: &Public, now: Instant) -> bool {
+        let me = self.me;
+        let keys = self.key_pair();
+        let Some(pair_key) = keys.pair_key(controller, public, me, keys.public()) else {
+            return false;
+        };
+        self.rec.pin = Some(Pin {
+            uid: controller,
+            public: *public,
+            pair_key,
+        });
+        self.pinned_heard = Some(now);
+        self.persist();
+        true
+    }
+
     /// Replaces the whole record: for the controller of the keys, which sets
     /// its own state.
     pub(crate) fn set_record(&mut self, rec: Record) {
