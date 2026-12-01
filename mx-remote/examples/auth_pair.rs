@@ -68,9 +68,14 @@ fn main() -> std::io::Result<()> {
     remote.start()?;
 
     std::thread::sleep(Duration::from_secs(seconds));
-    match remote.auth_status() {
-        Some(s) => println!("final: {s:#?}"),
-        None => println!("final: no status"),
+    if let Some(s) = remote.auth_status() {
+        println!(
+            "final: mode {:?}, epoch {} (next {}), {} frames verified",
+            s.mode, s.epoch, s.next_epoch, s.verified_frames
+        );
+        for peer in &s.peers {
+            println!("  keyed peer {}  {}", peer.uid, peer.fingerprint);
+        }
     }
     remote.close();
     Ok(())
