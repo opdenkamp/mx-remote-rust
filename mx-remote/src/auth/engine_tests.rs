@@ -1136,7 +1136,11 @@ fn a_unit_repinned_to_a_new_controller_takes_its_key() {
     assert_eq!(m.engine.take_events(), vec![AuthEvent::Changed]);
     let pin = m.engine.record().pin.expect("pinned");
     assert_eq!((pin.uid, pin.public), (OTHER, new_public));
-    assert_eq!(m.engine.controller_heard(), Some(m.now), "succession counts from the re-pin");
+    assert_eq!(
+        m.engine.controller_heard(),
+        Some(m.now),
+        "succession counts from the re-pin"
+    );
     assert_eq!(m.engine.epoch(), 1);
     assert_eq!(m.engine.record().members.len(), 3);
 
