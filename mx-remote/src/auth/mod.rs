@@ -17,6 +17,12 @@ pub(crate) mod store;
 
 pub use engine::AuthEvent;
 
+/// The key id an epoch's mesh key gives: what a signed frame's trailer
+/// names it by, and what [`AuthEvent::StaleEpoch`] reports.
+pub fn auth_key_id(mesh_key: &[u8; 32]) -> u32 {
+    crypto::EpochKeys::derive(mesh_key).key_id
+}
+
 /// The engine, shared by the receive path and the transmit path.
 pub(crate) type Shared = std::sync::Arc<std::sync::Mutex<engine::Engine>>;
 

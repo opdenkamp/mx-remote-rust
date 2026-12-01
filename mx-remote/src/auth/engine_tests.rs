@@ -639,19 +639,27 @@ fn a_foreign_key_id() {
     assert_eq!(m.receive(&sealed), Verdict::Drop);
     assert_eq!(m.engine.take_events(), vec![]);
 
-    // From a keyed member, it is reported, at most once a minute.
+    // From a keyed member, it is reported with the key id it named, at most
+    // once a minute per key id.
+    let stale = AuthEvent::StaleEpoch {
+        peer: OTHER,
+        key_id: crate::auth_key_id(&foreign),
+    };
     m.receive(&c.signed(&ping(OTHER), &foreign));
     m.receive(&c.signed(&ping(OTHER), &foreign));
+    assert_eq!(m.engine.take_events(), vec![stale.clone()]);
+    let other = [0x78; 32];
+    m.receive(&c.signed(&ping(OTHER), &other));
     assert_eq!(
         m.engine.take_events(),
-        vec![AuthEvent::StaleEpoch { peer: OTHER }]
+        vec![AuthEvent::StaleEpoch {
+            peer: OTHER,
+            key_id: crate::auth_key_id(&other),
+        }]
     );
     m.later(Duration::from_secs(60));
     m.receive(&c.signed(&ping(OTHER), &foreign));
-    assert_eq!(
-        m.engine.take_events(),
-        vec![AuthEvent::StaleEpoch { peer: OTHER }]
-    );
+    assert_eq!(m.engine.take_events(), vec![stale]);
 }
 
 #[test]

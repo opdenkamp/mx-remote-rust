@@ -76,10 +76,13 @@ pub enum AuthEvent {
         seq: u32,
     },
     /// A keyed peer signed under a key id this client does not hold: it lost
-    /// or missed a rekey. Reported at most once a minute per peer.
+    /// or missed a rekey. Reported at most once a minute per peer and key id.
     StaleEpoch {
         /// The peer.
         peer: DeviceUid,
+        /// The key id it signed under
+        /// ([`auth_key_id`](crate::auth_key_id) of that epoch's mesh key).
+        key_id: u32,
     },
 }
 
@@ -154,7 +157,7 @@ pub(crate) struct Engine {
     handed_over_from: Option<(DeviceUid, u32)>,
     last_verified: HashMap<DeviceUid, Instant>,
     pinned_heard: Option<Instant>,
-    stale_reported: HashMap<DeviceUid, Instant>,
+    stale_reported: HashMap<(DeviceUid, u32), Instant>,
     plain: HashMap<DeviceUid, PlainCount>,
     events: Vec<AuthEvent>,
     verified_frames: u64,
@@ -395,7 +398,7 @@ impl Engine {
         let sender = signed.sender();
         let Some(keys) = self.keys_for(signed.key_id()).cloned() else {
             if self.is_member(sender) {
-                self.report_stale(sender, now);
+                self.report_stale(sender, signed.key_id(), now);
             }
             return match signed.strip_unsealed() {
                 Some(frame) => self.plain(frame, now),
@@ -498,13 +501,13 @@ impl Engine {
         }
     }
 
-    fn report_stale(&mut self, peer: DeviceUid, now: Instant) {
-        let due = self.stale_reported.get(&peer).map_or(true, |t| {
+    fn report_stale(&mut self, peer: DeviceUid, key_id: u32, now: Instant) {
+        let due = self.stale_reported.get(&(peer, key_id)).map_or(true, |t| {
             now.saturating_duration_since(*t) >= STALE_EPOCH_EVERY
         });
         if due {
-            self.stale_reported.insert(peer, now);
-            self.events.push(AuthEvent::StaleEpoch { peer });
+            self.stale_reported.insert((peer, key_id), now);
+            self.events.push(AuthEvent::StaleEpoch { peer, key_id });
         }
     }
 

@@ -129,6 +129,7 @@ fn epoch_keys_and_key_ids() {
         unhex("c8e20e2c9eadf90d8c1780f61479f4af2332f8d2abde2215a7e62f8fdf36880b")
     );
     assert_eq!(e1.key_id, 0x3a69_00bf);
+    assert_eq!(crate::auth_key_id(&mesh_key_1()), 0x3a69_00bf);
 
     let e2 = EpochKeys::derive(&run(0xE0));
     assert_eq!(

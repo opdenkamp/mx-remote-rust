@@ -89,7 +89,7 @@ mod types;
 mod wire;
 
 #[cfg(feature = "auth")]
-pub use auth::{AuthEvent, AuthMode, AuthStore, FileAuthStore};
+pub use auth::{auth_key_id, AuthEvent, AuthMode, AuthStore, FileAuthStore};
 pub use event::{Event, EventHandler};
 #[cfg(feature = "auth")]
 pub use runtime::{AuthFrame, AuthPeer, AuthResend, AuthStatus, KeyControllerState};
