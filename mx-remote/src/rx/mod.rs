@@ -159,6 +159,7 @@ pub(crate) fn process_frame_on(
                     verified,
                     authority,
                 } => {
+                    state.auth_passed = Some((frame.clone(), verified));
                     unsigned = frame;
                     (&unsigned[..], verified, authority)
                 }

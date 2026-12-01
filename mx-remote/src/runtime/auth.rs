@@ -152,6 +152,26 @@ impl Remote {
         self.shared.deliver_auth_events();
     }
 
+    /// When `peer` last sent a frame that verified, `None` when none has since
+    /// this client started.
+    pub fn auth_last_verified(&self, peer: DeviceUid) -> Option<Instant> {
+        self.shared
+            .auth
+            .as_ref()
+            .and_then(|auth| lock(auth).last_verified(peer))
+    }
+
+    /// When the pinned controller of the keys was last heard as succession
+    /// counts it: a frame that verified, or in mode off any frame. `None`
+    /// when it has not been since this client started; a successor then
+    /// counts its silence from the start.
+    pub fn auth_controller_heard(&self) -> Option<Instant> {
+        self.shared
+            .auth
+            .as_ref()
+            .and_then(|auth| lock(auth).controller_heard())
+    }
+
     /// The plain frames a keyed peer sent while it had sent no verified frame
     /// for a minute, this hour and the hour before: a peer that keeps sending
     /// plain has lost its key.

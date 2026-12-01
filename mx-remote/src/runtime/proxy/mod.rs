@@ -204,7 +204,9 @@ impl Shared {
                     joined |= matches!(status, ProxyJoinStatus::Joined { .. });
                     self.handler.on_proxy_join_status(status);
                 }
-                Out::Frame(from, frame) => self.process_datagram_on(&frame, from, None),
+                Out::Frame(from, frame) => {
+                    let _ = self.process_datagram_on(&frame, from, None);
+                }
             }
         }
         // A new session: the mesh learns of this client and is asked for

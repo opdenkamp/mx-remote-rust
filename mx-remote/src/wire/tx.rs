@@ -228,6 +228,9 @@ pub(crate) struct Sent {
     pub(crate) frame: Vec<u8>,
     /// The endpoints it went by, in the order written.
     pub(crate) paths: Vec<Path>,
+    /// Whether it went signed; `frame` is then the frame before signing.
+    #[cfg(feature = "auth")]
+    pub(crate) signed: bool,
 }
 
 /// Where every frame goes instead of the mesh endpoints, in a client that
@@ -422,13 +425,20 @@ impl Tx {
                 } => Some(*uid),
                 _ => None,
             };
-            let datagrams = crate::auth::lock(auth).outbound(frame, direct_to);
+            let datagrams = crate::auth::lock(auth).outbound(frame.clone(), direct_to);
+            let signed = datagrams.first() != Some(&frame);
             let mut first = None;
             for datagram in datagrams {
                 let sent = self.tapped_write(datagram, endpoints);
                 first.get_or_insert(sent);
             }
-            return first.expect("outbound returns at least the frame");
+            return first
+                .expect("outbound returns at least the frame")
+                .map(|sent| Sent {
+                    frame,
+                    signed,
+                    ..sent
+                });
         }
         self.tapped_write(frame, endpoints)
     }
@@ -471,6 +481,8 @@ impl Tx {
                 bytes,
                 frame,
                 paths: Vec::new(),
+                #[cfg(feature = "auth")]
+                signed: false,
             });
         }
         let conn = self.conn.as_ref().ok_or(SendError::NotConnected)?;
@@ -479,6 +491,8 @@ impl Tx {
             bytes,
             paths: conn.paths_for(endpoints),
             frame,
+            #[cfg(feature = "auth")]
+            signed: false,
         })
     }
 }

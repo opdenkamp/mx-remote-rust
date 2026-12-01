@@ -66,6 +66,15 @@ pub enum AuthEvent {
         /// Its public key.
         public: [u8; 32],
     },
+    /// A HANDOVER named this client the controller of the keys: it is now
+    /// pinned to itself. It continues the seq at `seq + 65536`, pairs with
+    /// every peer, and rekeys with ACTIVATE.
+    HandedOver {
+        /// The controller that handed the keys over.
+        from: DeviceUid,
+        /// The HANDOVER's seq.
+        seq: u32,
+    },
     /// A keyed peer signed under a key id this client does not hold: it lost
     /// or missed a rekey. Reported at most once a minute per peer.
     StaleEpoch {
@@ -412,6 +421,17 @@ impl Engine {
             AuthMsg::Response { target, nonce } if target == self.me => Some(nonce),
             _ => None,
         }
+    }
+
+    /// When `peer` last sent a frame that verified, since this client started.
+    pub(crate) fn last_verified(&self, peer: DeviceUid) -> Option<Instant> {
+        self.last_verified.get(&peer).copied()
+    }
+
+    /// When the pinned controller was last heard as the succession rule
+    /// counts it: a verified frame, or in mode off any frame.
+    pub(crate) fn controller_heard(&self) -> Option<Instant> {
+        self.pinned_heard
     }
 
     /// How many received frames verified since this client started.
@@ -826,6 +846,12 @@ impl Engine {
         self.rec.last_key_seq = h.seq;
         self.handed_over_from = Some((sender, h.seq));
         self.persist();
+        if h.controller == me {
+            self.events.push(AuthEvent::HandedOver {
+                from: sender,
+                seq: h.seq,
+            });
+        }
         self.ack(sender, self.epoch(), h.seq, out);
     }
 

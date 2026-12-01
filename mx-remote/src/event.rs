@@ -110,6 +110,12 @@ macro_rules! events {
             ///   [`Remote::send_raw`](crate::Remote::send_raw) is left out,
             ///   its caller having it already.
             ///
+            /// While this client authenticates frames, each comes here as it
+            /// would have arrived or gone unsigned, after the checks a signed
+            /// frame passes; one frame authentication drops never comes.
+            /// [`on_mesh_frame_auth`](Self::on_mesh_frame_auth) says which
+            /// were signed.
+            ///
             /// Nothing an announce interface carries
             /// ([`Config::announce_interfaces`](crate::Config::announce_interfaces))
             /// comes here. It runs on the thread that received or sent the
@@ -121,6 +127,24 @@ macro_rules! events {
                 direction: crate::raw::Direction,
                 endpoint: crate::raw::Endpoint,
             ) {
+            }
+
+            /// [`on_mesh_frame`](Self::on_mesh_frame) while this client
+            /// authenticates frames ([`Config::auth`](crate::Config::auth)),
+            /// with whether the frame was signed: received, that its tag
+            /// verified; sent, that this client signed it.
+            ///
+            /// The default hands the frame to `on_mesh_frame`.
+            #[cfg(feature = "auth")]
+            fn on_mesh_frame_auth(
+                &self,
+                frame: &[u8],
+                direction: crate::raw::Direction,
+                endpoint: crate::raw::Endpoint,
+                signed: bool,
+            ) {
+                let _ = signed;
+                self.on_mesh_frame(frame, direction, endpoint);
             }
 
             /// Where this client's join to a controller's driver proxy stands

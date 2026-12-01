@@ -1003,3 +1003,43 @@ fn a_members_page_of_29_is_refused() {
     assert_eq!(m.sent(), vec![]);
     assert_eq!(m.engine.record().members.len(), 3);
 }
+
+/// A HANDOVER naming this unit pins it to itself and says so.
+#[test]
+fn a_handover_to_this_unit_is_reported() {
+    let mut c = Controller::new();
+    let mut m = Member::paired(&mut c, AuthMode::Signing);
+    let public = m.public();
+    // The member list must hold this unit's key for the HANDOVER to name it.
+    let mut rec = m.engine.record().clone();
+    for (uid, p) in &mut rec.members {
+        if *uid == ME {
+            *p = public;
+        }
+    }
+    m.engine.set_record(rec);
+    m.engine.take_events();
+    c.seq += 1;
+    m.auth(&auth(
+        CTRL,
+        &msg::handover(
+            CTRL,
+            ME,
+            ME,
+            &public,
+            c.seq,
+            &[0x61; 24],
+            &c.pair_key(&public),
+        ),
+    ));
+    assert_eq!(m.engine.record().pin.map(|p| p.uid), Some(ME));
+    let events = m.engine.take_events();
+    assert!(
+        events.contains(&AuthEvent::HandedOver {
+            from: CTRL,
+            seq: c.seq
+        }),
+        "{events:?}"
+    );
+    assert!(m.engine.last_verified(CTRL).is_none());
+}

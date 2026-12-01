@@ -100,6 +100,10 @@ pub(crate) struct State {
     /// What frame authentication asked to send while a datagram was handled.
     #[cfg(feature = "auth")]
     pub(crate) auth_outbox: Vec<crate::auth::engine::Outbound>,
+    /// The last datagram frame authentication passed, as it would have
+    /// arrived unsigned, and whether it verified: what the mesh tap hands on.
+    #[cfg(feature = "auth")]
+    pub(crate) auth_passed: Option<(Vec<u8>, bool)>,
     /// Set while a frame that carries no management or controller authority
     /// is handled: every check of either then fails for its sender.
     pub(crate) authority_withheld: bool,
@@ -172,6 +176,8 @@ impl State {
             auth: None,
             #[cfg(feature = "auth")]
             auth_outbox: Vec::new(),
+            #[cfg(feature = "auth")]
+            auth_passed: None,
             authority_withheld: false,
             controller_pulls: Vec::new(),
             controller_asks: Vec::new(),

@@ -36,7 +36,11 @@ impl AuthStore for MemStore {
 }
 
 #[derive(Default)]
-struct Events(Mutex<Vec<AuthEvent>>, Mutex<u32>);
+struct Events(
+    Mutex<Vec<AuthEvent>>,
+    Mutex<u32>,
+    Mutex<Vec<(Vec<u8>, bool)>>,
+);
 
 impl EventHandler for Events {
     fn on_auth(&self, event: AuthEvent) {
@@ -45,6 +49,18 @@ impl EventHandler for Events {
 
     fn on_reboot_requested(&self, _device: DeviceUid, _request: crate::types::RebootRequest) {
         *self.1.lock().expect("lock") += 1;
+    }
+
+    fn on_mesh_frame_auth(
+        &self,
+        frame: &[u8],
+        direction: crate::raw::Direction,
+        _endpoint: crate::raw::Endpoint,
+        signed: bool,
+    ) {
+        if direction == crate::raw::Direction::Received {
+            self.2.lock().expect("lock").push((frame.to_vec(), signed));
+        }
     }
 }
 
@@ -340,4 +356,102 @@ fn enforced_mode_withholds_authority_from_a_plain_frame() {
         member.hear(&stranger);
         assert_eq!(*member.events.1.lock().expect("lock"), taken, "{mode:?}");
     }
+}
+
+/// The mesh tap hands a relaying caller each frame as it would have arrived
+/// unsigned, with whether it verified, and never one that failed.
+#[test]
+fn the_mesh_tap_hands_on_frames_unsigned() {
+    let ctrl = Unit::new(10);
+    let member = Unit::new(30);
+    member.knows(&ctrl);
+    ctrl.knows(&member);
+    member.remote.set_mesh_controller(ctrl.uid());
+    let member_public = member.remote.auth_public_key().expect("auth");
+    let ctrl_public = ctrl.remote.auth_public_key().expect("auth");
+    let mesh_key = [0xC0; 32];
+    let members = vec![(ctrl.uid(), ctrl_public), (member.uid(), member_public)];
+    ctrl.remote
+        .auth_set_key_controller(&KeyControllerState::new(
+            (1, mesh_key),
+            AuthMode::Signing,
+            members,
+        ))
+        .expect("auth");
+    let _ = ctrl.remote.auth_send_pair(member.uid());
+    member.hear(&ctrl);
+    let key = ctrl
+        .remote
+        .auth_build_key(
+            member.uid(),
+            &member_public,
+            1,
+            &mesh_key,
+            AuthMode::Signing,
+            true,
+            1,
+        )
+        .expect("key");
+    let _ = ctrl.remote.auth_send(&key);
+    member.hear(&ctrl);
+    member.tap.clear();
+
+    // Learn the controller's session: its first signed frame is challenged.
+    let deliver = |f: &[u8]| {
+        member
+            .remote
+            .shared
+            .receive_on(f, FROM, Path::Multicast, Some(Path::Multicast))
+    };
+    let ping = |unit: &Unit| {
+        let _ = unit
+            .remote
+            .shared
+            .send(&Addressee::Broadcast, op::SYS_PING, &[]);
+        let f = unit.tap.frames();
+        unit.tap.clear();
+        f
+    };
+    for f in ping(&ctrl) {
+        deliver(&f);
+    }
+    for f in member.tap.frames() {
+        ctrl.remote.shared.process_datagram(&f, FROM);
+    }
+    member.tap.clear();
+    for f in ctrl.tap.frames() {
+        deliver(&f);
+    }
+    ctrl.tap.clear();
+    member.events.2.lock().expect("lock").clear();
+
+    let signed = ping(&ctrl);
+    assert!(Signed::parse(&signed[0]).is_some());
+    deliver(&signed[0]);
+    let tapped = std::mem::take(&mut *member.events.2.lock().expect("lock"));
+    assert_eq!(tapped.len(), 1, "{tapped:?}");
+    assert!(tapped[0].1, "verified");
+    assert!(Signed::parse(&tapped[0].0).is_none(), "handed on unsigned");
+    assert_eq!(
+        tapped[0].0.len(),
+        signed[0].len() - crate::auth::frame::TRAILER_LEN
+    );
+
+    let mut forged = ping(&ctrl).remove(0);
+    let last = forged.len() - 1;
+    forged[last] ^= 1;
+    deliver(&forged);
+    assert!(
+        member.events.2.lock().expect("lock").is_empty(),
+        "a forged frame was tapped"
+    );
+
+    let stranger = Unit::new(50);
+    member.knows(&stranger);
+    member.events.2.lock().expect("lock").clear();
+    for f in ping(&stranger) {
+        deliver(&f);
+    }
+    let tapped = std::mem::take(&mut *member.events.2.lock().expect("lock"));
+    assert_eq!(tapped.iter().map(|t| t.1).collect::<Vec<_>>(), [false]);
 }

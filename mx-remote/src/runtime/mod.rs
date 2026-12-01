@@ -1309,16 +1309,37 @@ impl Shared {
     /// to this client, which asks for exactly that.
     #[cfg(test)]
     fn process_datagram(&self, data: &[u8], from: Ipv4Addr) {
-        self.process_datagram_on(data, from, None);
+        let _ = self.process_datagram_on(data, from, None);
     }
 
     /// [`Self::process_datagram`] for a datagram that arrived by a known one
     /// of two endpoints.
-    fn process_datagram_on(&self, data: &[u8], from: Ipv4Addr, path: Option<Path>) {
+    ///
+    /// Returns the frame frame authentication passed, as it would have
+    /// arrived unsigned, and whether it verified; `None` without it.
+    fn process_datagram_on(
+        &self,
+        data: &[u8],
+        from: Ipv4Addr,
+        path: Option<Path>,
+    ) -> Option<(Vec<u8>, bool)> {
+        let passed;
         let (events, hello_requested, state_requests, osd_requests, controller_requests) = {
             let mut state = lock(&self.state);
             let now = Instant::now();
+            #[cfg(feature = "auth")]
+            {
+                state.auth_passed = None;
+            }
             let events = process_frame_on(&mut state, data, Some(from), path, now);
+            #[cfg(feature = "auth")]
+            {
+                passed = state.auth_passed.take();
+            }
+            #[cfg(not(feature = "auth"))]
+            {
+                passed = None;
+            }
             #[cfg(feature = "auth")]
             let auth_outbox = std::mem::take(&mut state.auth_outbox);
             #[cfg(feature = "auth")]
@@ -1362,6 +1383,7 @@ impl Shared {
         }
         self.send_controller_asks();
         self.send_metadata_outbox();
+        passed
     }
 
     /// Takes a datagram the endpoint on `socket` received: hands it on whole
@@ -1373,6 +1395,13 @@ impl Shared {
             #[cfg(feature = "proxy")]
             if let Some(peer) = self.peer() {
                 self.proxy_overheard(&peer, data, from);
+            }
+            return;
+        }
+        #[cfg(feature = "auth")]
+        if self.auth.is_some() {
+            if let Some((frame, verified)) = self.process_datagram_on(data, from, path) {
+                self.tap_received_auth(&frame, verified, from, socket);
             }
             return;
         }

@@ -55,6 +55,16 @@ impl Shared {
     /// each endpoint it went by.
     pub(super) fn tap_sent(&self, sent: &Sent) {
         for path in &sent.paths {
+            #[cfg(feature = "auth")]
+            if self.auth.is_some() {
+                self.handler.on_mesh_frame_auth(
+                    &sent.frame,
+                    Direction::Sent,
+                    endpoint(*path),
+                    sent.signed,
+                );
+                continue;
+            }
             self.handler
                 .on_mesh_frame(&sent.frame, Direction::Sent, endpoint(*path));
         }
@@ -71,6 +81,20 @@ impl Shared {
         }
         self.handler
             .on_mesh_frame(data, Direction::Received, endpoint(by));
+    }
+
+    /// [`Self::tap_received`] for a frame frame authentication passed, as it
+    /// would have arrived unsigned.
+    #[cfg(feature = "auth")]
+    pub(super) fn tap_received_auth(&self, frame: &[u8], verified: bool, from: Ipv4Addr, by: Path) {
+        if FrameHeader::parse_accepted(frame).is_none() {
+            return;
+        }
+        if lock(&self.own_addresses).holds(from, Instant::now(), host_addresses) {
+            return;
+        }
+        self.handler
+            .on_mesh_frame_auth(frame, Direction::Received, endpoint(by), verified);
     }
 }
 
