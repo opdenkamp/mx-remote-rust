@@ -39,6 +39,13 @@ hkdf = { version = "0.12.4", optional = true }
 hmac = { version = "0.12.1", optional = true }
 sha2 = { version = "0.10.8", optional = true }
 
+# Frame authentication (the `auth` feature): X25519 pairing,
+# XChaCha20-Poly1305 for key management, and the bare XChaCha20 stream that
+# seals a frame. The same RustCrypto generation as the proxy's crates.
+chacha20 = { version = "0.9.1", optional = true }
+chacha20poly1305 = { version = "0.10.1", optional = true }
+x25519-dalek = { version = "2.0.1", optional = true, default-features = false, features = ["static_secrets"] }
+
 [package.metadata.docs.rs]
 # The peer mode's API exists only with the proxy feature.
 all-features = true
@@ -47,6 +54,10 @@ all-features = true
 # The driver proxy's peer mode: joining a OneIP controller over UDP 8813 and
 # reaching the mesh behind it. Finding a proxy controller needs no feature.
 proxy = ["dep:aes-gcm", "dep:hkdf", "dep:hmac", "dep:sha2"]
+
+# Frame authentication: signing and verifying frames, pairing with the
+# controller of the keys, and taking the mesh keys it sends (opcode 0x5A).
+auth = ["dep:chacha20", "dep:chacha20poly1305", "dep:hmac", "dep:sha2", "dep:x25519-dalek"]
 
 # Which address a datagram was sent to, which a unit judges its path by: a
 # frame to a multicast group came by multicast, and one to a unicast address

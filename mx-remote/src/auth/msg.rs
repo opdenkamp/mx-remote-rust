@@ -1,0 +1,482 @@
+// Author: Lars Op den Kamp (lars@opdenkamp-it.nl)
+// Copyright (c) 2026 Op den Kamp IT Solutions
+
+//! The payloads of opcode 0x5A, stamped 0x37.
+//!
+//! Every op starts with the same 20 bytes, and every op has an exact length:
+//!
+//! ```text
+//! 0   u8 op | 1 pad[3] | 4 uid[16] target (all zero = every unit)
+//! ```
+//!
+//! KEY, MEMBERS, HANDOVER and SUCCESSION are locked with XChaCha20-Poly1305
+//! under the pair key. Their associated data is the 24-byte header as sent
+//! followed by every payload byte before the nonce; the ciphertext follows the
+//! nonce, then the 16-byte mac.
+
+use super::crypto::{lock, unlock, Key, Nonce24, Public, AEAD_MAC_LEN};
+use crate::wire::{DeviceUid, HEADER_LEN, MAGIC, UID_LEN};
+
+/// The stamp every 0x5A frame carries, and the protocol version that announces
+/// a unit verifies signed frames and pairs.
+pub(crate) const AUTH_PROTOCOL: u16 = 0x37;
+
+/// The 0x5A opcode itself.
+pub(crate) const AUTH_OPCODE: u16 = 0x5A;
+
+/// The ops of 0x5A. 7 is unassigned.
+pub(crate) mod auth_op {
+    pub(crate) const CHALLENGE: u8 = 0;
+    pub(crate) const RESPONSE: u8 = 1;
+    pub(crate) const PUBKEY: u8 = 2;
+    pub(crate) const KEY: u8 = 3;
+    pub(crate) const KEY_ACK: u8 = 4;
+    pub(crate) const MEMBERS: u8 = 5;
+    pub(crate) const HANDOVER: u8 = 6;
+    pub(crate) const PAIR: u8 = 8;
+    pub(crate) const SUCCESSION: u8 = 9;
+}
+
+/// Set in KEY's flags: the key becomes current on receipt.
+pub(crate) const KEY_FLAG_ACTIVATE: u8 = 1;
+
+/// The most keyed peers one MEMBERS page carries.
+pub(crate) const MEMBERS_PER_PAGE: usize = 28;
+
+/// One MEMBERS entry: a keyed peer's uid and public key.
+const MEMBER_ENTRY_LEN: usize = UID_LEN + 32;
+
+const COMMON_LEN: usize = 20;
+const CHALLENGE_LEN: usize = 36;
+const PUBKEY_LEN: usize = 52;
+const KEY_LEN: usize = 136;
+const KEY_ACK_LEN: usize = 28;
+const MEMBERS_FIXED_LEN: usize = 72;
+const HANDOVER_LEN: usize = 120;
+const SUCCESSION_LEN: usize = 108;
+
+const KEY_NONCE_AT: usize = 64;
+const MEMBERS_NONCE_AT: usize = 32;
+const HANDOVER_NONCE_AT: usize = 80;
+const SUCCESSION_NONCE_AT: usize = 68;
+
+/// A challenge or response nonce.
+pub(crate) type ChallengeNonce = [u8; 16];
+
+fn u16_at(b: &[u8], at: usize) -> u16 {
+    u16::from_le_bytes([b[at], b[at + 1]])
+}
+
+fn u32_at(b: &[u8], at: usize) -> u32 {
+    u32::from_le_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]])
+}
+
+fn array<const N: usize>(b: &[u8], at: usize) -> [u8; N] {
+    let mut out = [0u8; N];
+    out.copy_from_slice(&b[at..at + N]);
+    out
+}
+
+fn uid_at(b: &[u8], at: usize) -> DeviceUid {
+    DeviceUid::from_array(array(b, at))
+}
+
+/// The header a key-management frame is sent with, which its associated data
+/// starts with.
+pub(crate) fn plain_header(sender: DeviceUid, len: usize) -> [u8; HEADER_LEN] {
+    let mut h = [0u8; HEADER_LEN];
+    h[..2].copy_from_slice(&MAGIC);
+    h[2..4].copy_from_slice(&AUTH_PROTOCOL.to_le_bytes());
+    h[4..20].copy_from_slice(sender.as_bytes());
+    h[20..22].copy_from_slice(&AUTH_OPCODE.to_le_bytes());
+    h[22..24].copy_from_slice(&(len as u16).to_le_bytes());
+    h
+}
+
+fn common(op: u8, target: DeviceUid, len: usize) -> Vec<u8> {
+    let mut p = Vec::with_capacity(len);
+    p.extend_from_slice(&[op, 0, 0, 0]);
+    p.extend_from_slice(target.as_bytes());
+    p
+}
+
+/// Locks the tail of `payload` (everything after the nonce, mac excluded,
+/// which `payload` does not yet carry) and appends the mac.
+fn lock_tail(payload: &mut Vec<u8>, nonce_at: usize, sender: DeviceUid, key: &Key) {
+    let total = payload.len() + AEAD_MAC_LEN;
+    let mut ad = Vec::with_capacity(HEADER_LEN + nonce_at);
+    ad.extend_from_slice(&plain_header(sender, total));
+    ad.extend_from_slice(&payload[..nonce_at]);
+    let nonce: Nonce24 = array(payload, nonce_at);
+    let mac = lock(key, &nonce, &ad, &mut payload[nonce_at + 24..]);
+    payload.extend_from_slice(&mac);
+}
+
+/// Unlocks a locked op whose nonce is at `nonce_at`, given the header it
+/// arrived with, and returns its plaintext.
+fn unlock_tail(header: &[u8], payload: &[u8], nonce_at: usize, key: &Key) -> Option<Vec<u8>> {
+    let mac_at = payload.len() - AEAD_MAC_LEN;
+    let mut ad = Vec::with_capacity(HEADER_LEN + nonce_at);
+    ad.extend_from_slice(header.get(..HEADER_LEN)?);
+    ad.extend_from_slice(&payload[..nonce_at]);
+    let nonce: Nonce24 = array(payload, nonce_at);
+    let mac: [u8; AEAD_MAC_LEN] = array(payload, mac_at);
+    let mut text = payload[nonce_at + 24..mac_at].to_vec();
+    unlock(key, &nonce, &ad, &mut text, &mac).then_some(text)
+}
+
+/// A decoded 0x5A payload.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum AuthMsg {
+    Challenge {
+        target: DeviceUid,
+        nonce: ChallengeNonce,
+    },
+    Response {
+        target: DeviceUid,
+        nonce: ChallengeNonce,
+    },
+    Pubkey {
+        target: DeviceUid,
+        public: Public,
+    },
+    Key(LockedKey),
+    KeyAck {
+        target: DeviceUid,
+        epoch: u32,
+        seq: u32,
+    },
+    Members(LockedMembers),
+    Handover(LockedHandover),
+    Pair {
+        target: DeviceUid,
+    },
+    Succession(LockedSuccession),
+}
+
+impl AuthMsg {
+    /// Decodes a 0x5A payload, or `None` for an unknown op or a length that is
+    /// not exactly the op's.
+    pub(crate) fn parse(p: &[u8]) -> Option<Self> {
+        if p.len() < COMMON_LEN {
+            return None;
+        }
+        let target = uid_at(p, 4);
+        let exact = |n: usize| (p.len() == n).then_some(());
+        Some(match p[0] {
+            auth_op::CHALLENGE => {
+                exact(CHALLENGE_LEN)?;
+                Self::Challenge {
+                    target,
+                    nonce: array(p, 20),
+                }
+            }
+            auth_op::RESPONSE => {
+                exact(CHALLENGE_LEN)?;
+                Self::Response {
+                    target,
+                    nonce: array(p, 20),
+                }
+            }
+            auth_op::PUBKEY => {
+                exact(PUBKEY_LEN)?;
+                Self::Pubkey {
+                    target,
+                    public: array(p, 20),
+                }
+            }
+            auth_op::KEY => {
+                exact(KEY_LEN)?;
+                Self::Key(LockedKey {
+                    target,
+                    controller_public: array(p, 20),
+                    epoch: u32_at(p, 52),
+                    seq: u32_at(p, 56),
+                    mode: p[60],
+                    flags: p[61],
+                    payload: p.to_vec(),
+                })
+            }
+            auth_op::KEY_ACK => {
+                exact(KEY_ACK_LEN)?;
+                Self::KeyAck {
+                    target,
+                    epoch: u32_at(p, 20),
+                    seq: u32_at(p, 24),
+                }
+            }
+            auth_op::MEMBERS => {
+                let count = usize::from(*p.get(22)?) | usize::from(*p.get(23)?) << 8;
+                exact(MEMBERS_FIXED_LEN + MEMBER_ENTRY_LEN * count)?;
+                Self::Members(LockedMembers {
+                    target,
+                    page: p[20],
+                    pages: p[21],
+                    count: u16_at(p, 22),
+                    seq: u32_at(p, 24),
+                    payload: p.to_vec(),
+                })
+            }
+            auth_op::HANDOVER => {
+                exact(HANDOVER_LEN)?;
+                Self::Handover(LockedHandover {
+                    target,
+                    controller: uid_at(p, 20),
+                    controller_public: array(p, 36),
+                    seq: u32_at(p, 68),
+                    payload: p.to_vec(),
+                })
+            }
+            auth_op::PAIR => {
+                exact(COMMON_LEN)?;
+                Self::Pair { target }
+            }
+            auth_op::SUCCESSION => {
+                exact(SUCCESSION_LEN)?;
+                Self::Succession(LockedSuccession {
+                    target,
+                    controller_public: array(p, 20),
+                    seq: u32_at(p, 52),
+                    payload: p.to_vec(),
+                })
+            }
+            _ => return None,
+        })
+    }
+
+    /// The unit this op is addressed to; all zero for every unit.
+    pub(crate) fn target(&self) -> DeviceUid {
+        match self {
+            Self::Challenge { target, .. }
+            | Self::Response { target, .. }
+            | Self::Pubkey { target, .. }
+            | Self::KeyAck { target, .. }
+            | Self::Pair { target } => *target,
+            Self::Key(k) => k.target,
+            Self::Members(m) => m.target,
+            Self::Handover(h) => h.target,
+            Self::Succession(s) => s.target,
+        }
+    }
+}
+
+/// KEY as received: the cleartext fields, and the payload to unlock.
+///
+/// ```text
+/// 20 controller_public[32] | 52 u32 epoch | 56 u32 seq | 60 u8 mode
+/// 61 u8 flags | 62 pad[2] | 64 nonce[24] | 88 mesh_key[32] | 120 mac[16]
+/// ```
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct LockedKey {
+    pub(crate) target: DeviceUid,
+    pub(crate) controller_public: Public,
+    pub(crate) epoch: u32,
+    pub(crate) seq: u32,
+    pub(crate) mode: u8,
+    pub(crate) flags: u8,
+    payload: Vec<u8>,
+}
+
+impl LockedKey {
+    pub(crate) fn activate(&self) -> bool {
+        self.flags & KEY_FLAG_ACTIVATE != 0
+    }
+
+    /// The mesh key, or `None` when the mac does not verify under `pair_key`.
+    pub(crate) fn unlock(&self, header: &[u8], pair_key: &Key) -> Option<Key> {
+        unlock_tail(header, &self.payload, KEY_NONCE_AT, pair_key).map(|text| array(&text, 0))
+    }
+}
+
+/// MEMBERS as received.
+///
+/// ```text
+/// 20 u8 page | 21 u8 pages | 22 u16 count | 24 u32 seq | 28 pad[4]
+/// 32 nonce[24] | 56 (uid[16] ‖ public[32]) × count | mac[16]
+/// ```
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct LockedMembers {
+    pub(crate) target: DeviceUid,
+    pub(crate) page: u8,
+    pub(crate) pages: u8,
+    pub(crate) count: u16,
+    /// This page's own seq: the batch's first seq plus `page`.
+    pub(crate) seq: u32,
+    payload: Vec<u8>,
+}
+
+impl LockedMembers {
+    /// The page's entries, or `None` when the mac does not verify.
+    pub(crate) fn unlock(&self, header: &[u8], pair_key: &Key) -> Option<Vec<(DeviceUid, Public)>> {
+        let text = unlock_tail(header, &self.payload, MEMBERS_NONCE_AT, pair_key)?;
+        Some(
+            text.chunks_exact(MEMBER_ENTRY_LEN)
+                .map(|e| (uid_at(e, 0), array(e, UID_LEN)))
+                .collect(),
+        )
+    }
+}
+
+/// HANDOVER as received. It locks no text: the mac authenticates the fields.
+///
+/// ```text
+/// 20 controller uid[16] | 36 controller_public[32] | 68 u32 seq
+/// 72 pad[8] | 80 nonce[24] | 104 mac[16]
+/// ```
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct LockedHandover {
+    pub(crate) target: DeviceUid,
+    pub(crate) controller: DeviceUid,
+    pub(crate) controller_public: Public,
+    pub(crate) seq: u32,
+    payload: Vec<u8>,
+}
+
+impl LockedHandover {
+    pub(crate) fn verify(&self, header: &[u8], pair_key: &Key) -> bool {
+        unlock_tail(header, &self.payload, HANDOVER_NONCE_AT, pair_key).is_some()
+    }
+}
+
+/// SUCCESSION as received. It locks no text.
+///
+/// ```text
+/// 20 controller_public[32] | 52 u32 seq | 56 pad[12] | 68 nonce[24] | 92 mac[16]
+/// ```
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct LockedSuccession {
+    pub(crate) target: DeviceUid,
+    pub(crate) controller_public: Public,
+    pub(crate) seq: u32,
+    payload: Vec<u8>,
+}
+
+impl LockedSuccession {
+    pub(crate) fn verify(&self, header: &[u8], pair_key: &Key) -> bool {
+        unlock_tail(header, &self.payload, SUCCESSION_NONCE_AT, pair_key).is_some()
+    }
+}
+
+/// CHALLENGE or RESPONSE: the nonce after the common bytes.
+pub(crate) fn challenge(op: u8, target: DeviceUid, nonce: &ChallengeNonce) -> Vec<u8> {
+    let mut p = common(op, target, CHALLENGE_LEN);
+    p.extend_from_slice(nonce);
+    p
+}
+
+pub(crate) fn pubkey(target: DeviceUid, public: &Public) -> Vec<u8> {
+    let mut p = common(auth_op::PUBKEY, target, PUBKEY_LEN);
+    p.extend_from_slice(public);
+    p
+}
+
+pub(crate) fn pair(target: DeviceUid) -> Vec<u8> {
+    common(auth_op::PAIR, target, COMMON_LEN)
+}
+
+pub(crate) fn key_ack(target: DeviceUid, epoch: u32, seq: u32) -> Vec<u8> {
+    let mut p = common(auth_op::KEY_ACK, target, KEY_ACK_LEN);
+    p.extend_from_slice(&epoch.to_le_bytes());
+    p.extend_from_slice(&seq.to_le_bytes());
+    p
+}
+
+/// What a KEY carries besides its lock.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct KeyFields<'a> {
+    pub(crate) target: DeviceUid,
+    pub(crate) controller_public: &'a Public,
+    pub(crate) epoch: u32,
+    pub(crate) seq: u32,
+    pub(crate) mode: u8,
+    pub(crate) flags: u8,
+    pub(crate) mesh_key: &'a Key,
+}
+
+/// Builds KEY, sent by `sender`, locked under `pair_key`.
+pub(crate) fn key(
+    sender: DeviceUid,
+    f: &KeyFields<'_>,
+    nonce: &Nonce24,
+    pair_key: &Key,
+) -> Vec<u8> {
+    let mut p = common(auth_op::KEY, f.target, KEY_LEN);
+    p.extend_from_slice(f.controller_public);
+    p.extend_from_slice(&f.epoch.to_le_bytes());
+    p.extend_from_slice(&f.seq.to_le_bytes());
+    p.extend_from_slice(&[f.mode, f.flags, 0, 0]);
+    p.extend_from_slice(nonce);
+    p.extend_from_slice(f.mesh_key);
+    lock_tail(&mut p, KEY_NONCE_AT, sender, pair_key);
+    p
+}
+
+/// Builds one MEMBERS page, sent by `sender`, locked under `pair_key`.
+/// `entries` is this page's share of the list, at most [`MEMBERS_PER_PAGE`].
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn members(
+    sender: DeviceUid,
+    target: DeviceUid,
+    page: u8,
+    pages: u8,
+    seq: u32,
+    entries: &[(DeviceUid, Public)],
+    nonce: &Nonce24,
+    pair_key: &Key,
+) -> Vec<u8> {
+    debug_assert!(entries.len() <= MEMBERS_PER_PAGE);
+    let len = MEMBERS_FIXED_LEN + MEMBER_ENTRY_LEN * entries.len();
+    let mut p = common(auth_op::MEMBERS, target, len);
+    p.push(page);
+    p.push(pages);
+    p.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+    p.extend_from_slice(&seq.to_le_bytes());
+    p.extend_from_slice(&[0; 4]);
+    p.extend_from_slice(nonce);
+    for (uid, public) in entries {
+        p.extend_from_slice(uid.as_bytes());
+        p.extend_from_slice(public);
+    }
+    lock_tail(&mut p, MEMBERS_NONCE_AT, sender, pair_key);
+    p
+}
+
+/// Builds HANDOVER, sent by `sender` (the old controller), locked under its
+/// pair key with `target`.
+pub(crate) fn handover(
+    sender: DeviceUid,
+    target: DeviceUid,
+    controller: DeviceUid,
+    controller_public: &Public,
+    seq: u32,
+    nonce: &Nonce24,
+    pair_key: &Key,
+) -> Vec<u8> {
+    let mut p = common(auth_op::HANDOVER, target, HANDOVER_LEN);
+    p.extend_from_slice(controller.as_bytes());
+    p.extend_from_slice(controller_public);
+    p.extend_from_slice(&seq.to_le_bytes());
+    p.extend_from_slice(&[0; 8]);
+    p.extend_from_slice(nonce);
+    lock_tail(&mut p, HANDOVER_NONCE_AT, sender, pair_key);
+    p
+}
+
+/// Builds SUCCESSION, sent by `sender` (the successor), locked under its pair
+/// key with `target`.
+pub(crate) fn succession(
+    sender: DeviceUid,
+    target: DeviceUid,
+    controller_public: &Public,
+    seq: u32,
+    nonce: &Nonce24,
+    pair_key: &Key,
+) -> Vec<u8> {
+    let mut p = common(auth_op::SUCCESSION, target, SUCCESSION_LEN);
+    p.extend_from_slice(controller_public);
+    p.extend_from_slice(&seq.to_le_bytes());
+    p.extend_from_slice(&[0; 12]);
+    p.extend_from_slice(nonce);
+    lock_tail(&mut p, SUCCESSION_NONCE_AT, sender, pair_key);
+    p
+}

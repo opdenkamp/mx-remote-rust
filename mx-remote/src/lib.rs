@@ -75,6 +75,10 @@
 //! [`Remote::close`] - or dropping the `Remote` - stops and joins them. There
 //! is no async runtime.
 
+#[cfg(feature = "auth")]
+// The receive and send paths do not call into it yet.
+#[allow(dead_code)]
+mod auth;
 mod event;
 pub mod raw;
 mod runtime;
