@@ -9,7 +9,8 @@
 //! 0   u8 op | 1 u8 flags | 2 pad[2] | 4 uid[16] target (all zero = every unit)
 //! ```
 //!
-//! Only PUBKEY and JOIN carry flags ([`PairFlags`]); every other op sends 0.
+//! Only PUBKEY, JOIN and PAKE_REPLY carry flags ([`PairFlags`]); every other
+//! op sends 0.
 //!
 //! KEY, MEMBERS, HANDOVER and SUCCESSION are locked with XChaCha20-Poly1305
 //! under the pair key. Their associated data is the 24-byte header as sent
@@ -40,6 +41,9 @@ pub(crate) mod auth_op {
     pub(crate) const SUCCESSION: u8 = 9;
     pub(crate) const JOIN: u8 = 10;
     pub(crate) const SHOW_CODE: u8 = 11;
+    pub(crate) const PAKE: u8 = 12;
+    pub(crate) const PAKE_REPLY: u8 = 13;
+    pub(crate) const CANCEL: u8 = 14;
 }
 
 /// Set in KEY's flags: the key becomes current on receipt.
@@ -59,6 +63,8 @@ const KEY_ACK_LEN: usize = 28;
 const MEMBERS_FIXED_LEN: usize = 72;
 const HANDOVER_LEN: usize = 120;
 const SUCCESSION_LEN: usize = 108;
+const PAKE_LEN: usize = 100;
+const PAKE_REPLY_LEN: usize = 116;
 
 const KEY_NONCE_AT: usize = 64;
 const MEMBERS_NONCE_AT: usize = 32;
@@ -67,6 +73,12 @@ const SUCCESSION_NONCE_AT: usize = 68;
 
 /// A challenge or response nonce.
 pub(crate) type ChallengeNonce = [u8; 16];
+
+/// A CPace run's session id.
+pub(crate) type Sid = [u8; 16];
+
+/// PAKE_REPLY's confirmation tag.
+pub(crate) type PakeTag = [u8; 16];
 
 fn u16_at(b: &[u8], at: usize) -> u16 {
     u16::from_le_bytes([b[at], b[at + 1]])
@@ -163,6 +175,29 @@ pub(crate) enum AuthMsg {
         public: Public,
     },
     ShowCode {
+        target: DeviceUid,
+    },
+    /// ```text
+    /// 20 sid[16] | 36 controller_public[32] | 68 Ya[32]
+    /// ```
+    Pake {
+        target: DeviceUid,
+        sid: Sid,
+        public: Public,
+        share: Public,
+    },
+    /// ```text
+    /// 20 unit_public[32] | 52 Yb[32] | 84 sid[16] | 100 Tb[16]
+    /// ```
+    PakeReply {
+        target: DeviceUid,
+        flags: PairFlags,
+        public: Public,
+        share: Public,
+        sid: Sid,
+        tag: PakeTag,
+    },
+    Cancel {
         target: DeviceUid,
     },
 }
@@ -268,6 +303,30 @@ impl AuthMsg {
                 exact(COMMON_LEN)?;
                 Self::ShowCode { target }
             }
+            auth_op::PAKE => {
+                exact(PAKE_LEN)?;
+                Self::Pake {
+                    target,
+                    sid: array(p, 20),
+                    public: array(p, 36),
+                    share: array(p, 68),
+                }
+            }
+            auth_op::PAKE_REPLY => {
+                exact(PAKE_REPLY_LEN)?;
+                Self::PakeReply {
+                    target,
+                    flags: PairFlags::from_wire(p[1]),
+                    public: array(p, 20),
+                    share: array(p, 52),
+                    sid: array(p, 84),
+                    tag: array(p, 100),
+                }
+            }
+            auth_op::CANCEL => {
+                exact(COMMON_LEN)?;
+                Self::Cancel { target }
+            }
             _ => return None,
         })
     }
@@ -280,7 +339,10 @@ impl AuthMsg {
             | Self::Pubkey { target, .. }
             | Self::KeyAck { target, .. }
             | Self::Pair { target }
-            | Self::ShowCode { target } => *target,
+            | Self::ShowCode { target }
+            | Self::Pake { target, .. }
+            | Self::PakeReply { target, .. }
+            | Self::Cancel { target } => *target,
             Self::Join { .. } => DeviceUid::ZERO,
             Self::Key(k) => k.target,
             Self::Members(m) => m.target,
@@ -411,6 +473,38 @@ pub(crate) fn join(flags: PairFlags, public: &Public) -> Vec<u8> {
 
 pub(crate) fn show_code(target: DeviceUid) -> Vec<u8> {
     common(auth_op::SHOW_CODE, target, COMMON_LEN)
+}
+
+/// PAKE: the controller's half of a CPace run with `target`.
+pub(crate) fn pake(target: DeviceUid, sid: &Sid, public: &Public, share: &Public) -> Vec<u8> {
+    let mut p = common(auth_op::PAKE, target, PAKE_LEN);
+    p.extend_from_slice(sid);
+    p.extend_from_slice(public);
+    p.extend_from_slice(share);
+    p
+}
+
+/// PAKE_REPLY: a unit's half of the run, to the controller `target`.
+#[cfg(test)]
+pub(crate) fn pake_reply(
+    target: DeviceUid,
+    flags: PairFlags,
+    public: &Public,
+    share: &Public,
+    sid: &Sid,
+    tag: &PakeTag,
+) -> Vec<u8> {
+    let mut p = common(auth_op::PAKE_REPLY, target, PAKE_REPLY_LEN);
+    p[1] = flags.to_wire();
+    p.extend_from_slice(public);
+    p.extend_from_slice(share);
+    p.extend_from_slice(sid);
+    p.extend_from_slice(tag);
+    p
+}
+
+pub(crate) fn cancel(target: DeviceUid) -> Vec<u8> {
+    common(auth_op::CANCEL, target, COMMON_LEN)
 }
 
 pub(crate) fn pair(target: DeviceUid) -> Vec<u8> {

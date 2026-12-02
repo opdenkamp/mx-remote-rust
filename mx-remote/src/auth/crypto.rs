@@ -16,6 +16,8 @@ use sha2::{Digest, Sha256};
 use x25519_dalek::{PublicKey, StaticSecret};
 
 use super::claim::{ClaimCode, CLAIM_CODE_LEN};
+use super::cpace::Isk;
+use super::msg::PakeTag;
 use crate::wire::DeviceUid;
 
 /// A 32-byte symmetric key: a mesh key, a key derived from one, or a pair key.
@@ -39,6 +41,8 @@ const LABEL_KEY_ID: &[u8] = b"P8 mx_remote key id";
 const LABEL_PAIR: &[u8] = b"P8 mx_remote pair";
 const LABEL_CLAIM: &[u8] = b"P8 mx_remote claim";
 const LABEL_CLAIM_CODE: &[u8] = b"P8 mx_remote claim code";
+const LABEL_PAKE: &[u8] = b"P8 mx_remote pake";
+const LABEL_PAKE_CONFIRM: &[u8] = b"P8 mx_remote pake confirm";
 
 fn hmac(key: &[u8], parts: &[&[u8]]) -> [u8; 32] {
     let mut mac =
@@ -193,6 +197,20 @@ impl KeyPair {
         })
     }
 
+    /// The pair key a CPace run agreed with `peer`:
+    /// `HMAC(X25519, "P8 mx_remote pake" ‖ ISK)`. The ISK binds both uids,
+    /// both public keys and the unit's flags; the X25519 proves both secret
+    /// keys. `None` for a low-order peer key.
+    pub(crate) fn pake_pair_key(&self, peer: &Public, isk: &Isk) -> Option<Key> {
+        let shared = self.shared(peer)?;
+        Some(hmac(&shared, &[LABEL_PAKE, isk]))
+    }
+
+    /// Whether `peer` is a public key this unit can pair with.
+    pub(crate) fn pairs_with(&self, peer: &Public) -> bool {
+        self.shared(peer).is_some()
+    }
+
     /// The member side's claimed and unclaimed pair keys with `controller`,
     /// from one X25519: the claimed key under this unit's own claim code.
     pub(crate) fn member_pair_keys(
@@ -258,6 +276,15 @@ impl PairParts<'_> {
             ],
         )
     }
+}
+
+/// The tag a unit proves its CPace run with:
+/// `HMAC(ISK, "P8 mx_remote pake confirm")[0..16]`.
+pub(crate) fn pake_tag(isk: &Isk) -> PakeTag {
+    let full = hmac(isk, &[LABEL_PAKE_CONFIRM]);
+    let mut tag = [0u8; 16];
+    tag.copy_from_slice(&full[..16]);
+    tag
 }
 
 /// A public key's fingerprint: the first 8 bytes of its SHA-256, as 16

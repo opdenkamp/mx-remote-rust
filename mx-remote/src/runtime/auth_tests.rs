@@ -947,3 +947,106 @@ fn claimed(ctrl: &Unit, member: &Unit) -> Option<crate::PairKey> {
             .expect("pair key"),
     )
 }
+
+/// A unit showing pairing codes, played by hand: its answer to `pake` under
+/// the code it shows, as the datagram it sends, and the pair key it agreed.
+fn otp_answer(
+    ctrl: &Unit,
+    unit_uid: DeviceUid,
+    unit: &crate::auth::crypto::KeyPair,
+    pake: &[u8],
+    shown: &[u8],
+) -> (Vec<u8>, [u8; 32]) {
+    use crate::auth::cpace;
+    use crate::auth::msg::{self, AuthMsg};
+    let Some(AuthMsg::Pake {
+        sid, public, share, ..
+    }) = AuthMsg::parse(pake)
+    else {
+        panic!("a PAKE");
+    };
+    let flags = crate::PairFlags::from_wire(0x0D);
+    let scalar = [0x62; 32];
+    let ci = crate::auth::engine::pake_ci(ctrl.uid(), unit_uid);
+    let g = cpace::calculate_generator(shown, &ci, &sid);
+    let yb = cpace::scalar_mult(&scalar, &g);
+    let k = cpace::secret_point(&scalar, &share).expect("not low order");
+    let mut ad_b = unit.public().to_vec();
+    ad_b.push(flags.to_wire());
+    let isk = cpace::isk(&sid, &k, &share, &public, &yb, &ad_b);
+    let tag = crate::auth::crypto::pake_tag(&isk);
+    let reply = msg::pake_reply(ctrl.uid(), flags, unit.public(), &yb, &sid, &tag);
+    let mut datagram = msg::plain_header(unit_uid, reply.len()).to_vec();
+    datagram.extend_from_slice(&reply);
+    let key = unit.pake_pair_key(&public, &isk).expect("pair key");
+    (datagram, key)
+}
+
+/// The installer types the code the unit shows: the controller's PAKE agrees
+/// the pair key, and the KEY it builds under that key unlocks on the unit. A
+/// mistyped code is reported at once.
+#[test]
+fn a_unit_pairs_by_its_pairing_code() {
+    let (ctrl, member, _) = admission();
+    let unit = crate::auth::crypto::KeyPair::from_secret([0x61; 32]);
+    let typed: crate::PairingCode = "042917".parse().expect("a code");
+
+    let pake = ctrl
+        .remote
+        .auth_build_pake(member.uid(), unit.public(), &typed)
+        .expect("a run");
+    assert_eq!(pake.to, member.uid());
+    let _ = ctrl.remote.auth_send(&pake);
+    assert_eq!(auth_ops(&ctrl.tap.frames()), vec![(auth_op::PAKE, false)]);
+    ctrl.tap.clear();
+
+    let (reply, unit_key) = otp_answer(&ctrl, member.uid(), &unit, &pake.payload, b"042917");
+    ctrl.remote.shared.process_datagram(&reply, FROM);
+    let key = match ctrl.events.take()[..] {
+        [AuthEvent::PakeAgreed { from, key, flags }] => {
+            assert_eq!(from, member.uid());
+            assert!(flags.otp && flags.claim && flags.screen);
+            key
+        }
+        ref other => panic!("no agreement: {other:?}"),
+    };
+    assert_eq!(key.as_bytes(), &unit_key);
+
+    let frame = ctrl
+        .remote
+        .auth_build_key(
+            member.uid(),
+            unit.public(),
+            Some(&key),
+            1,
+            &[0xC0; 32],
+            AuthMode::Signing,
+            true,
+            1,
+        )
+        .expect("key");
+    let Some(crate::auth::msg::AuthMsg::Key(k)) = crate::auth::msg::AuthMsg::parse(&frame.payload)
+    else {
+        panic!("a KEY");
+    };
+    let header = crate::auth::msg::plain_header(ctrl.uid(), frame.payload.len());
+    assert_eq!(k.unlock(&header, &unit_key), Some([0xC0; 32]));
+
+    let pake = ctrl
+        .remote
+        .auth_build_pake(member.uid(), unit.public(), &typed)
+        .expect("a run");
+    let (reply, _) = otp_answer(&ctrl, member.uid(), &unit, &pake.payload, b"042918");
+    ctrl.remote.shared.process_datagram(&reply, FROM);
+    assert_eq!(
+        ctrl.events.take(),
+        vec![AuthEvent::WrongCode { from: member.uid() }]
+    );
+
+    assert!(matches!(
+        ctrl.remote.auth_build_pake(member.uid(), &[0; 32], &typed),
+        Err(ControlError::InvalidRequest(_))
+    ));
+    let _ = ctrl.remote.auth_send_cancel(member.uid());
+    assert_eq!(auth_ops(&ctrl.tap.frames()), vec![(auth_op::CANCEL, false)]);
+}

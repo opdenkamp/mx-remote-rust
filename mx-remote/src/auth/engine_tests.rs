@@ -9,11 +9,12 @@ use std::io;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use super::claim::{ClaimCode, PairFlags};
-use super::crypto::{EpochKeys, Key, KeyPair, Public};
+use super::claim::{ClaimCode, PairFlags, PairKey, PairingCode};
+use super::cpace;
+use super::crypto::{pake_tag, EpochKeys, Key, KeyPair, Public};
 use super::engine::{
-    AuthEvent, Engine, Outbound, Verdict, JOINS_MAX, JOIN_LISTED, JOIN_REJECTED, NO_CODE_WINDOW,
-    PRESENCE_AFTER, SUCCESSION_AFTER,
+    pake_ci, AuthEvent, Engine, Outbound, Verdict, JOINS_MAX, JOIN_LISTED, JOIN_REJECTED,
+    NO_CODE_WINDOW, PAKE_RUNS_MAX, PAKE_RUN_LIFE, PRESENCE_AFTER, SUCCESSION_AFTER,
 };
 use super::frame::{sign, Signed};
 use super::msg::{self, auth_op, AuthMsg, KeyFields, KEY_FLAG_ACTIVATE};
@@ -1552,4 +1553,256 @@ fn a_pubkey_must_carry_the_joined_key() {
         m.engine.take_events()[..],
         [AuthEvent::KeyAck { .. }, AuthEvent::Pubkey { .. }]
     ));
+}
+
+// ---- pairing codes -------------------------------------------------------
+
+/// A unit with pairing codes, played by hand: it answers a PAKE under the
+/// code it shows.
+struct OtpUnit {
+    uid: DeviceUid,
+    keys: KeyPair,
+    flags: PairFlags,
+}
+
+impl OtpUnit {
+    fn new(uid: DeviceUid) -> Self {
+        Self {
+            uid,
+            keys: KeyPair::from_secret([0x61; 32]),
+            flags: PairFlags::from_wire(0x0D),
+        }
+    }
+
+    fn public(&self) -> Public {
+        *self.keys.public()
+    }
+
+    /// Its PAKE_REPLY to `pake` under `shown`, carrying `wire_flags`, and
+    /// the pair key it agreed.
+    fn answer(&self, pake: &[u8], shown: &[u8], wire_flags: PairFlags) -> (Vec<u8>, PairKey) {
+        let Some(AuthMsg::Pake {
+            target,
+            sid,
+            public,
+            share,
+        }) = AuthMsg::parse(pake)
+        else {
+            panic!("a PAKE: {pake:?}");
+        };
+        assert_eq!(target, self.uid);
+        let scalar = [0x62; 32];
+        let g = cpace::calculate_generator(shown, &pake_ci(ME, self.uid), &sid);
+        let yb = cpace::scalar_mult(&scalar, &g);
+        let k = cpace::secret_point(&scalar, &share).expect("not low order");
+        let mut ad_b = self.public().to_vec();
+        ad_b.push(self.flags.to_wire());
+        let isk = cpace::isk(&sid, &k, &share, &public, &yb, &ad_b);
+        let reply = msg::pake_reply(ME, wire_flags, &self.public(), &yb, &sid, &pake_tag(&isk));
+        let key = self.keys.pake_pair_key(&public, &isk).expect("pair key");
+        (auth(self.uid, &reply), PairKey::from_bytes(key))
+    }
+}
+
+fn code() -> PairingCode {
+    "042917".parse().expect("a code")
+}
+
+impl Member {
+    fn pake(&mut self, unit: &OtpUnit) -> Vec<u8> {
+        let pake = self
+            .engine
+            .start_pake(unit.uid, &unit.public(), &code(), self.now)
+            .expect("a run");
+        self.engine.take_events();
+        pake
+    }
+}
+
+/// The right code agrees the pair key the unit holds; a resent reply after
+/// that changes nothing.
+#[test]
+fn a_pake_under_the_shown_code_agrees_the_pair_key() {
+    let mut m = Member::new();
+    let unit = OtpUnit::new(STRANGER);
+    let pake = m.pake(&unit);
+    let (reply, key) = unit.answer(&pake, b"042917", unit.flags);
+    m.auth(&reply);
+    assert_eq!(
+        m.engine.take_events(),
+        vec![AuthEvent::PakeAgreed {
+            from: STRANGER,
+            flags: unit.flags,
+            key
+        }]
+    );
+    assert_eq!(m.sent(), vec![], "the KEY is the application's to send");
+    m.auth(&reply);
+    assert_eq!(m.engine.take_events(), vec![], "the run is over");
+}
+
+/// A reply under another code ends the run with WrongCode, as does a
+/// low-order share or flags other than the ones the unit bound.
+#[test]
+fn a_pake_under_another_code_is_a_wrong_code() {
+    let mut m = Member::new();
+    let unit = OtpUnit::new(STRANGER);
+    let wrong = vec![AuthEvent::WrongCode { from: STRANGER }];
+
+    let pake = m.pake(&unit);
+    let (reply, _) = unit.answer(&pake, b"042918", unit.flags);
+    m.auth(&reply);
+    assert_eq!(m.engine.take_events(), wrong);
+    let (right, _) = unit.answer(&pake, b"042917", unit.flags);
+    m.auth(&right);
+    assert_eq!(m.engine.take_events(), vec![], "the run is over");
+
+    let pake = m.pake(&unit);
+    let (mut reply, _) = unit.answer(&pake, b"042917", unit.flags);
+    reply[24 + 52..24 + 84].fill(0);
+    m.auth(&reply);
+    assert_eq!(m.engine.take_events(), wrong, "a low-order share");
+
+    let pake = m.pake(&unit);
+    let (reply, _) = unit.answer(&pake, b"042917", PairFlags::from_wire(0x0F));
+    m.auth(&reply);
+    assert_eq!(m.engine.take_events(), wrong, "flags the unit did not bind");
+}
+
+/// A reply for another sid, from another key or to another controller is not
+/// the unit's answer: the run keeps waiting for it.
+#[test]
+fn a_reply_that_is_not_the_runs_leaves_it_waiting() {
+    let mut m = Member::new();
+    let unit = OtpUnit::new(STRANGER);
+    let first = m.pake(&unit);
+    let pake = m.pake(&unit);
+
+    let (stale, _) = unit.answer(&first, b"042917", unit.flags);
+    m.auth(&stale);
+    let impostor = OtpUnit {
+        keys: KeyPair::from_secret([0x63; 32]),
+        ..OtpUnit::new(STRANGER)
+    };
+    let (other_key, _) = impostor.answer(&pake, b"042917", unit.flags);
+    m.auth(&other_key);
+    let (mut to_everyone, _) = unit.answer(&pake, b"042917", unit.flags);
+    to_everyone[24 + 4..24 + 20].fill(0);
+    m.auth(&to_everyone);
+    let (from_other_uid, _) = unit.answer(&pake, b"042917", unit.flags);
+    let mut from_other_uid = from_other_uid;
+    from_other_uid[4..20].copy_from_slice(OTHER.as_bytes());
+    m.auth(&from_other_uid);
+    assert_eq!(m.engine.take_events(), vec![]);
+
+    let (reply, key) = unit.answer(&pake, b"042917", unit.flags);
+    m.auth(&reply);
+    assert_eq!(
+        m.engine.take_events(),
+        vec![AuthEvent::PakeAgreed {
+            from: STRANGER,
+            flags: unit.flags,
+            key
+        }]
+    );
+}
+
+/// A run ends unanswered after a minute, and the oldest of too many runs is
+/// dropped.
+#[test]
+fn runs_expire_and_are_bounded() {
+    let unit = OtpUnit::new(STRANGER);
+    for (after, answered) in [
+        (PAKE_RUN_LIFE - Duration::from_secs(1), true),
+        (PAKE_RUN_LIFE, false),
+    ] {
+        let mut m = Member::new();
+        let pake = m.pake(&unit);
+        let (reply, _) = unit.answer(&pake, b"042917", unit.flags);
+        m.later(after);
+        m.auth(&reply);
+        assert_eq!(
+            m.engine.take_events().len(),
+            usize::from(answered),
+            "{after:?}"
+        );
+    }
+
+    let mut m = Member::new();
+    let units: Vec<_> = (0..=PAKE_RUNS_MAX as u8)
+        .map(|n| OtpUnit::new(uid(0x80 + n)))
+        .collect();
+    let pakes: Vec<_> = units
+        .iter()
+        .map(|u| {
+            m.later(Duration::from_millis(1));
+            m.pake(u)
+        })
+        .collect();
+    for (u, pake) in units.iter().zip(&pakes) {
+        let (reply, _) = u.answer(pake, b"042917", u.flags);
+        m.auth(&reply);
+    }
+    let agreed: Vec<_> = m
+        .engine
+        .take_events()
+        .into_iter()
+        .map(|e| match e {
+            AuthEvent::PakeAgreed { from, .. } => from,
+            e => panic!("{e:?}"),
+        })
+        .collect();
+    let expected: Vec<_> = units[1..].iter().map(|u| u.uid).collect();
+    assert_eq!(agreed, expected, "the oldest run was dropped");
+
+    // A new run with a unit already held replaces its run alone.
+    let mut m = Member::new();
+    let held = &units[..PAKE_RUNS_MAX];
+    let pakes: Vec<_> = held
+        .iter()
+        .map(|u| {
+            m.later(Duration::from_millis(1));
+            m.pake(u)
+        })
+        .collect();
+    let again = m.pake(&held[PAKE_RUNS_MAX - 1]);
+    let (reply, _) = held[0].answer(&pakes[0], b"042917", held[0].flags);
+    m.auth(&reply);
+    let (reply, _) = held[PAKE_RUNS_MAX - 1].answer(&again, b"042917", held[0].flags);
+    m.auth(&reply);
+    assert_eq!(m.engine.take_events().len(), 2);
+}
+
+/// A low-order public key starts no run, and forgetting ends every run.
+#[test]
+fn a_low_order_key_starts_no_run_and_forget_ends_them() {
+    let mut m = Member::new();
+    assert_eq!(
+        m.engine.start_pake(STRANGER, &[0; 32], &code(), m.now),
+        None
+    );
+
+    let unit = OtpUnit::new(STRANGER);
+    let pake = m.pake(&unit);
+    let (reply, _) = unit.answer(&pake, b"042917", unit.flags);
+    m.engine.forget();
+    m.engine.take_events();
+    m.auth(&reply);
+    assert_eq!(m.engine.take_events(), vec![]);
+}
+
+/// This crate shows no pairing codes: a unit built on it ignores PAKE and
+/// CANCEL.
+#[test]
+fn a_unit_ignores_pake_and_cancel() {
+    let mut m = Member::new();
+    let ctrl = KeyPair::from_secret([0x51; 32]);
+    m.auth(&auth(
+        CTRL,
+        &msg::pake(ME, &[1; 16], ctrl.public(), &[9; 32]),
+    ));
+    m.auth(&auth(CTRL, &msg::cancel(ME)));
+    assert_eq!(m.sent(), vec![]);
+    assert_eq!(m.engine.take_events(), vec![]);
+    assert!(!m.engine.pair_flags(m.now).otp);
 }

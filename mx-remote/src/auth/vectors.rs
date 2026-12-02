@@ -467,6 +467,153 @@ fn a_flipped_bit_fails_verification() {
     }
 }
 
+// A CPace run between controller() and member() under the pairing code
+// "042917", sid run(0xA0), the controller's scalar run(0xB0), the unit's
+// run(0xD0), and the unit's flags CLAIM | SCREEN | OTP.
+const PAKE_G: &str = "90c1d640f325d4c749d97c303d8a4d73d6bb5ce8b0e63e1aff04c7e92df6a66a";
+const PAKE_K: &str = "301d913aa4e8215eab8f06efe24aed0ccc83b6060cdf0827ae2ccd7c6da0684c";
+const PAKE_ISK: &str = "32cc708ef7fe1743a84950b3cf6cd8b8e027c4b4c3360cf3c5b92cce1d014ff0\
+                        28767be049975082e7130e639de249d348c8b6877c57d13f57a5cbca1af9b819";
+const PAKE_PAIR_KEY: &str = "60e6d48520e7a666b612c30f43f2f9066090fba94c99dbba39a170709ecb364e";
+const PAKE: &str = "0c000000303132333435363738393a3b3c3d3e3fa0a1a2a3a4a5a6a7a8a9aaabacadaeaf\
+                    392d174a38b3b1beafaf1fe824870841c5fa531bc6eafdb6402c124664488c1c\
+                    b3059aab54b6830fd42b918e311d3ec94d622dcf538f917efc8a795eb480b218";
+const PAKE_REPLY: &str = "0d0d0000101112131415161718191a1b1c1d1e1f\
+                          9fd7ad6dcff4298dd3f96d5b1b2af910a0535b1488d7f8fabb349a982880b615\
+                          7c16f3318c9480448b135a53b76f7ec944e7fd3510b0e88f9130b0028c980548\
+                          a0a1a2a3a4a5a6a7a8a9aaabacadaeaf4198ca19860bdac62a30d6dc85c95dff";
+
+fn unhex_spaced(s: &str) -> Vec<u8> {
+    unhex(&s.split_whitespace().collect::<String>())
+}
+
+#[derive(Debug, Default)]
+struct NoStore;
+
+impl super::store::AuthStore for NoStore {
+    fn load(&self) -> std::io::Result<Option<Vec<u8>>> {
+        Ok(None)
+    }
+    fn save(&self, _: &[u8]) -> std::io::Result<()> {
+        Ok(())
+    }
+    fn clear(&self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// PAKE, PAKE_REPLY and the pair key they agree, the controller side driven
+/// through the engine and the unit side built from the CPace functions. No
+/// reference peer builds these: a second implementation of CPace, written
+/// from the draft and the specification alone, gives the same bytes. CANCEL's
+/// layout rests on the specification alone.
+#[test]
+fn a_pake_run_agrees_the_pair_key() {
+    use super::claim::{PairFlags, PairKey, PairingCode};
+    use super::cpace;
+    use super::crypto::pake_tag;
+    use super::engine::{pake_ci, AuthEvent, Engine};
+    use std::cell::Cell;
+
+    thread_local! {
+        static CALL: Cell<usize> = const { Cell::new(0) };
+    }
+    /// The controller's secret, then the sid, then its scalar; a session
+    /// number is filled with ones.
+    fn scripted(buf: &mut [u8]) {
+        if buf.len() == 4 {
+            buf.fill(1);
+            return;
+        }
+        let start: u8 = CALL.with(|c| {
+            let n = c.get();
+            c.set(n + 1);
+            [0x50, 0xA0, 0xB0][n]
+        });
+        for (i, b) in buf.iter_mut().enumerate() {
+            *b = start.wrapping_add(i as u8);
+        }
+    }
+
+    let now = std::time::Instant::now();
+    let mut e = Engine::new(std::sync::Arc::new(NoStore), controller(), scripted, now);
+    let code: PairingCode = "042917".parse().expect("a code");
+    let unit = member_keys();
+    let pake = e
+        .start_pake(member(), unit.public(), &code, now)
+        .expect("a run");
+    assert_eq!(pake, unhex_spaced(PAKE));
+    e.take_events();
+    let Some(AuthMsg::Pake {
+        target,
+        sid,
+        public,
+        share: ya,
+    }) = AuthMsg::parse(&pake)
+    else {
+        panic!("a PAKE");
+    };
+    assert_eq!(target, member());
+    assert_eq!(public, *controller_keys().public());
+
+    let flags = PairFlags::from_wire(0x0D);
+    let g = cpace::calculate_generator(b"042917", &pake_ci(controller(), member()), &sid);
+    assert_eq!(g.to_vec(), unhex(PAKE_G));
+    let yb = cpace::scalar_mult(&run(0xD0), &g);
+    let k = cpace::secret_point(&run(0xD0), &ya).expect("not low order");
+    assert_eq!(k.to_vec(), unhex(PAKE_K));
+    let mut ad_b = unit.public().to_vec();
+    ad_b.push(flags.to_wire());
+    let isk = cpace::isk(&sid, &k, &ya, &public, &yb, &ad_b);
+    assert_eq!(isk.to_vec(), unhex_spaced(PAKE_ISK));
+    let reply = msg::pake_reply(
+        controller(),
+        flags,
+        unit.public(),
+        &yb,
+        &sid,
+        &pake_tag(&isk),
+    );
+    assert_eq!(reply, unhex_spaced(PAKE_REPLY));
+    let unit_key = unit.pake_pair_key(&public, &isk).expect("pair key");
+    assert_eq!(unit_key.to_vec(), unhex(PAKE_PAIR_KEY));
+
+    let mut out = Vec::new();
+    e.on_auth(
+        &auth_frame(member(), &reply),
+        false,
+        controller(),
+        false,
+        now,
+        &mut out,
+    );
+    assert_eq!(
+        e.take_events(),
+        vec![AuthEvent::PakeAgreed {
+            from: member(),
+            flags,
+            key: PairKey::from_bytes(unit_key),
+        }]
+    );
+    assert!(out.is_empty());
+
+    let cancel = msg::cancel(member());
+    assert_eq!(cancel.len(), 20);
+    assert_eq!(cancel[..4], [auth_op::CANCEL, 0, 0, 0]);
+    assert_eq!(
+        AuthMsg::parse(&cancel),
+        Some(AuthMsg::Cancel { target: member() })
+    );
+    for (op, len) in [(PAKE, 100), (PAKE_REPLY, 116)] {
+        let bytes = unhex_spaced(op);
+        assert_eq!(bytes.len(), len);
+        assert_eq!(AuthMsg::parse(&bytes[..len - 1]), None);
+        let mut longer = bytes.clone();
+        longer.push(0);
+        assert_eq!(AuthMsg::parse(&longer), None);
+    }
+}
+
 /// JOIN and SHOW_CODE, and the flags byte PUBKEY and JOIN carry. No reference
 /// peer builds these, so they rest on the specification's layout alone.
 #[test]
@@ -477,10 +624,11 @@ fn join_show_code_and_the_flags_byte() {
         claim: true,
         open: true,
         screen: true,
+        otp: true,
     };
     let join = msg::join(flags, &public);
     assert_eq!(join.len(), 52);
-    assert_eq!(join[..4], [auth_op::JOIN, 0x07, 0, 0]);
+    assert_eq!(join[..4], [auth_op::JOIN, 0x0F, 0, 0]);
     assert_eq!(join[4..20], [0; 16]);
     assert_eq!(join[20..], public);
     assert_eq!(AuthMsg::parse(&join), Some(AuthMsg::Join { flags, public }));

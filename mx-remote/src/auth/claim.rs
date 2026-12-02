@@ -1,11 +1,15 @@
 // Author: Lars Op den Kamp (lars@opdenkamp-it.nl)
 // Copyright (c) 2026 Op den Kamp IT Solutions
 
-//! Claim codes and the pairing flags of PUBKEY and JOIN.
+//! Claim codes, pairing codes and the pairing flags of PUBKEY and JOIN.
 //!
 //! A unit's claim code comes from its secret key alone: the controller learns
 //! it from the installer, never from the wire. A KEY locked under the claimed
 //! pair key proves the controller was given it.
+//!
+//! A pairing code is the short code a unit shows on its output, a new one
+//! every minute. It never reaches a key directly: CPace turns it into the pair
+//! key, so a recorded pairing gives nothing to guess codes against.
 
 /// The 32 symbols of a claim code's text: Crockford base32.
 const CROCKFORD: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
@@ -102,6 +106,70 @@ impl core::str::FromStr for ClaimCode {
     }
 }
 
+/// The 6 digits a unit with [`PairFlags::otp`] shows on its output, as the
+/// installer typed them ([`Remote::auth_build_pake`](crate::Remote::auth_build_pake)).
+///
+/// It parses from exactly 6 ASCII digits, spaces and dashes ignored.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct PairingCode([u8; PAIRING_CODE_LEN]);
+
+/// Digits in a pairing code.
+const PAIRING_CODE_LEN: usize = 6;
+
+impl PairingCode {
+    /// The digits as ASCII: CPace's password.
+    pub(crate) fn as_ascii(&self) -> &[u8; PAIRING_CODE_LEN] {
+        &self.0
+    }
+}
+
+/// The code is a secret while it shows: its debug form hides it.
+impl core::fmt::Debug for PairingCode {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("PairingCode(..)")
+    }
+}
+
+impl core::fmt::Display for PairingCode {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        self.0
+            .iter()
+            .try_for_each(|d| write!(f, "{}", char::from(*d)))
+    }
+}
+
+/// The text is not 6 digits, once spaces and dashes are set aside.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InvalidPairingCode;
+
+impl core::fmt::Display for InvalidPairingCode {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("a pairing code is 6 digits")
+    }
+}
+
+impl std::error::Error for InvalidPairingCode {}
+
+impl core::str::FromStr for PairingCode {
+    type Err = InvalidPairingCode;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        let mut digits = [0u8; PAIRING_CODE_LEN];
+        let mut n = 0;
+        for c in text.chars().filter(|c| !matches!(c, '-' | ' ')) {
+            if !c.is_ascii_digit() || n == PAIRING_CODE_LEN {
+                return Err(InvalidPairingCode);
+            }
+            digits[n] = c as u8;
+            n += 1;
+        }
+        if n != PAIRING_CODE_LEN {
+            return Err(InvalidPairingCode);
+        }
+        Ok(Self(digits))
+    }
+}
+
 /// A claimed pair key, as the controller of the keys stores it for one peer
 /// ([`Remote::auth_claimed_pair_key`](crate::Remote::auth_claimed_pair_key)):
 /// the claim code it binds is not needed again once the peer is paired.
@@ -140,11 +208,16 @@ pub struct PairFlags {
     pub open: bool,
     /// It can show its claim code on an output, when sent SHOW_CODE.
     pub screen: bool,
+    /// It shows a pairing code instead, when sent SHOW_CODE, and pairs by
+    /// it through CPace ([`Remote::auth_build_pake`](crate::Remote::auth_build_pake)).
+    /// It still takes a KEY under the claimed pair key.
+    pub otp: bool,
 }
 
 const FLAG_CLAIM: u8 = 1;
 const FLAG_OPEN: u8 = 2;
 const FLAG_SCREEN: u8 = 4;
+const FLAG_OTP: u8 = 8;
 
 impl PairFlags {
     pub(crate) fn from_wire(b: u8) -> Self {
@@ -152,6 +225,7 @@ impl PairFlags {
             claim: b & FLAG_CLAIM != 0,
             open: b & FLAG_OPEN != 0,
             screen: b & FLAG_SCREEN != 0,
+            otp: b & FLAG_OTP != 0,
         }
     }
 
@@ -160,6 +234,7 @@ impl PairFlags {
             (self.claim, FLAG_CLAIM),
             (self.open, FLAG_OPEN),
             (self.screen, FLAG_SCREEN),
+            (self.otp, FLAG_OTP),
         ]
         .into_iter()
         .filter(|(set, _)| *set)
@@ -187,8 +262,9 @@ pub enum Pairing {
     /// its firmware predates claim codes. Only its fingerprint vouches for
     /// its public key.
     Unclaimed,
-    /// Not at all: the unit requires its claim code and none was entered.
-    /// No KEY goes out.
+    /// Not yet: the unit requires its claim code, or with
+    /// [`PairFlags::otp`] a pairing code, and none was entered. No KEY goes
+    /// out.
     NeedsCode,
 }
 
@@ -246,11 +322,28 @@ mod tests {
 
     #[test]
     fn flags_round_trip_bit_by_bit() {
-        for b in 0..8u8 {
+        for b in 0..16u8 {
             assert_eq!(PairFlags::from_wire(b).to_wire(), b);
         }
         let f = PairFlags::from_wire(FLAG_OPEN);
-        assert!(f.open && !f.claim && !f.screen);
+        assert!(f.open && !f.claim && !f.screen && !f.otp);
+        let f = PairFlags::from_wire(FLAG_OTP);
+        assert!(f.otp && !f.claim && !f.open && !f.screen);
+    }
+
+    #[test]
+    fn a_pairing_code_is_six_digits() {
+        let code: PairingCode = " 042-917 ".parse().expect("a code");
+        assert_eq!(code.as_ascii(), b"042917");
+        assert_eq!(code.to_string(), "042917");
+        assert_eq!(format!("{code:?}"), "PairingCode(..)");
+        for text in ["04291", "0429170", "04291a", "", "０42917"] {
+            assert_eq!(
+                text.parse::<PairingCode>(),
+                Err(InvalidPairingCode),
+                "{text}"
+            );
+        }
     }
 
     #[test]

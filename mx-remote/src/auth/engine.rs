@@ -11,10 +11,13 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use super::claim::{ClaimCode, PairFlags};
-use super::crypto::{EpochKeys, KeyPair, Public};
+use super::claim::{ClaimCode, PairFlags, PairKey, PairingCode};
+use super::cpace;
+use super::crypto::{ct_eq, pake_tag, EpochKeys, KeyPair, Public};
 use super::frame::{sign, Signed, STAMP_MASK};
-use super::msg::{self, auth_op, AuthMsg, ChallengeNonce, AUTH_OPCODE, MEMBERS_PER_PAGE};
+use super::msg::{
+    self, auth_op, AuthMsg, ChallengeNonce, PakeTag, Sid, AUTH_OPCODE, MEMBERS_PER_PAGE,
+};
 use super::replay::{Precheck, Replay, ResponseLimit, Unknown};
 use super::store::{AuthMode, AuthStore, Epoch, Pin, Record};
 use crate::wire::{DeviceUid, HEADER_LEN, MAGIC};
@@ -47,6 +50,12 @@ pub(crate) const JOIN_LISTED: Duration = Duration::from_secs(120);
 
 /// How long a rejected unit's join requests are ignored.
 pub(crate) const JOIN_REJECTED: Duration = HOUR;
+
+/// The CPace runs a controller holds at once.
+pub(crate) const PAKE_RUNS_MAX: usize = 16;
+
+/// How long a CPace run waits for its PAKE_REPLY.
+pub(crate) const PAKE_RUN_LIFE: Duration = Duration::from_secs(60);
 
 /// The shortest 0x3B payload that is a mesh operation.
 const MESH_OPERATION_LEN: usize = 40;
@@ -118,6 +127,25 @@ pub enum AuthEvent {
         /// ([`auth_key_id`](crate::auth_key_id) of that epoch's mesh key).
         key_id: u32,
     },
+    /// A unit answered this client's PAKE
+    /// ([`Remote::auth_build_pake`](crate::Remote::auth_build_pake)) with the
+    /// code the installer typed: `key` is the pair key with it, to store and
+    /// pass as `claimed` to every KEY, MEMBERS and HANDOVER for it.
+    PakeAgreed {
+        /// The unit pairing.
+        from: DeviceUid,
+        /// Its flags, as the run bound them.
+        flags: PairFlags,
+        /// The pair key with it.
+        key: PairKey,
+    },
+    /// A unit answered this client's PAKE under another code than the one
+    /// the installer typed, or its share was a low-order point. The run is
+    /// over: the installer may type the code again, which starts a new run.
+    WrongCode {
+        /// The unit pairing.
+        from: DeviceUid,
+    },
     /// A RESPONSE taught this client the peer's session: its signed frames
     /// verify from now on. A frame the peer owes an ack for can go again.
     Learnt {
@@ -165,6 +193,23 @@ struct MembersBatch {
     first: u32,
     pages: u8,
     got: Vec<Option<Vec<(DeviceUid, Public)>>>,
+}
+
+/// The controller's half of one CPace run with a unit.
+struct PakeRun {
+    sid: Sid,
+    scalar: [u8; 32],
+    share: Public,
+    member_public: Public,
+    started: Instant,
+}
+
+impl core::fmt::Debug for PakeRun {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("PakeRun")
+            .field("started", &self.started)
+            .finish_non_exhaustive()
+    }
 }
 
 /// One unit's join request, as a mesh controller holds it.
@@ -236,6 +281,8 @@ pub(crate) struct Engine {
     no_code_until: Option<Instant>,
     /// The join requests this unit took as a mesh controller.
     joins: HashMap<DeviceUid, Joining>,
+    /// The CPace runs this unit started as the controller of the keys.
+    pake_runs: HashMap<DeviceUid, PakeRun>,
 }
 
 impl core::fmt::Debug for Engine {
@@ -250,6 +297,24 @@ impl core::fmt::Debug for Engine {
 
 fn u16_at(b: &[u8], at: usize) -> Option<u16> {
     Some(u16::from_le_bytes([*b.get(at)?, *b.get(at + 1)?]))
+}
+
+/// What a PAKE_REPLY carries besides its target.
+struct PakeReply {
+    flags: PairFlags,
+    public: Public,
+    share: Public,
+    sid: Sid,
+    tag: PakeTag,
+}
+
+/// CPace's channel identifier for a run between `controller` and `unit`:
+/// both uids, the controller's first, as one string.
+pub(crate) fn pake_ci(controller: DeviceUid, unit: DeviceUid) -> [u8; 32] {
+    let mut ci = [0u8; 32];
+    ci[..16].copy_from_slice(controller.as_bytes());
+    ci[16..].copy_from_slice(unit.as_bytes());
+    ci
 }
 
 fn sender_of(frame: &[u8]) -> DeviceUid {
@@ -299,6 +364,7 @@ impl Engine {
             signs_for: std::collections::HashSet::new(),
             no_code_until: None,
             joins: HashMap::new(),
+            pake_runs: HashMap::new(),
         };
         e.session = e.fresh_session();
         e.adopt(rec);
@@ -419,6 +485,7 @@ impl Engine {
         self.members_rx = None;
         self.handed_over_from = None;
         self.no_code_until = None;
+        self.pake_runs.clear();
         self.events.push(AuthEvent::Changed);
     }
 
@@ -466,6 +533,7 @@ impl Engine {
             claim: true,
             open: self.no_code_left(now).is_some(),
             screen: false,
+            otp: false,
         }
     }
 
@@ -492,6 +560,90 @@ impl Engine {
             }
             None => false,
         }
+    }
+
+    /// Starts a CPace run with `member`, whose public key is `member_public`,
+    /// under the code the installer typed, and returns its PAKE. A run already
+    /// held with `member` is dropped, as is the oldest when
+    /// [`PAKE_RUNS_MAX`] are held. `None` for a low-order `member_public`.
+    pub(crate) fn start_pake(
+        &mut self,
+        member: DeviceUid,
+        member_public: &Public,
+        code: &PairingCode,
+        now: Instant,
+    ) -> Option<Vec<u8>> {
+        let keys = self.key_pair();
+        if !keys.pairs_with(member_public) {
+            return None;
+        }
+        let public = *keys.public();
+        let mut sid: Sid = [0; 16];
+        (self.random)(&mut sid);
+        let mut scalar = [0u8; 32];
+        (self.random)(&mut scalar);
+        let g = cpace::calculate_generator(code.as_ascii(), &pake_ci(self.me, member), &sid);
+        let share = cpace::scalar_mult(&scalar, &g);
+        self.pake_runs.remove(&member);
+        if self.pake_runs.len() >= PAKE_RUNS_MAX {
+            let oldest = self
+                .pake_runs
+                .iter()
+                .min_by_key(|(_, r)| r.started)
+                .map(|(u, _)| *u);
+            if let Some(oldest) = oldest {
+                self.pake_runs.remove(&oldest);
+            }
+        }
+        self.pake_runs.insert(
+            member,
+            PakeRun {
+                sid,
+                scalar,
+                share,
+                member_public: *member_public,
+                started: now,
+            },
+        );
+        Some(msg::pake(member, &sid, &public, &share))
+    }
+
+    /// Takes a PAKE_REPLY to a run this unit holds with `sender`. A reply for
+    /// another sid or from another public key leaves the run waiting; any
+    /// other reply ends it.
+    fn take_pake_reply(&mut self, sender: DeviceUid, reply: &PakeReply, now: Instant) {
+        let Some(run) = self.pake_runs.get(&sender) else {
+            return;
+        };
+        if now.saturating_duration_since(run.started) >= PAKE_RUN_LIFE {
+            self.pake_runs.remove(&sender);
+            return;
+        }
+        if run.sid != reply.sid || run.member_public != reply.public {
+            return;
+        }
+        let Some(run) = self.pake_runs.remove(&sender) else {
+            return;
+        };
+        let keys = self.key_pair();
+        let agreed = cpace::secret_point(&run.scalar, &reply.share).and_then(|k| {
+            let mut ad_b = [0u8; 33];
+            ad_b[..32].copy_from_slice(&reply.public);
+            ad_b[32] = reply.flags.to_wire();
+            let isk = cpace::isk(&run.sid, &k, &run.share, keys.public(), &reply.share, &ad_b);
+            if !ct_eq(&pake_tag(&isk), &reply.tag) {
+                return None;
+            }
+            keys.pake_pair_key(&reply.public, &isk)
+        });
+        self.events.push(match agreed {
+            Some(key) => AuthEvent::PakeAgreed {
+                from: sender,
+                flags: reply.flags,
+                key: PairKey::from_bytes(key),
+            },
+            None => AuthEvent::WrongCode { from: sender },
+        });
     }
 
     fn take_join(&mut self, sender: DeviceUid, flags: PairFlags, public: Public, now: Instant) {
@@ -967,10 +1119,30 @@ impl Engine {
             AuthMsg::Join { flags, public } if takes_join => {
                 self.take_join(sender, flags, public, now);
             }
+            AuthMsg::PakeReply {
+                target,
+                flags,
+                public,
+                share,
+                sid,
+                tag,
+            } if target == self.me => {
+                let reply = PakeReply {
+                    flags,
+                    public,
+                    share,
+                    sid,
+                    tag,
+                };
+                self.take_pake_reply(sender, &reply, now);
+            }
             AuthMsg::KeyAck { .. }
             | AuthMsg::Response { .. }
             | AuthMsg::Join { .. }
-            | AuthMsg::ShowCode { .. } => {}
+            | AuthMsg::ShowCode { .. }
+            | AuthMsg::Pake { .. }
+            | AuthMsg::PakeReply { .. }
+            | AuthMsg::Cancel { .. } => {}
         }
     }
 

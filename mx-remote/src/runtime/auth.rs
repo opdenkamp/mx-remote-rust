@@ -10,7 +10,7 @@ use crate::auth::crypto::{fingerprint, Key, Nonce24};
 use crate::auth::engine::Outbound;
 use crate::auth::msg;
 use crate::auth::store::{Epoch, Pin};
-use crate::auth::{lock, AuthMode, ClaimCode, PairFlags, PairKey};
+use crate::auth::{lock, AuthMode, ClaimCode, PairFlags, PairKey, PairingCode};
 use crate::wire::{op, Addressee, DeviceUid};
 
 /// A keyed peer: a unit that holds the mesh keys.
@@ -247,12 +247,23 @@ impl Remote {
     }
 
     /// Sends SHOW_CODE to `uid`: a unit that has pinned no controller and has
-    /// an output shows its claim code there for two minutes.
+    /// an output shows its claim code there for two minutes, or with
+    /// [`PairFlags::otp`] its pairing codes until it pairs, is sent CANCEL, or
+    /// hears neither SHOW_CODE nor PAKE for ten minutes.
     pub fn auth_send_show_code(&self, uid: DeviceUid) -> Result<(), ControlError> {
         self.auth_send(&AuthFrame {
             to: uid,
             seq: 0,
             payload: msg::show_code(uid),
+        })
+    }
+
+    /// Sends CANCEL to `uid`: it stops showing pairing codes.
+    pub fn auth_send_cancel(&self, uid: DeviceUid) -> Result<(), ControlError> {
+        self.auth_send(&AuthFrame {
+            to: uid,
+            seq: 0,
+            payload: msg::cancel(uid),
         })
     }
 
@@ -565,9 +576,39 @@ impl Remote {
         })
     }
 
+    /// Starts pairing `member` by the pairing code the installer read off its
+    /// output: a CPace run, whose PAKE this returns. `member_public` is the
+    /// key its PUBKEY or JOIN carried, with [`PairFlags::otp`]; a reply from
+    /// any other key is ignored. Send the PAKE with [`Remote::auth_send`],
+    /// and again as [`AuthResend`] says, four times at most: the unit answers
+    /// every copy alike. The answer arrives as
+    /// [`AuthEvent::PakeAgreed`](crate::AuthEvent::PakeAgreed), whose key
+    /// every builder then takes as `claimed`, or as
+    /// [`AuthEvent::WrongCode`](crate::AuthEvent::WrongCode). Building another
+    /// PAKE for `member` starts a new run and ends this one; a run unanswered
+    /// for a minute ends by itself.
+    pub fn auth_build_pake(
+        &self,
+        member: DeviceUid,
+        member_public: &[u8; 32],
+        code: &PairingCode,
+    ) -> Result<AuthFrame, ControlError> {
+        let auth = self.auth_engine()?;
+        let payload = lock(auth).start_pake(member, member_public, code, Instant::now());
+        self.shared.deliver_auth_events();
+        Ok(AuthFrame {
+            to: member,
+            seq: 0,
+            payload: payload.ok_or(ControlError::InvalidRequest(
+                "a low-order public key refuses pairing",
+            ))?,
+        })
+    }
+
     /// Builds a KEY for `member`, locked under the pair key with it: `claimed`
     /// when the unit was paired with its claim code
-    /// ([`Remote::auth_claimed_pair_key`]), else the unclaimed key. The KEY that
+    /// ([`Remote::auth_claimed_pair_key`]) or a pairing code
+    /// ([`Remote::auth_build_pake`]), else the unclaimed key. The KEY that
     /// pairs a unit must carry `activate`: a unit holding no current key
     /// cannot sign its ack.
     #[allow(clippy::too_many_arguments)]

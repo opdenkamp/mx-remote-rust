@@ -9,6 +9,7 @@
 //! signed frame, and the payloads of opcode 0x5A.
 
 pub(crate) mod claim;
+pub(crate) mod cpace;
 pub(crate) mod crypto;
 pub(crate) mod engine;
 pub(crate) mod frame;
@@ -16,7 +17,9 @@ pub(crate) mod msg;
 pub(crate) mod replay;
 pub(crate) mod store;
 
-pub use claim::{ClaimCode, InvalidClaimCode, PairFlags, PairKey, Pairing};
+pub use claim::{
+    ClaimCode, InvalidClaimCode, InvalidPairingCode, PairFlags, PairKey, Pairing, PairingCode,
+};
 pub use engine::AuthEvent;
 
 /// The key id an epoch's mesh key gives: what a signed frame's trailer
