@@ -10,7 +10,7 @@ use crate::auth::crypto::{fingerprint, Key, Nonce24};
 use crate::auth::engine::Outbound;
 use crate::auth::msg;
 use crate::auth::store::{Epoch, Pin};
-use crate::auth::{lock, AuthMode, ClaimCode, PairFlags};
+use crate::auth::{lock, AuthMode, ClaimCode, PairFlags, PairKey};
 use crate::wire::{op, Addressee, DeviceUid};
 
 /// A keyed peer: a unit that holds the mesh keys.
@@ -505,7 +505,21 @@ impl Remote {
             .wrapping_add(65536))
     }
 
+    /// The pair key with `member`: `claimed` as stored, else the unclaimed
+    /// key derived now.
     fn pair_key_with(
+        &self,
+        member: DeviceUid,
+        member_public: &[u8; 32],
+        claimed: Option<&PairKey>,
+    ) -> Result<Key, ControlError> {
+        if let Some(claimed) = claimed {
+            return Ok(*claimed.as_bytes());
+        }
+        self.derive_pair_key(member, member_public, None)
+    }
+
+    fn derive_pair_key(
         &self,
         member: DeviceUid,
         member_public: &[u8; 32],
@@ -517,6 +531,20 @@ impl Remote {
             .ok_or(ControlError::InvalidRequest(
                 "a low-order public key refuses pairing",
             ))
+    }
+
+    /// The claimed pair key with `member`, for the claim code the installer
+    /// entered ([`Pairing::Claimed`](crate::Pairing::Claimed)). Derive it once
+    /// at pairing and store it: every KEY, MEMBERS and HANDOVER to that peer
+    /// takes it, and the code is not needed again.
+    pub fn auth_claimed_pair_key(
+        &self,
+        member: DeviceUid,
+        member_public: &[u8; 32],
+        code: &ClaimCode,
+    ) -> Result<PairKey, ControlError> {
+        self.derive_pair_key(member, member_public, Some(code))
+            .map(PairKey::from_bytes)
     }
 
     fn nonce() -> Nonce24 {
@@ -537,9 +565,9 @@ impl Remote {
         })
     }
 
-    /// Builds a KEY for `member`, locked under the pair key with it: claimed
-    /// with `code` when the unit was paired with its claim code
-    /// ([`Pairing::code`](crate::Pairing::code)), else unclaimed. The KEY that
+    /// Builds a KEY for `member`, locked under the pair key with it: `claimed`
+    /// when the unit was paired with its claim code
+    /// ([`Remote::auth_claimed_pair_key`]), else the unclaimed key. The KEY that
     /// pairs a unit must carry `activate`: a unit holding no current key
     /// cannot sign its ack.
     #[allow(clippy::too_many_arguments)]
@@ -547,14 +575,14 @@ impl Remote {
         &self,
         member: DeviceUid,
         member_public: &[u8; 32],
-        code: Option<&ClaimCode>,
+        claimed: Option<&PairKey>,
         epoch: u32,
         mesh_key: &[u8; 32],
         mode: AuthMode,
         activate: bool,
         seq: u32,
     ) -> Result<AuthFrame, ControlError> {
-        let pair_key = self.pair_key_with(member, member_public, code)?;
+        let pair_key = self.pair_key_with(member, member_public, claimed)?;
         let public = self.auth_public_key()?;
         let fields = msg::KeyFields {
             target: member,
@@ -574,17 +602,17 @@ impl Remote {
 
     /// Builds the MEMBERS pages of `list` for `member`, the first carrying
     /// `first_seq` and each next one the seq after, under the pair key as
-    /// [`Remote::auth_build_key`] takes `code`. The unit acks the batch once
+    /// [`Remote::auth_build_key`] takes `claimed`. The unit acks the batch once
     /// with the last page's seq.
     pub fn auth_build_members(
         &self,
         member: DeviceUid,
         member_public: &[u8; 32],
-        code: Option<&ClaimCode>,
+        claimed: Option<&PairKey>,
         first_seq: u32,
         list: &[(DeviceUid, [u8; 32])],
     ) -> Result<Vec<AuthFrame>, ControlError> {
-        let pair_key = self.pair_key_with(member, member_public, code)?;
+        let pair_key = self.pair_key_with(member, member_public, claimed)?;
         let chunks: Vec<_> = list.chunks(msg::MEMBERS_PER_PAGE).collect();
         let pages = u8::try_from(chunks.len().max(1))
             .map_err(|_| ControlError::InvalidRequest("more members than 255 pages carry"))?;
@@ -618,18 +646,18 @@ impl Remote {
 
     /// Builds a HANDOVER for `member`, naming `controller` and its public key
     /// as the new controller of the keys, under the pair key as
-    /// [`Remote::auth_build_key`] takes `code`. The member pairs with the new
+    /// [`Remote::auth_build_key`] takes `claimed`. The member pairs with the new
     /// controller under the unclaimed key: this client vouches for it.
     pub fn auth_build_handover(
         &self,
         member: DeviceUid,
         member_public: &[u8; 32],
-        code: Option<&ClaimCode>,
+        claimed: Option<&PairKey>,
         controller: DeviceUid,
         controller_public: &[u8; 32],
         seq: u32,
     ) -> Result<AuthFrame, ControlError> {
-        let pair_key = self.pair_key_with(member, member_public, code)?;
+        let pair_key = self.pair_key_with(member, member_public, claimed)?;
         Ok(AuthFrame {
             to: member,
             seq,

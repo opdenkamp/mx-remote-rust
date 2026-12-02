@@ -102,6 +102,31 @@ impl core::str::FromStr for ClaimCode {
     }
 }
 
+/// A claimed pair key, as the controller of the keys stores it for one peer
+/// ([`Remote::auth_claimed_pair_key`](crate::Remote::auth_claimed_pair_key)):
+/// the claim code it binds is not needed again once the peer is paired.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct PairKey([u8; 32]);
+
+impl PairKey {
+    /// The key whose bytes are `bytes`, as stored.
+    pub const fn from_bytes(bytes: [u8; 32]) -> Self {
+        Self(bytes)
+    }
+
+    /// Its 32 bytes, to store.
+    pub const fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+}
+
+/// The key is a secret: its debug form hides it.
+impl core::fmt::Debug for PairKey {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("PairKey(..)")
+    }
+}
+
 /// The flags a unit sends in PUBKEY and JOIN: how it can be paired.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 #[non_exhaustive]

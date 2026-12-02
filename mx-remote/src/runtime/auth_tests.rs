@@ -186,7 +186,7 @@ fn a_member_pairs_with_a_controller_of_the_keys() {
         .auth_build_key(
             member.uid(),
             &public,
-            member.remote.auth_claim_code().expect("auth").as_ref(),
+            claimed(&ctrl, &member).as_ref(),
             1,
             &mesh_key,
             AuthMode::Signing,
@@ -286,7 +286,7 @@ fn a_keyed_client_announces_the_pairing_version_and_signs_its_hello() {
         .auth_build_key(
             member.uid(),
             &member_public,
-            member.remote.auth_claim_code().expect("auth").as_ref(),
+            claimed(&ctrl, &member).as_ref(),
             1,
             &mesh_key,
             AuthMode::Signing,
@@ -356,7 +356,7 @@ fn enforced_mode_withholds_authority_from_a_plain_frame() {
             .auth_build_key(
                 member.uid(),
                 &member_public,
-                member.remote.auth_claim_code().expect("auth").as_ref(),
+                claimed(&ctrl, &member).as_ref(),
                 1,
                 &mesh_key,
                 mode,
@@ -407,7 +407,7 @@ fn the_mesh_tap_hands_on_frames_unsigned() {
         .auth_build_key(
             member.uid(),
             &member_public,
-            member.remote.auth_claim_code().expect("auth").as_ref(),
+            claimed(&ctrl, &member).as_ref(),
             1,
             &mesh_key,
             AuthMode::Signing,
@@ -507,7 +507,7 @@ fn a_relayed_driver_frame_verifies_once_its_session_is_learnt() {
         .auth_build_key(
             member.uid(),
             &member_public,
-            member.remote.auth_claim_code().expect("auth").as_ref(),
+            claimed(&ctrl, &member).as_ref(),
             1,
             &mesh_key,
             AuthMode::Signing,
@@ -591,7 +591,7 @@ fn a_restarted_controller_is_reacked_before_it_hears_the_members_hello() {
         .auth_build_key(
             member.uid(),
             &public,
-            member.remote.auth_claim_code().expect("auth").as_ref(),
+            claimed(&ctrl, &member).as_ref(),
             1,
             &mesh_key,
             AuthMode::Signing,
@@ -721,12 +721,17 @@ fn keyed(
     mesh_key: &[u8; 32],
     pairing: crate::Pairing,
 ) -> bool {
+    let claimed = pairing.code().map(|code| {
+        ctrl.remote
+            .auth_claimed_pair_key(member.uid(), public, code)
+            .expect("pair key")
+    });
     let key = ctrl
         .remote
         .auth_build_key(
             member.uid(),
             public,
-            pairing.code(),
+            claimed.as_ref(),
             1,
             mesh_key,
             AuthMode::Signing,
@@ -786,7 +791,12 @@ fn a_member_pairs_with_its_claim_code() {
     let status = member.remote.auth_status().expect("status");
     assert_eq!(status.epoch, 1);
 
-    // MEMBERS and HANDOVER go under the same claimed key.
+    // MEMBERS and HANDOVER go under the same claimed key, stored.
+    let claimed = ctrl
+        .remote
+        .auth_claimed_pair_key(member.uid(), &public, &code)
+        .expect("pair key");
+    let claimed = crate::PairKey::from_bytes(*claimed.as_bytes());
     let successor = Unit::new(50);
     let successor_public = successor.remote.auth_public_key().expect("auth");
     let ctrl_public = ctrl.remote.auth_public_key().expect("auth");
@@ -797,7 +807,7 @@ fn a_member_pairs_with_its_claim_code() {
     ];
     for page in ctrl
         .remote
-        .auth_build_members(member.uid(), &public, Some(&code), 2, &list)
+        .auth_build_members(member.uid(), &public, Some(&claimed), 2, &list)
         .expect("members")
     {
         let _ = ctrl.remote.auth_send(&page);
@@ -809,7 +819,7 @@ fn a_member_pairs_with_its_claim_code() {
         .auth_build_handover(
             member.uid(),
             &public,
-            Some(&code),
+            Some(&claimed),
             successor.uid(),
             &successor_public,
             3,
@@ -924,4 +934,16 @@ fn a_join_from_a_mesh_member_is_not_taken() {
         .expect("known")
         .set_mesh_master(uid_n(99), false, 0, &mut Vec::new());
     assert_eq!(ctrl.remote.auth_joins(), vec![]);
+}
+
+/// The claimed pair key `ctrl` stores for `member`, from the code the
+/// installer read off it.
+fn claimed(ctrl: &Unit, member: &Unit) -> Option<crate::PairKey> {
+    let code = member.remote.auth_claim_code().expect("auth")?;
+    let public = member.remote.auth_public_key().expect("auth");
+    Some(
+        ctrl.remote
+            .auth_claimed_pair_key(member.uid(), &public, &code)
+            .expect("pair key"),
+    )
 }

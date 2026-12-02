@@ -16,7 +16,7 @@ pub(crate) mod msg;
 pub(crate) mod replay;
 pub(crate) mod store;
 
-pub use claim::{ClaimCode, InvalidClaimCode, PairFlags, Pairing};
+pub use claim::{ClaimCode, InvalidClaimCode, PairFlags, PairKey, Pairing};
 pub use engine::AuthEvent;
 
 /// The key id an epoch's mesh key gives: what a signed frame's trailer
