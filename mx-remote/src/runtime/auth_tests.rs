@@ -78,11 +78,17 @@ struct Unit {
 
 impl Unit {
     fn new(n: u8) -> Self {
+        Self::with_store(n, Arc::new(MemStore::default()))
+    }
+
+    /// A client keeping its record in `store`: a restart, given the store of
+    /// one before it.
+    fn with_store(n: u8, store: Arc<MemStore>) -> Self {
         let events = Arc::new(Events::default());
         let remote = Remote::new(
             Config {
                 uid: Some(uid_n(n)),
-                auth: Some(Arc::new(MemStore::default())),
+                auth: Some(store),
                 ..Config::default()
             },
             Arc::clone(&events) as Arc<dyn EventHandler>,
@@ -223,6 +229,10 @@ fn a_member_pairs_with_a_controller_of_the_keys() {
         op::SYS_DISCOVER.0
     );
     assert_eq!(&discover[0][HEADER_LEN..], member.uid().as_bytes());
+    assert_eq!(
+        ctrl.events.take(),
+        [AuthEvent::Learnt { peer: member.uid() }]
+    );
     ctrl.tap.clear();
 
     // The KEY again, byte for byte: re-acked, and this ack verifies.
@@ -529,4 +539,128 @@ fn a_relayed_driver_frame_verifies_once_its_session_is_learnt() {
     assert_eq!(&response[0][4..20], driver.as_bytes());
     member.hear(&ctrl);
     assert!(member.remote.auth_last_verified(driver).is_some());
+}
+
+/// Every 0x5A op among `frames`, and whether each was signed.
+fn auth_ops(frames: &[Vec<u8>]) -> Vec<(u8, bool)> {
+    frames.iter().filter_map(|f| auth_op_of(f)).collect()
+}
+
+/// A controller of the keys restarts and resends a KEY before it has heard
+/// the member's hello. The member signs under a session the controller has
+/// not learnt, and drops the controller's signed frames until it has learnt
+/// the controller's: each side's CHALLENGE has to be answered by a side that
+/// holds no hello of the other, and then the KEY's next resend is acked.
+#[test]
+fn a_restarted_controller_is_reacked_before_it_hears_the_members_hello() {
+    let store = Arc::new(MemStore::default());
+    let ctrl = Unit::with_store(10, Arc::clone(&store));
+    let member = Unit::new(30);
+    ctrl.knows(&member);
+    member.knows(&ctrl);
+    member.remote.set_mesh_controller(ctrl.uid());
+    let ctrl_public = ctrl.remote.auth_public_key().expect("auth");
+    let mesh_key = [0xC0; 32];
+    let state = KeyControllerState::new(
+        (1, mesh_key),
+        AuthMode::Signing,
+        vec![(ctrl.uid(), ctrl_public)],
+    );
+    ctrl.remote.auth_set_key_controller(&state).expect("auth");
+    let _ = ctrl.remote.auth_send_pair(member.uid());
+    member.hear(&ctrl);
+    ctrl.hear(&member);
+    let Some(AuthEvent::Pubkey { public, .. }) = ctrl.events.take().last().cloned() else {
+        panic!("no PUBKEY");
+    };
+    let key = ctrl
+        .remote
+        .auth_build_key(
+            member.uid(),
+            &public,
+            1,
+            &mesh_key,
+            AuthMode::Signing,
+            true,
+            1,
+        )
+        .expect("key");
+    let _ = ctrl.remote.auth_send(&key);
+    member.hear(&ctrl);
+    assert_eq!(member.remote.auth_status().expect("status").epoch, 1);
+    member.tap.clear();
+    drop(ctrl);
+
+    // The restart: the same record, no device known.
+    let ctrl = Unit::with_store(10, store);
+    assert_eq!(ctrl.remote.auth_status().expect("status").epoch, 1);
+    ctrl.tap.clear();
+
+    // The KEY again: acked under the member's session, which is challenged.
+    let _ = ctrl.remote.auth_send(&key);
+    member.hear(&ctrl);
+    ctrl.hear(&member);
+    assert_eq!(auth_ops(&ctrl.tap.frames()), [(auth_op::CHALLENGE, false)]);
+    member.hear(&ctrl);
+    assert_eq!(auth_ops(&member.tap.frames()), [(auth_op::RESPONSE, true)]);
+    ctrl.hear(&member);
+    assert_eq!(
+        ctrl.events.take(),
+        [AuthEvent::Learnt { peer: member.uid() }]
+    );
+
+    // Its signed discover is from a session the member has not learnt: the
+    // member challenges, and the controller, which holds no hello of it,
+    // answers.
+    member.hear(&ctrl);
+    assert_eq!(
+        auth_ops(&member.tap.frames()),
+        [(auth_op::CHALLENGE, false)]
+    );
+    ctrl.hear(&member);
+    assert_eq!(auth_ops(&ctrl.tap.frames()), [(auth_op::RESPONSE, true)]);
+    member.hear(&ctrl);
+    assert_eq!(
+        member.events.take().last(),
+        Some(&AuthEvent::Learnt { peer: ctrl.uid() })
+    );
+    member.tap.clear();
+
+    // The next resend is acked, and the ack counts.
+    let _ = ctrl.remote.auth_send(&key);
+    member.hear(&ctrl);
+    ctrl.hear(&member);
+    assert_eq!(
+        ctrl.events.take(),
+        [AuthEvent::KeyAck {
+            from: member.uid(),
+            epoch: 1,
+            seq: 1
+        }]
+    );
+    assert!(ctrl.remote.device(member.uid()).is_none(), "no hello yet");
+}
+
+/// A first hello from a peer, and one after it went offline, are reported;
+/// a hello from a peer heard all along is not.
+#[test]
+fn a_peers_hello_is_reported_when_it_is_first_heard() {
+    let ctrl = Unit::new(10);
+    let member = Unit::new(30);
+    ctrl.knows(&member);
+    assert_eq!(
+        ctrl.events.take(),
+        [AuthEvent::Heard { peer: member.uid() }]
+    );
+    ctrl.knows(&member);
+    assert_eq!(ctrl.events.take(), []);
+    ctrl.remote.shared.mutate(|state, _| {
+        let device = state.device_mut(member.uid()).expect("known");
+        device.last_ping -= std::time::Duration::from_secs(3600);
+    });
+    ctrl.knows(&member);
+    assert_eq!(
+        ctrl.events.take(),
+        [AuthEvent::Heard { peer: member.uid() }]
+    );
 }

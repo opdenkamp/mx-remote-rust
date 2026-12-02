@@ -210,7 +210,11 @@ pub(crate) fn process_frame_on(
     // stranger asks to be told. A unit drops a stranger's ping.
     let known = state.device(sender).is_some();
     let opcode = frame.opcode();
-    if !known && opcode != op::SYS_HELLO && opcode != op::SYS_DISCOVER {
+    if !known
+        && opcode != op::SYS_HELLO
+        && opcode != op::SYS_DISCOVER
+        && !reaches_a_stranger(&frame)
+    {
         return Vec::new();
     }
     let before = state.device(sender).map(|d| Heard::of(d, timestamp));
@@ -227,6 +231,12 @@ pub(crate) fn process_frame_on(
     // A source unit's video processor picks a new key generator every boot,
     // and the reports it sent while this client could not hear it are lost,
     // so what it reported before would decrypt its new streams as noise.
+    #[cfg(feature = "auth")]
+    if is_hello(&frame) && before.as_ref().map_or(true, |b| b.away) {
+        if let Some(auth) = &state.auth {
+            crate::auth::lock(auth).heard(sender);
+        }
+    }
     if is_hello(&frame) {
         if let (Some(b), Some(device)) = (&before, state.device_mut(sender)) {
             if b.may_have_restarted(device) {
@@ -247,6 +257,28 @@ pub(crate) fn process_frame_on(
     }
     state.mirror_mesh_events(&mut ev);
     ev
+}
+
+/// Whether a stranger's 0x5A frame is still handled: a CHALLENGE needs only
+/// an address to answer, and a KEY_ACK counts only once it verified.
+///
+/// A peer that restarted signs its hello under a session this client has not
+/// learnt, so its hello is not handled until the sessions are learnt both
+/// ways, and that takes a CHALLENGE answered in each direction. A RESPONSE
+/// is learnt before this gate.
+#[cfg(feature = "auth")]
+fn reaches_a_stranger(frame: &Frame<'_>) -> bool {
+    use crate::auth::msg::{auth_op, AUTH_OPCODE};
+    frame.opcode() == Opcode(AUTH_OPCODE)
+        && matches!(
+            frame.payload().first().copied(),
+            Some(auth_op::CHALLENGE | auth_op::KEY_ACK)
+        )
+}
+
+#[cfg(not(feature = "auth"))]
+fn reaches_a_stranger(_: &Frame<'_>) -> bool {
+    false
 }
 
 /// What this client had heard of a device before the frame being handled.

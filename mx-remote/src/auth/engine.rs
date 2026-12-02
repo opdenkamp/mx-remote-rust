@@ -84,6 +84,19 @@ pub enum AuthEvent {
         /// ([`auth_key_id`](crate::auth_key_id) of that epoch's mesh key).
         key_id: u32,
     },
+    /// A RESPONSE taught this client the peer's session: its signed frames
+    /// verify from now on. A frame the peer owes an ack for can go again.
+    Learnt {
+        /// The peer.
+        peer: DeviceUid,
+    },
+    /// The peer's hello was heard while this client held no record of it, or
+    /// after it had gone offline. A frame the peer owes an ack for can go
+    /// again.
+    Heard {
+        /// The peer.
+        peer: DeviceUid,
+    },
 }
 
 /// A frame the engine wants sent: a 0x5A op, or a directed discover.
@@ -442,6 +455,7 @@ impl Engine {
                 {
                     Unknown::Learnt => {
                         self.heard_verified(sender, now);
+                        self.events.push(AuthEvent::Learnt { peer: sender });
                         out.push(Outbound {
                             from: None,
                             opcode: OP_DISCOVER,
@@ -481,6 +495,12 @@ impl Engine {
             AuthMsg::Response { target, nonce } if target == self.me => Some(nonce),
             _ => None,
         }
+    }
+
+    /// Reports that `peer`'s hello was heard while this client held no record
+    /// of it, or after it had gone offline.
+    pub(crate) fn heard(&mut self, peer: DeviceUid) {
+        self.events.push(AuthEvent::Heard { peer });
     }
 
     /// When `peer` last sent a frame that verified, since this client started.
@@ -687,7 +707,8 @@ impl Engine {
 
     // ---- key management, member side ------------------------------------
 
-    /// Handles a 0x5A frame from a sender whose hello this unit has.
+    /// Handles a 0x5A frame: from a sender whose hello this unit has, or a
+    /// CHALLENGE or KEY_ACK from any sender.
     /// `frame` is the frame as handed on: unsigned, flags cleared.
     /// `mesh_controller` is the unit this one stores as its mesh controller.
     pub(crate) fn on_auth(
