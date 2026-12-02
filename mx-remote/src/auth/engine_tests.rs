@@ -9,8 +9,12 @@ use std::io;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use super::claim::{ClaimCode, PairFlags};
 use super::crypto::{EpochKeys, Key, KeyPair, Public};
-use super::engine::{AuthEvent, Engine, Outbound, Verdict, PRESENCE_AFTER, SUCCESSION_AFTER};
+use super::engine::{
+    AuthEvent, Engine, Outbound, Verdict, JOINS_MAX, JOIN_LISTED, JOIN_REJECTED, NO_CODE_WINDOW,
+    PRESENCE_AFTER, SUCCESSION_AFTER,
+};
 use super::frame::{sign, Signed};
 use super::msg::{self, auth_op, AuthMsg, KeyFields, KEY_FLAG_ACTIVATE};
 use super::store::{AuthMode, AuthStore, Epoch, Pin, Record};
@@ -84,11 +88,14 @@ struct Controller {
     seq: u32,
     session: u32,
     counter: u32,
+    /// The member's claim code, as the installer entered it.
+    code: Option<ClaimCode>,
 }
 
 impl Controller {
     fn new() -> Self {
         Self {
+            code: None,
             keys: KeyPair::from_secret([0x51; 32]),
             seq: 0,
             session: 0xC0FFEE,
@@ -98,7 +105,13 @@ impl Controller {
 
     fn pair_key(&self, member_public: &Public) -> Key {
         self.keys
-            .pair_key(CTRL, self.keys.public(), ME, member_public)
+            .pair_key(
+                CTRL,
+                self.keys.public(),
+                ME,
+                member_public,
+                self.code.as_ref(),
+            )
             .expect("pair key")
     }
 
@@ -199,7 +212,7 @@ impl Member {
         } = self.receive(data)
         {
             self.engine
-                .on_auth(&frame, verified, CTRL, self.now, &mut self.out);
+                .on_auth(&frame, verified, CTRL, false, self.now, &mut self.out);
         }
     }
 
@@ -230,6 +243,7 @@ impl Member {
             "{pubkey:?}"
         );
         let public = m.public();
+        c.code = m.engine.claim_code_held();
         let key = c.key(&public, 1, &MESH_KEY, mode.to_wire(), KEY_FLAG_ACTIVATE);
         m.auth(&key);
         m.sent();
@@ -273,12 +287,17 @@ fn pairing_pins_the_controller_and_takes_its_key() {
             msg::AUTH_OPCODE,
             Some(AuthMsg::Pubkey {
                 target: CTRL,
+                flags: PairFlags {
+                    claim: true,
+                    ..PairFlags::default()
+                },
                 public
             }),
             CTRL
         )]
     );
 
+    c.code = m.engine.claim_code_held();
     m.auth(&c.key(&public, 1, &MESH_KEY, 1, KEY_FLAG_ACTIVATE));
     let rec = m.engine.record();
     assert!(
@@ -326,7 +345,8 @@ fn pair_is_answered_only_from_the_expected_controller() {
         frame, verified, ..
     } = m.receive(&from_other)
     {
-        m.engine.on_auth(&frame, verified, CTRL, m.now, &mut m.out);
+        m.engine
+            .on_auth(&frame, verified, CTRL, false, m.now, &mut m.out);
     }
     assert_eq!(m.sent().len(), 1);
 
@@ -345,9 +365,9 @@ fn pair_is_answered_only_from_the_expected_controller() {
 /// While unpinned, a KEY is taken only from the controller whose PAIR this
 /// unit answered.
 ///
-/// Which key pair that controller holds is not checked: pairing is trust on
-/// first use, and the installer comparing fingerprints is what tells the real
-/// controller from one sending under its uid.
+/// Which key pair that controller holds is not checked: the claimed pair key
+/// is what tells the controller the installer gave this unit's code from one
+/// sending under its uid.
 #[test]
 fn an_unpinned_unit_takes_a_key_only_from_the_controller_it_answered() {
     let mut c = Controller::new();
@@ -355,12 +375,15 @@ fn an_unpinned_unit_takes_a_key_only_from_the_controller_it_answered() {
     m.auth(&auth(CTRL, &msg::pair(ME)));
     m.sent();
     let public = m.public();
+    c.code = m.engine.claim_code_held();
     let key = c.key(&public, 1, &MESH_KEY, 1, KEY_FLAG_ACTIVATE);
     let mut from_other = key.clone();
     from_other[4..20].copy_from_slice(OTHER.as_bytes());
     m.auth(&from_other);
     assert!(m.engine.record().pin.is_none());
     assert_eq!(m.sent(), vec![]);
+    m.auth(&key);
+    assert!(m.engine.record().pin.is_some());
 
     let mut unasked = Member::new();
     unasked.auth(&key);
@@ -852,7 +875,7 @@ fn handover_repins_to_the_new_controller() {
     assert_eq!((pin.uid, pin.public), (OTHER, *new.public()));
     assert_eq!(
         Some(pin.pair_key),
-        new.pair_key(OTHER, new.public(), ME, &public)
+        new.pair_key(OTHER, new.public(), ME, &public, None)
     );
     let ack = m.sent();
     assert!(
@@ -893,7 +916,7 @@ fn succession_waits_for_the_controller_to_go_quiet() {
     let successor = new_controller_keys();
     let seq = m.engine.record().last_key_seq + 65536;
     let pk = successor
-        .pair_key(OTHER, successor.public(), ME, &public)
+        .pair_key(OTHER, successor.public(), ME, &public, None)
         .expect("pair key");
     let s = auth(
         OTHER,
@@ -933,7 +956,7 @@ fn a_verified_frame_from_the_controller_holds_off_succession() {
 
     let successor = new_controller_keys();
     let pk = successor
-        .pair_key(OTHER, successor.public(), ME, &public)
+        .pair_key(OTHER, successor.public(), ME, &public, None)
         .expect("pair key");
     let seq = m.engine.record().last_key_seq + 65536;
     m.auth(&auth(
@@ -1004,7 +1027,7 @@ fn succession_needs_a_newer_seq() {
     let public = m.public();
     let successor = new_controller_keys();
     let pk = successor
-        .pair_key(OTHER, successor.public(), ME, &public)
+        .pair_key(OTHER, successor.public(), ME, &public, None)
         .expect("pair key");
     m.later(SUCCESSION_AFTER);
     let seq = m.engine.record().last_key_seq;
@@ -1111,11 +1134,13 @@ fn a_challenge_to_a_driver_is_answered_for_it() {
     let mut c = Controller::new();
     let mut m = Member::paired(&mut c, AuthMode::Signing);
     let challenge = auth(OTHER, &msg::challenge(auth_op::CHALLENGE, DRIVER, &[7; 16]));
-    m.engine.on_auth(&challenge, false, CTRL, m.now, &mut m.out);
+    m.engine
+        .on_auth(&challenge, false, CTRL, false, m.now, &mut m.out);
     assert_eq!(m.out, vec![]);
 
     m.engine.sign_for(DRIVER, true);
-    m.engine.on_auth(&challenge, false, CTRL, m.now, &mut m.out);
+    m.engine
+        .on_auth(&challenge, false, CTRL, false, m.now, &mut m.out);
     assert_eq!(
         std::mem::take(&mut m.out),
         vec![Outbound {
@@ -1127,7 +1152,8 @@ fn a_challenge_to_a_driver_is_answered_for_it() {
     );
 
     m.engine.sign_for(DRIVER, false);
-    m.engine.on_auth(&challenge, false, CTRL, m.now, &mut m.out);
+    m.engine
+        .on_auth(&challenge, false, CTRL, false, m.now, &mut m.out);
     assert_eq!(m.out, vec![]);
 }
 
@@ -1151,7 +1177,8 @@ fn answers_for_a_driver_are_limited() {
     m.engine.sign_for(DRIVER, true);
     let challenge = auth(OTHER, &msg::challenge(auth_op::CHALLENGE, DRIVER, &[7; 16]));
     for _ in 0..3 {
-        m.engine.on_auth(&challenge, false, CTRL, m.now, &mut m.out);
+        m.engine
+            .on_auth(&challenge, false, CTRL, false, m.now, &mut m.out);
     }
     assert_eq!(m.out.len(), 2);
 }
@@ -1187,7 +1214,8 @@ fn a_unit_repinned_to_a_new_controller_takes_its_key() {
     // HANDOVER it sent to it as the old controller.
     m.engine.take_events();
     let ack = auth(CTRL, &msg::key_ack(ME, 1, 99));
-    m.engine.on_auth(&ack, true, OTHER, m.now, &mut m.out);
+    m.engine
+        .on_auth(&ack, true, OTHER, false, m.now, &mut m.out);
     assert_eq!(
         m.engine.take_events(),
         vec![AuthEvent::KeyAck {
@@ -1202,7 +1230,7 @@ fn a_unit_repinned_to_a_new_controller_takes_its_key() {
     // The new controller's KEY, from its uid under its pair key, is taken.
     let pair_key = new
         .keys
-        .pair_key(OTHER, &new_public, ME, &public)
+        .pair_key(OTHER, &new_public, ME, &public, None)
         .expect("pair key");
     new.seq += 1;
     let f = KeyFields {
@@ -1224,4 +1252,304 @@ fn a_unit_repinned_to_a_new_controller_takes_its_key() {
         ),
         "{ack:?}"
     );
+}
+
+// ---- admission ---------------------------------------------------------------
+
+fn claim_only() -> PairFlags {
+    PairFlags {
+        claim: true,
+        ..PairFlags::default()
+    }
+}
+
+fn claim_open() -> PairFlags {
+    PairFlags {
+        claim: true,
+        open: true,
+        ..PairFlags::default()
+    }
+}
+
+/// The flags of the PUBKEY `m` answers a PAIR with.
+fn pubkey_flags(m: &mut Member) -> PairFlags {
+    m.auth(&auth(CTRL, &msg::pair(ME)));
+    match m.sent()[..] {
+        [(_, Some(AuthMsg::Pubkey { flags, .. }), CTRL)] => flags,
+        ref other => panic!("no PUBKEY: {other:?}"),
+    }
+}
+
+/// An unpinned unit takes a KEY under the claimed pair key, and under the
+/// unclaimed one only inside its no-code window, which its PUBKEY announces.
+#[test]
+fn the_unclaimed_key_is_taken_only_inside_the_no_code_window() {
+    let mut c = Controller::new();
+    let mut m = Member::new();
+    assert_eq!(pubkey_flags(&mut m), claim_only());
+    let public = m.public();
+    let unclaimed = c.key(&public, 1, &MESH_KEY, 1, KEY_FLAG_ACTIVATE);
+    m.auth(&unclaimed);
+    assert!(m.engine.record().pin.is_none());
+    assert_eq!(m.sent(), vec![]);
+
+    assert!(m.engine.allow_no_code(m.now));
+    assert_eq!(pubkey_flags(&mut m), claim_open());
+    m.later(NO_CODE_WINDOW);
+    assert_eq!(pubkey_flags(&mut m), claim_only(), "the window closes");
+    m.auth(&unclaimed);
+    assert!(m.engine.record().pin.is_none());
+
+    assert!(m.engine.allow_no_code(m.now));
+    m.later(NO_CODE_WINDOW - Duration::from_secs(1));
+    m.auth(&unclaimed);
+    assert_eq!(m.engine.record().pin.map(|p| p.uid), Some(CTRL));
+    assert_eq!(
+        m.engine.record().pin.map(|p| p.pair_key),
+        Some(c.pair_key(&public)),
+        "pinned under the unclaimed key it took"
+    );
+}
+
+/// The claimed key is taken with the window open as well as closed.
+#[test]
+fn the_claimed_key_is_taken_with_the_window_open() {
+    let mut c = Controller::new();
+    let mut m = Member::new();
+    assert!(m.engine.allow_no_code(m.now));
+    pubkey_flags(&mut m);
+    let public = m.public();
+    c.code = m.engine.claim_code_held();
+    m.auth(&c.key(&public, 1, &MESH_KEY, 1, KEY_FLAG_ACTIVATE));
+    assert_eq!(
+        m.engine.record().pin.map(|p| p.pair_key),
+        Some(c.pair_key(&public))
+    );
+}
+
+/// A key under another code is refused: the installer entered a wrong one.
+#[test]
+fn a_key_under_a_wrong_code_is_refused() {
+    let mut c = Controller::new();
+    let mut m = Member::new();
+    pubkey_flags(&mut m);
+    let public = m.public();
+    c.code = Some(ClaimCode::from_bytes([0x11; 10]));
+    m.auth(&c.key(&public, 1, &MESH_KEY, 1, KEY_FLAG_ACTIVATE));
+    assert!(m.engine.record().pin.is_none());
+    assert_eq!(m.sent(), vec![]);
+}
+
+/// Pinning closes the window and hides the code; neither comes back while
+/// pinned. Forgetting the record makes a new key pair, and a new code.
+#[test]
+fn a_pinned_unit_has_no_code_and_no_window() {
+    let mut c = Controller::new();
+    let mut fresh = Member::new();
+    assert_eq!(fresh.engine.claim_code_held(), None, "no key pair yet");
+    let code = fresh.engine.claim_code();
+    assert!(code.is_some());
+    assert_eq!(fresh.engine.claim_code_held(), code);
+
+    let mut m = Member::paired(&mut c, AuthMode::Signing);
+    assert_eq!(m.engine.claim_code(), None);
+    assert_eq!(m.engine.claim_code_held(), None);
+    assert!(!m.engine.allow_no_code(m.now));
+    assert_eq!(m.engine.no_code_left(m.now), None);
+
+    let before = c.code;
+    m.engine.forget();
+    let after = m.engine.claim_code();
+    assert!(after.is_some() && after != before);
+}
+
+/// The window closes once the unit pins, even with time left.
+#[test]
+fn pinning_closes_the_window() {
+    let mut c = Controller::new();
+    let mut m = Member::new();
+    assert!(m.engine.allow_no_code(m.now));
+    assert_eq!(m.engine.no_code_left(m.now), Some(NO_CODE_WINDOW));
+    pubkey_flags(&mut m);
+    let public = m.public();
+    m.auth(&c.key(&public, 1, &MESH_KEY, 1, KEY_FLAG_ACTIVATE));
+    assert!(m.engine.record().pin.is_some());
+    assert_eq!(m.engine.no_code_left(m.now), None);
+    assert!(!m.engine.pair_flags(m.now).open);
+    m.engine.forget();
+    assert_eq!(m.engine.no_code_left(m.now), None, "nor reopens unpinned");
+}
+
+fn join(sender: DeviceUid, flags: PairFlags, public: &Public) -> Vec<u8> {
+    auth(sender, &msg::join(flags, public))
+}
+
+impl Member {
+    /// Receives a 0x5A frame as a mesh controller would from a unit that is
+    /// not its member.
+    fn auth_as_mesh_controller(&mut self, data: &[u8]) {
+        if let Verdict::Pass {
+            frame, verified, ..
+        } = self.receive(data)
+        {
+            self.engine
+                .on_auth(&frame, verified, ME, true, self.now, &mut self.out);
+        }
+    }
+
+    fn joins(&self) -> Vec<(DeviceUid, PairFlags, Public)> {
+        self.engine
+            .joins(self.now)
+            .into_iter()
+            .map(|(uid, j)| (uid, j.flags, j.public))
+            .collect()
+    }
+}
+
+fn uid(n: u8) -> DeviceUid {
+    DeviceUid::from_array([n; 16])
+}
+
+/// A mesh controller lists a JOIN for two minutes after the last one, and
+/// reports it when it is new or changes.
+#[test]
+fn a_join_is_listed_for_two_minutes() {
+    let mut m = Member::new();
+    let public = [0x77; 32];
+    m.auth(&join(STRANGER, claim_only(), &public));
+    assert_eq!(m.joins(), vec![], "only a mesh controller takes it");
+
+    m.auth_as_mesh_controller(&join(STRANGER, claim_only(), &public));
+    assert_eq!(m.joins(), vec![(STRANGER, claim_only(), public)]);
+    let join_event = |flags, public| AuthEvent::Join {
+        peer: STRANGER,
+        flags,
+        public,
+    };
+    assert_eq!(
+        m.engine.take_events(),
+        vec![join_event(claim_only(), public)]
+    );
+
+    m.later(Duration::from_secs(30));
+    m.auth_as_mesh_controller(&join(STRANGER, claim_only(), &public));
+    assert_eq!(m.engine.take_events(), vec![], "a repeat is not reported");
+    m.auth_as_mesh_controller(&join(STRANGER, claim_open(), &public));
+    assert_eq!(
+        m.engine.take_events(),
+        vec![join_event(claim_open(), public)]
+    );
+    let other = [0x78; 32];
+    m.auth_as_mesh_controller(&join(STRANGER, claim_open(), &other));
+    assert_eq!(
+        m.engine.take_events(),
+        vec![join_event(claim_open(), other)]
+    );
+    assert_eq!(m.joins(), vec![(STRANGER, claim_open(), other)]);
+
+    m.later(JOIN_LISTED - Duration::from_secs(1));
+    assert_eq!(m.joins().len(), 1);
+    m.later(Duration::from_secs(1));
+    assert_eq!(m.joins(), vec![]);
+    m.auth_as_mesh_controller(&join(STRANGER, claim_open(), &other));
+    assert_eq!(
+        m.engine.take_events(),
+        vec![join_event(claim_open(), other)],
+        "listed again, so reported again"
+    );
+}
+
+/// A JOIN from a keyed peer, or from this unit itself, is ignored.
+#[test]
+fn a_join_from_a_keyed_peer_is_ignored() {
+    let mut c = Controller::new();
+    let mut m = Member::paired(&mut c, AuthMode::Off);
+    m.auth_as_mesh_controller(&join(OTHER, claim_only(), &[0x77; 32]));
+    m.auth_as_mesh_controller(&join(ME, claim_only(), &[0x77; 32]));
+    assert_eq!(m.joins(), vec![]);
+    assert_eq!(m.engine.take_events(), vec![]);
+
+    // A request taken before the unit was keyed is listed no longer.
+    m.auth_as_mesh_controller(&join(STRANGER, claim_only(), &[0x77; 32]));
+    assert_eq!(m.joins().len(), 1);
+    let mut rec = m.engine.record().clone();
+    rec.members.push((STRANGER, [0x77; 32]));
+    m.engine.set_record(rec);
+    assert_eq!(m.joins(), vec![]);
+}
+
+/// At most 16 requests are held: a new unit takes the place of the one
+/// heard longest ago.
+#[test]
+fn a_seventeenth_join_replaces_the_oldest() {
+    let mut m = Member::new();
+    for n in 0..JOINS_MAX as u8 {
+        m.auth_as_mesh_controller(&join(uid(0x80 + n), claim_only(), &[n; 32]));
+        m.later(Duration::from_secs(1));
+    }
+    m.auth_as_mesh_controller(&join(uid(0x80), claim_only(), &[0; 32]));
+    m.later(Duration::from_secs(1));
+    m.auth_as_mesh_controller(&join(uid(0xA0), claim_only(), &[0xA0; 32]));
+    let listed: Vec<_> = m.joins().into_iter().map(|(u, ..)| u).collect();
+    assert_eq!(listed.len(), JOINS_MAX);
+    assert!(listed.contains(&uid(0xA0)));
+    assert!(listed.contains(&uid(0x80)), "refreshed, so not the oldest");
+    assert!(!listed.contains(&uid(0x81)));
+}
+
+/// A rejected unit's JOINs are ignored for an hour, then taken again.
+#[test]
+fn a_rejected_join_is_ignored_for_an_hour() {
+    let mut m = Member::new();
+    let public = [0x77; 32];
+    assert!(!m.engine.reject_join(STRANGER, m.now), "nothing to reject");
+    m.auth_as_mesh_controller(&join(STRANGER, claim_only(), &public));
+    m.engine.take_events();
+    assert!(m.engine.reject_join(STRANGER, m.now));
+    assert_eq!(m.joins(), vec![]);
+
+    m.later(JOIN_REJECTED - Duration::from_secs(1));
+    m.auth_as_mesh_controller(&join(STRANGER, claim_only(), &public));
+    assert_eq!(m.joins(), vec![]);
+    assert_eq!(m.engine.take_events(), vec![]);
+
+    m.later(Duration::from_secs(1));
+    m.auth_as_mesh_controller(&join(STRANGER, claim_only(), &public));
+    assert_eq!(m.joins(), vec![(STRANGER, claim_only(), public)]);
+}
+
+/// A PUBKEY must carry the key the unit's JOIN did; a verified KEY_ACK from
+/// the unit clears its request.
+#[test]
+fn a_pubkey_must_carry_the_joined_key() {
+    let mut m = Member::new();
+    let public = [0x77; 32];
+    m.auth_as_mesh_controller(&join(STRANGER, claim_only(), &public));
+    m.engine.take_events();
+
+    m.auth(&auth(STRANGER, &msg::pubkey(ME, claim_only(), &[0x78; 32])));
+    assert_eq!(
+        m.engine.take_events(),
+        vec![AuthEvent::PubkeyNotJoined { from: STRANGER }]
+    );
+    m.auth(&auth(STRANGER, &msg::pubkey(ME, claim_open(), &public)));
+    assert_eq!(
+        m.engine.take_events(),
+        vec![AuthEvent::Pubkey {
+            from: STRANGER,
+            flags: claim_open(),
+            public
+        }]
+    );
+
+    let ack = auth(STRANGER, &msg::key_ack(ME, 1, 1));
+    m.engine.on_auth(&ack, false, CTRL, true, m.now, &mut m.out);
+    assert_eq!(m.joins().len(), 1, "an unverified ack changes nothing");
+    m.engine.on_auth(&ack, true, CTRL, true, m.now, &mut m.out);
+    assert_eq!(m.joins(), vec![]);
+    m.auth(&auth(STRANGER, &msg::pubkey(ME, claim_only(), &[0x78; 32])));
+    assert!(matches!(
+        m.engine.take_events()[..],
+        [AuthEvent::KeyAck { .. }, AuthEvent::Pubkey { .. }]
+    ));
 }

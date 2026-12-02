@@ -335,10 +335,12 @@ impl Heard {
 #[cfg(feature = "auth")]
 fn auth_frame(state: &mut State, rx: &Rx<'_>) {
     if let Some(auth) = state.auth.clone() {
+        let takes_join = state.controls_mesh() && !state.is_member(rx.frame.remote_id());
         crate::auth::lock(&auth).on_auth(
             rx.frame.bytes(),
             rx.verified,
             state.mesh_controller,
+            takes_join,
             rx.timestamp,
             &mut state.auth_outbox,
         );

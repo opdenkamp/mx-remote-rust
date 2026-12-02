@@ -5,11 +5,13 @@
 //! reports the mesh keys it holds and every frame-authentication event.
 //!
 //! The controller must first allow this client's uid to pair, which is an
-//! installer action there. The record is kept in `store`, and the uid it is
-//! paired to in `store.uid`, so a second run starts paired.
+//! installer action there: with the claim code this prints, or without one
+//! when `nocode` opens this client's no-code window. The record is kept in
+//! `store`, and the uid it is paired to in `store.uid`, so a second run
+//! starts paired.
 //!
 //! Usage: `cargo run --features auth --example auth_pair <interface-address>
-//! <controller-uid> <store> [seconds]`
+//! <controller-uid> <store> [seconds] [nocode]`
 
 use std::net::Ipv4Addr;
 use std::sync::{Arc, OnceLock};
@@ -45,7 +47,9 @@ impl EventHandler for Printer {
 fn main() -> std::io::Result<()> {
     let args: Vec<String> = std::env::args().collect();
     let [_, address, controller, store, rest @ ..] = &args[..] else {
-        eprintln!("usage: auth_pair <interface-address> <controller-uid> <store> [seconds]");
+        eprintln!(
+            "usage: auth_pair <interface-address> <controller-uid> <store> [seconds] [nocode]"
+        );
         std::process::exit(2);
     };
     let address: Ipv4Addr = address.parse().expect("an IPv4 address");
@@ -64,6 +68,13 @@ fn main() -> std::io::Result<()> {
     let fingerprint = remote.auth_status().and_then(|s| s.fingerprint);
     println!("uid {}", remote.uid());
     println!("fingerprint {}", fingerprint.unwrap_or_default());
+    if let Some(code) = remote.auth_claim_code().expect("auth is configured") {
+        println!("claim code {code}");
+        if rest.get(1).is_some_and(|a| a == "nocode") {
+            remote.auth_allow_no_code().expect("unpaired");
+            println!("pairing without the code allowed for 10 minutes");
+        }
+    }
     remote.auth_expect_pairing(Some(controller));
     remote.start()?;
 

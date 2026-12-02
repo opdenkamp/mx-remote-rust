@@ -1,0 +1,244 @@
+// Author: Lars Op den Kamp (lars@opdenkamp-it.nl)
+// Copyright (c) 2026 Op den Kamp IT Solutions
+
+//! Claim codes and the pairing flags of PUBKEY and JOIN.
+//!
+//! A unit's claim code comes from its secret key alone: the controller learns
+//! it from the installer, never from the wire. A KEY locked under the claimed
+//! pair key proves the controller was given it.
+
+/// The 32 symbols of a claim code's text: Crockford base32.
+const CROCKFORD: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+
+/// Bytes in a claim code.
+pub(crate) const CLAIM_CODE_LEN: usize = 10;
+
+/// A unit's claim code: the first 10 bytes of
+/// `HMAC-SHA256(secret key, "P8 mx_remote claim code")`.
+///
+/// It prints as 16 characters of Crockford base32, most significant bit
+/// first, in four groups: `XXXX-XXXX-XXXX-XXXX`. It parses from that text with
+/// case, spaces and dashes ignored, and O, I and L read as 0, 1 and 1.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ClaimCode([u8; CLAIM_CODE_LEN]);
+
+impl ClaimCode {
+    /// The code whose bytes are `bytes`.
+    pub const fn from_bytes(bytes: [u8; CLAIM_CODE_LEN]) -> Self {
+        Self(bytes)
+    }
+
+    /// Its 10 bytes, as the claimed pair key takes them.
+    pub const fn as_bytes(&self) -> &[u8; CLAIM_CODE_LEN] {
+        &self.0
+    }
+
+    fn value(&self) -> u128 {
+        self.0.iter().fold(0, |v, b| (v << 8) | u128::from(*b))
+    }
+}
+
+/// The code is a secret until the unit is paired: its debug form hides it.
+impl core::fmt::Debug for ClaimCode {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("ClaimCode(..)")
+    }
+}
+
+impl core::fmt::Display for ClaimCode {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let value = self.value();
+        for i in 0..16 {
+            if i > 0 && i % 4 == 0 {
+                f.write_str("-")?;
+            }
+            let symbol = (value >> (75 - 5 * i)) & 31;
+            write!(f, "{}", char::from(CROCKFORD[symbol as usize]))?;
+        }
+        Ok(())
+    }
+}
+
+/// The text is not 16 base32 symbols, once case, spaces and dashes are set
+/// aside.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InvalidClaimCode;
+
+impl core::fmt::Display for InvalidClaimCode {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("a claim code is 16 characters of Crockford base32")
+    }
+}
+
+impl std::error::Error for InvalidClaimCode {}
+
+impl core::str::FromStr for ClaimCode {
+    type Err = InvalidClaimCode;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        let mut value: u128 = 0;
+        let mut symbols = 0;
+        for c in text.chars().filter(|c| !matches!(c, '-' | ' ')) {
+            let c = match c.to_ascii_uppercase() {
+                'O' => '0',
+                'I' | 'L' => '1',
+                c => c,
+            };
+            let symbol = CROCKFORD
+                .iter()
+                .position(|s| char::from(*s) == c)
+                .ok_or(InvalidClaimCode)?;
+            symbols += 1;
+            value = (value << 5) | symbol as u128;
+        }
+        if symbols != 16 {
+            return Err(InvalidClaimCode);
+        }
+        let mut bytes = [0u8; CLAIM_CODE_LEN];
+        for (i, b) in bytes.iter_mut().enumerate() {
+            *b = (value >> (8 * (CLAIM_CODE_LEN - 1 - i))) as u8;
+        }
+        Ok(Self(bytes))
+    }
+}
+
+/// The flags a unit sends in PUBKEY and JOIN: how it can be paired.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub struct PairFlags {
+    /// It takes a KEY under the claimed pair key, and requires that key
+    /// unless `open`. A unit on firmware from before claim codes sets none of
+    /// these flags.
+    pub claim: bool,
+    /// It also takes a KEY under the unclaimed pair key now: its no-code
+    /// window is open.
+    pub open: bool,
+    /// It can show its claim code on an output, when sent SHOW_CODE.
+    pub screen: bool,
+}
+
+const FLAG_CLAIM: u8 = 1;
+const FLAG_OPEN: u8 = 2;
+const FLAG_SCREEN: u8 = 4;
+
+impl PairFlags {
+    pub(crate) fn from_wire(b: u8) -> Self {
+        Self {
+            claim: b & FLAG_CLAIM != 0,
+            open: b & FLAG_OPEN != 0,
+            screen: b & FLAG_SCREEN != 0,
+        }
+    }
+
+    pub(crate) fn to_wire(self) -> u8 {
+        [
+            (self.claim, FLAG_CLAIM),
+            (self.open, FLAG_OPEN),
+            (self.screen, FLAG_SCREEN),
+        ]
+        .into_iter()
+        .filter(|(set, _)| *set)
+        .fold(0, |b, (_, flag)| b | flag)
+    }
+
+    /// How the controller of the keys pairs a unit that sent these flags,
+    /// given the claim code the installer entered, if any.
+    pub fn pairing(self, code: Option<ClaimCode>) -> Pairing {
+        match code {
+            Some(code) if self.claim => Pairing::Claimed(code),
+            None if self.claim && !self.open => Pairing::NeedsCode,
+            _ => Pairing::Unclaimed,
+        }
+    }
+}
+
+/// How the controller of the keys pairs one unit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pairing {
+    /// Under the claimed pair key with this code. A wrong code shows only as
+    /// a KEY that is never acked.
+    Claimed(ClaimCode),
+    /// Under the unclaimed pair key: the unit's no-code window is open, or
+    /// its firmware predates claim codes. Only its fingerprint vouches for
+    /// its public key.
+    Unclaimed,
+    /// Not at all: the unit requires its claim code and none was entered.
+    /// No KEY goes out.
+    NeedsCode,
+}
+
+impl Pairing {
+    /// The code the pair key takes: `Some` for [`Pairing::Claimed`] only.
+    pub fn code(&self) -> Option<&ClaimCode> {
+        match self {
+            Self::Claimed(code) => Some(code),
+            Self::Unclaimed | Self::NeedsCode => None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const CODE: [u8; 10] = [0x90, 0xe4, 0xf5, 0x9c, 0x54, 0x00, 0xd1, 0x4b, 0x5a, 0xe3];
+
+    #[test]
+    fn a_code_prints_as_four_groups_of_base32() {
+        assert_eq!(
+            ClaimCode::from_bytes(CODE).to_string(),
+            "J3JF-B72M-038M-PPQ3"
+        );
+        assert_eq!(
+            ClaimCode::from_bytes([0xFF; 10]).to_string(),
+            "ZZZZ-ZZZZ-ZZZZ-ZZZZ"
+        );
+    }
+
+    #[test]
+    fn a_typed_code_ignores_case_spaces_and_dashes() {
+        let parsed: ClaimCode = " j3jf b72m 038m ppq3 ".parse().expect("a code");
+        assert_eq!(parsed.as_bytes(), &CODE);
+        let parsed: ClaimCode = "oil0-OIL1-0000-0000".parse().expect("a code");
+        assert_eq!(
+            parsed.as_bytes(),
+            &[0x00, 0x42, 0x00, 0x04, 0x21, 0x00, 0x00, 0x00, 0x00, 0x00]
+        );
+    }
+
+    #[test]
+    fn a_code_of_another_length_or_symbol_is_refused() {
+        for text in [
+            "J3JF-B72M-038M-PPQ",
+            "J3JF-B72M-038M-PPQ33",
+            "J3JF-B72M-038M-PPQU",
+            "J3JF-B72M-038M-PPQ_",
+            "",
+        ] {
+            assert_eq!(text.parse::<ClaimCode>(), Err(InvalidClaimCode), "{text}");
+        }
+    }
+
+    #[test]
+    fn flags_round_trip_bit_by_bit() {
+        for b in 0..8u8 {
+            assert_eq!(PairFlags::from_wire(b).to_wire(), b);
+        }
+        let f = PairFlags::from_wire(FLAG_OPEN);
+        assert!(f.open && !f.claim && !f.screen);
+    }
+
+    #[test]
+    fn a_unit_that_requires_its_code_is_not_paired_without_it() {
+        let code = ClaimCode::from_bytes(CODE);
+        let claim = PairFlags::from_wire(FLAG_CLAIM);
+        let open = PairFlags::from_wire(FLAG_CLAIM | FLAG_OPEN);
+        let old = PairFlags::default();
+        assert_eq!(claim.pairing(None), Pairing::NeedsCode);
+        assert_eq!(claim.pairing(Some(code)), Pairing::Claimed(code));
+        assert_eq!(open.pairing(None), Pairing::Unclaimed);
+        assert_eq!(open.pairing(Some(code)), Pairing::Claimed(code));
+        assert_eq!(old.pairing(None), Pairing::Unclaimed);
+        assert_eq!(old.pairing(Some(code)), Pairing::Unclaimed);
+    }
+}

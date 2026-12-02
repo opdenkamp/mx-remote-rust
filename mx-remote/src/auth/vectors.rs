@@ -100,10 +100,51 @@ fn public_keys_fingerprints_and_the_pair_key() {
     assert_eq!(fingerprint(c.public()), "c48949995e535be0");
     assert_eq!(fingerprint(m.public()), "4edf675a405941ea");
 
-    let from_controller = c.pair_key(controller(), c.public(), member(), m.public());
-    let from_member = m.pair_key(controller(), c.public(), member(), m.public());
+    let from_controller = c.pair_key(controller(), c.public(), member(), m.public(), None);
+    let from_member = m.pair_key(controller(), c.public(), member(), m.public(), None);
     assert_eq!(from_controller, Some(pair_key()));
     assert_eq!(from_member, Some(pair_key()));
+}
+
+/// The claim code and both pair keys, from the reference peer's own inputs
+/// (a separate set from the rest of this file).
+#[test]
+fn the_claim_code_and_the_claimed_pair_key() {
+    let member_keys = KeyPair::from_secret(run(0x00));
+    let controller_keys = KeyPair::from_secret(run(0x40));
+    let (controller, member) = (
+        DeviceUid::from_array(run(0x10)),
+        DeviceUid::from_array(run(0x20)),
+    );
+    let code = member_keys.claim_code();
+    assert_eq!(code.as_bytes().to_vec(), unhex("90e4f59c5400d14b5ae3"));
+    assert_eq!(code.to_string(), "J3JF-B72M-038M-PPQ3");
+    assert_eq!(
+        member_keys.public().to_vec(),
+        unhex("8f40c5adb68f25624ae5b214ea767a6ec94d829d3d7b5e1ad1ba6f3e2138285f")
+    );
+    assert_eq!(
+        controller_keys.public().to_vec(),
+        unhex("79a631eede1bf9c98f12032cdeadd0e7a079398fc786b88cc846ec89af85a51a")
+    );
+
+    let claimed = unhex("39fe7f485c2211409bc2797242ece6e0b4d30ea3a63a8a7f7dcc46d6be40d80b");
+    let unclaimed = unhex("8c66b563eaca7fa5d06d2f95acc8c511020329f984f5a0524975404f8ee2a4b3");
+    let (c_public, m_public) = (controller_keys.public(), member_keys.public());
+    let from_controller = |code| {
+        controller_keys
+            .pair_key(controller, c_public, member, m_public, code)
+            .map(|k| k.to_vec())
+    };
+    assert_eq!(from_controller(Some(&code)), Some(claimed.clone()));
+    assert_eq!(from_controller(None), Some(unclaimed.clone()));
+    let (m_claimed, m_unclaimed) = member_keys
+        .member_pair_keys(controller, c_public, member)
+        .expect("a contributory key");
+    assert_eq!(
+        (m_claimed.to_vec(), m_unclaimed.to_vec()),
+        (claimed, unclaimed)
+    );
 }
 
 /// A low-order public key gives an all-zero shared secret, which refuses the
@@ -112,7 +153,7 @@ fn public_keys_fingerprints_and_the_pair_key() {
 fn a_low_order_public_key_refuses_the_pairing() {
     let c = controller_keys();
     assert_eq!(
-        c.pair_key(controller(), c.public(), member(), &[0u8; 32]),
+        c.pair_key(controller(), c.public(), member(), &[0u8; 32], None),
         None
     );
 }
@@ -187,7 +228,10 @@ fn the_0x5a_ops_the_reference_peer_sends() {
         unhex(CHALLENGE)
     );
     assert_eq!(
-        auth_frame(member(), &msg::pubkey(controller(), member_keys().public())),
+        auth_frame(
+            member(),
+            &msg::pubkey(controller(), Default::default(), member_keys().public())
+        ),
         unhex(PUBKEY)
     );
     assert_eq!(auth_frame(controller(), &msg::pair(member())), unhex(PAIR));
@@ -229,6 +273,7 @@ fn the_0x5a_ops_decode() {
         AuthMsg::parse(&payload(PUBKEY)),
         Some(AuthMsg::Pubkey {
             target: controller(),
+            flags: Default::default(),
             public: *member_keys().public()
         })
     );
@@ -420,4 +465,38 @@ fn a_flipped_bit_fails_verification() {
         };
         assert!(!ok, "{hex}");
     }
+}
+
+/// JOIN and SHOW_CODE, and the flags byte PUBKEY and JOIN carry. No reference
+/// peer builds these, so they rest on the specification's layout alone.
+#[test]
+fn join_show_code_and_the_flags_byte() {
+    use super::claim::PairFlags;
+    let public = *member_keys().public();
+    let flags = PairFlags {
+        claim: true,
+        open: true,
+        screen: true,
+    };
+    let join = msg::join(flags, &public);
+    assert_eq!(join.len(), 52);
+    assert_eq!(join[..4], [auth_op::JOIN, 0x07, 0, 0]);
+    assert_eq!(join[4..20], [0; 16]);
+    assert_eq!(join[20..], public);
+    assert_eq!(AuthMsg::parse(&join), Some(AuthMsg::Join { flags, public }));
+    let mut targeted = join.clone();
+    targeted[4] = 1;
+    assert_eq!(AuthMsg::parse(&targeted), None, "a JOIN goes to every unit");
+    assert_eq!(AuthMsg::parse(&join[..51]), None);
+
+    let pubkey = msg::pubkey(controller(), PairFlags::from_wire(1), &public);
+    assert_eq!(pubkey[..4], [auth_op::PUBKEY, 0x01, 0, 0]);
+
+    let show = msg::show_code(member());
+    assert_eq!(show.len(), 20);
+    assert_eq!(show[..4], [auth_op::SHOW_CODE, 0, 0, 0]);
+    assert_eq!(
+        AuthMsg::parse(&show),
+        Some(AuthMsg::ShowCode { target: member() })
+    );
 }

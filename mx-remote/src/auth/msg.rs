@@ -6,14 +6,17 @@
 //! Every op starts with the same 20 bytes, and every op has an exact length:
 //!
 //! ```text
-//! 0   u8 op | 1 pad[3] | 4 uid[16] target (all zero = every unit)
+//! 0   u8 op | 1 u8 flags | 2 pad[2] | 4 uid[16] target (all zero = every unit)
 //! ```
+//!
+//! Only PUBKEY and JOIN carry flags ([`PairFlags`]); every other op sends 0.
 //!
 //! KEY, MEMBERS, HANDOVER and SUCCESSION are locked with XChaCha20-Poly1305
 //! under the pair key. Their associated data is the 24-byte header as sent
 //! followed by every payload byte before the nonce; the ciphertext follows the
 //! nonce, then the 16-byte mac.
 
+use super::claim::PairFlags;
 use super::crypto::{lock, unlock, Key, Nonce24, Public, AEAD_MAC_LEN};
 use crate::wire::{DeviceUid, HEADER_LEN, MAGIC, UID_LEN};
 
@@ -35,6 +38,8 @@ pub(crate) mod auth_op {
     pub(crate) const HANDOVER: u8 = 6;
     pub(crate) const PAIR: u8 = 8;
     pub(crate) const SUCCESSION: u8 = 9;
+    pub(crate) const JOIN: u8 = 10;
+    pub(crate) const SHOW_CODE: u8 = 11;
 }
 
 /// Set in KEY's flags: the key becomes current on receipt.
@@ -138,6 +143,7 @@ pub(crate) enum AuthMsg {
     },
     Pubkey {
         target: DeviceUid,
+        flags: PairFlags,
         public: Public,
     },
     Key(LockedKey),
@@ -152,6 +158,13 @@ pub(crate) enum AuthMsg {
         target: DeviceUid,
     },
     Succession(LockedSuccession),
+    Join {
+        flags: PairFlags,
+        public: Public,
+    },
+    ShowCode {
+        target: DeviceUid,
+    },
 }
 
 impl AuthMsg {
@@ -182,6 +195,7 @@ impl AuthMsg {
                 exact(PUBKEY_LEN)?;
                 Self::Pubkey {
                     target,
+                    flags: PairFlags::from_wire(p[1]),
                     public: array(p, 20),
                 }
             }
@@ -240,6 +254,20 @@ impl AuthMsg {
                     payload: p.to_vec(),
                 })
             }
+            auth_op::JOIN => {
+                exact(PUBKEY_LEN)?;
+                if !target.is_zero() {
+                    return None;
+                }
+                Self::Join {
+                    flags: PairFlags::from_wire(p[1]),
+                    public: array(p, 20),
+                }
+            }
+            auth_op::SHOW_CODE => {
+                exact(COMMON_LEN)?;
+                Self::ShowCode { target }
+            }
             _ => return None,
         })
     }
@@ -251,7 +279,9 @@ impl AuthMsg {
             | Self::Response { target, .. }
             | Self::Pubkey { target, .. }
             | Self::KeyAck { target, .. }
-            | Self::Pair { target } => *target,
+            | Self::Pair { target }
+            | Self::ShowCode { target } => *target,
+            Self::Join { .. } => DeviceUid::ZERO,
             Self::Key(k) => k.target,
             Self::Members(m) => m.target,
             Self::Handover(h) => h.target,
@@ -364,10 +394,23 @@ pub(crate) fn challenge(op: u8, target: DeviceUid, nonce: &ChallengeNonce) -> Ve
     p
 }
 
-pub(crate) fn pubkey(target: DeviceUid, public: &Public) -> Vec<u8> {
+pub(crate) fn pubkey(target: DeviceUid, flags: PairFlags, public: &Public) -> Vec<u8> {
     let mut p = common(auth_op::PUBKEY, target, PUBKEY_LEN);
+    p[1] = flags.to_wire();
     p.extend_from_slice(public);
     p
+}
+
+/// JOIN: sent to every unit, so its target is all zero.
+pub(crate) fn join(flags: PairFlags, public: &Public) -> Vec<u8> {
+    let mut p = common(auth_op::JOIN, DeviceUid::ZERO, PUBKEY_LEN);
+    p[1] = flags.to_wire();
+    p.extend_from_slice(public);
+    p
+}
+
+pub(crate) fn show_code(target: DeviceUid) -> Vec<u8> {
+    common(auth_op::SHOW_CODE, target, COMMON_LEN)
 }
 
 pub(crate) fn pair(target: DeviceUid) -> Vec<u8> {

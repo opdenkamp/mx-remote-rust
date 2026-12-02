@@ -15,6 +15,7 @@ use hmac::{Hmac, Mac};
 use sha2::{Digest, Sha256};
 use x25519_dalek::{PublicKey, StaticSecret};
 
+use super::claim::{ClaimCode, CLAIM_CODE_LEN};
 use crate::wire::DeviceUid;
 
 /// A 32-byte symmetric key: a mesh key, a key derived from one, or a pair key.
@@ -36,6 +37,8 @@ const LABEL_MAC: &[u8] = b"P8 mx_remote mac";
 const LABEL_SEAL: &[u8] = b"P8 mx_remote seal";
 const LABEL_KEY_ID: &[u8] = b"P8 mx_remote key id";
 const LABEL_PAIR: &[u8] = b"P8 mx_remote pair";
+const LABEL_CLAIM: &[u8] = b"P8 mx_remote claim";
+const LABEL_CLAIM_CODE: &[u8] = b"P8 mx_remote claim code";
 
 fn hmac(key: &[u8], parts: &[&[u8]]) -> [u8; 32] {
     let mut mac =
@@ -147,33 +150,113 @@ impl KeyPair {
         shared.was_contributory().then(|| shared.to_bytes())
     }
 
-    /// The pair key between a controller and one member:
-    /// `HMAC(X25519, "P8 mx_remote pair" ‖ controller uid ‖ member uid ‖
-    /// controller public ‖ member public)`. The message order is the same on
-    /// both sides; `self` is whichever side is computing.
+    /// This unit's claim code: the first 10 bytes of
+    /// `HMAC(secret, "P8 mx_remote claim code")`, keyed with the secret as
+    /// stored, unclamped.
+    pub(crate) fn claim_code(&self) -> ClaimCode {
+        let full = hmac(self.secret.as_bytes(), &[LABEL_CLAIM_CODE]);
+        let mut code = [0u8; CLAIM_CODE_LEN];
+        code.copy_from_slice(&full[..CLAIM_CODE_LEN]);
+        ClaimCode::from_bytes(code)
+    }
+
+    /// The pair key between a controller and one member, claimed when `code`
+    /// is the member's claim code:
+    ///
+    /// ```text
+    /// unclaimed = HMAC(X25519, "P8 mx_remote pair"  ‖ controller uid ‖ member uid
+    ///                          ‖ controller public ‖ member public)
+    /// claimed   = HMAC(X25519, "P8 mx_remote claim" ‖ controller uid ‖ member uid
+    ///                          ‖ controller public ‖ member public ‖ code)
+    /// ```
+    ///
+    /// The message order is the same on both sides; `self` is whichever side
+    /// is computing.
     pub(crate) fn pair_key(
         &self,
         controller: DeviceUid,
         controller_public: &Public,
         member: DeviceUid,
         member_public: &Public,
+        code: Option<&ClaimCode>,
     ) -> Option<Key> {
-        let peer = if ct_eq(&self.public, controller_public) {
-            member_public
-        } else {
-            controller_public
+        let pair = PairParts {
+            controller,
+            controller_public,
+            member,
+            member_public,
         };
-        let shared = self.shared(peer)?;
-        Some(hmac(
-            &shared,
+        let shared = self.shared(pair.peer_of(&self.public))?;
+        Some(match code {
+            Some(code) => pair.claimed(&shared, code),
+            None => pair.unclaimed(&shared),
+        })
+    }
+
+    /// The member side's claimed and unclaimed pair keys with `controller`,
+    /// from one X25519: the claimed key under this unit's own claim code.
+    pub(crate) fn member_pair_keys(
+        &self,
+        controller: DeviceUid,
+        controller_public: &Public,
+        member: DeviceUid,
+    ) -> Option<(Key, Key)> {
+        let pair = PairParts {
+            controller,
+            controller_public,
+            member,
+            member_public: &self.public,
+        };
+        let shared = self.shared(controller_public)?;
+        Some((
+            pair.claimed(&shared, &self.claim_code()),
+            pair.unclaimed(&shared),
+        ))
+    }
+}
+
+/// What both pair keys bind.
+struct PairParts<'a> {
+    controller: DeviceUid,
+    controller_public: &'a Public,
+    member: DeviceUid,
+    member_public: &'a Public,
+}
+
+impl PairParts<'_> {
+    fn peer_of(&self, own: &Public) -> &Public {
+        if ct_eq(own, self.controller_public) {
+            self.member_public
+        } else {
+            self.controller_public
+        }
+    }
+
+    fn unclaimed(&self, shared: &[u8; 32]) -> Key {
+        hmac(
+            shared,
             &[
                 LABEL_PAIR,
-                controller.as_bytes(),
-                member.as_bytes(),
-                controller_public,
-                member_public,
+                self.controller.as_bytes(),
+                self.member.as_bytes(),
+                self.controller_public,
+                self.member_public,
             ],
-        ))
+        )
+    }
+
+    fn claimed(&self, shared: &[u8; 32], code: &ClaimCode) -> Key {
+        hmac(
+            shared,
+            &[
+                LABEL_CLAIM,
+                self.controller.as_bytes(),
+                self.member.as_bytes(),
+                self.controller_public,
+                self.member_public,
+                code.as_bytes(),
+            ],
+        )
     }
 }
 

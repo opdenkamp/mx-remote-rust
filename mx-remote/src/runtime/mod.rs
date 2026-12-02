@@ -51,7 +51,7 @@ use crate::wire::{
 };
 
 #[cfg(feature = "auth")]
-pub use auth::{AuthFrame, AuthPeer, AuthResend, AuthStatus, KeyControllerState};
+pub use auth::{AuthFrame, AuthJoin, AuthPeer, AuthResend, AuthStatus, KeyControllerState};
 pub use control::ControlError;
 pub use info::{BayInfo, DeviceInfo, DeviceTreeEntry};
 use osd::OsdSender;

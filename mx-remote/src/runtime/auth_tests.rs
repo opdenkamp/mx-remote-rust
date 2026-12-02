@@ -174,7 +174,7 @@ fn a_member_pairs_with_a_controller_of_the_keys() {
     assert_eq!(sent.len(), 1);
     ctrl.hear(&member);
     let events = ctrl.events.take();
-    let Some(AuthEvent::Pubkey { from, public }) = events.first().cloned() else {
+    let Some(AuthEvent::Pubkey { from, public, .. }) = events.first().cloned() else {
         panic!("no PUBKEY: {events:?}");
     };
     assert_eq!(from, member.uid());
@@ -186,6 +186,7 @@ fn a_member_pairs_with_a_controller_of_the_keys() {
         .auth_build_key(
             member.uid(),
             &public,
+            member.remote.auth_claim_code().expect("auth").as_ref(),
             1,
             &mesh_key,
             AuthMode::Signing,
@@ -285,6 +286,7 @@ fn a_keyed_client_announces_the_pairing_version_and_signs_its_hello() {
         .auth_build_key(
             member.uid(),
             &member_public,
+            member.remote.auth_claim_code().expect("auth").as_ref(),
             1,
             &mesh_key,
             AuthMode::Signing,
@@ -351,7 +353,16 @@ fn enforced_mode_withholds_authority_from_a_plain_frame() {
         member.hear(&ctrl);
         let key = ctrl
             .remote
-            .auth_build_key(member.uid(), &member_public, 1, &mesh_key, mode, true, 1)
+            .auth_build_key(
+                member.uid(),
+                &member_public,
+                member.remote.auth_claim_code().expect("auth").as_ref(),
+                1,
+                &mesh_key,
+                mode,
+                true,
+                1,
+            )
             .expect("key");
         let _ = ctrl.remote.auth_send(&key);
         member.hear(&ctrl);
@@ -396,6 +407,7 @@ fn the_mesh_tap_hands_on_frames_unsigned() {
         .auth_build_key(
             member.uid(),
             &member_public,
+            member.remote.auth_claim_code().expect("auth").as_ref(),
             1,
             &mesh_key,
             AuthMode::Signing,
@@ -495,6 +507,7 @@ fn a_relayed_driver_frame_verifies_once_its_session_is_learnt() {
         .auth_build_key(
             member.uid(),
             &member_public,
+            member.remote.auth_claim_code().expect("auth").as_ref(),
             1,
             &mesh_key,
             AuthMode::Signing,
@@ -578,6 +591,7 @@ fn a_restarted_controller_is_reacked_before_it_hears_the_members_hello() {
         .auth_build_key(
             member.uid(),
             &public,
+            member.remote.auth_claim_code().expect("auth").as_ref(),
             1,
             &mesh_key,
             AuthMode::Signing,
@@ -663,4 +677,251 @@ fn a_peers_hello_is_reported_when_it_is_first_heard() {
         ctrl.events.take(),
         [AuthEvent::Heard { peer: member.uid() }]
     );
+}
+
+// ---- admission ---------------------------------------------------------------
+
+/// A controller of the keys and an unpinned member it knows, ready for a PAIR.
+fn admission() -> (Unit, Unit, [u8; 32]) {
+    let ctrl = Unit::new(10);
+    let member = Unit::new(30);
+    member.knows(&ctrl);
+    ctrl.knows(&member);
+    member.remote.set_mesh_controller(ctrl.uid());
+    let ctrl_public = ctrl.remote.auth_public_key().expect("auth");
+    let mesh_key = [0xC0; 32];
+    ctrl.remote
+        .auth_set_key_controller(&KeyControllerState::new(
+            (1, mesh_key),
+            AuthMode::Signing,
+            vec![(ctrl.uid(), ctrl_public)],
+        ))
+        .expect("auth");
+    ctrl.events.take();
+    (ctrl, member, mesh_key)
+}
+
+/// The PUBKEY `member` answers the controller's PAIR with.
+fn pubkey(ctrl: &Unit, member: &Unit) -> (crate::PairFlags, [u8; 32]) {
+    let _ = ctrl.remote.auth_send_pair(member.uid());
+    member.hear(ctrl);
+    ctrl.hear(member);
+    match ctrl.events.take()[..] {
+        [AuthEvent::Pubkey { flags, public, .. }] => (flags, public),
+        ref other => panic!("no PUBKEY: {other:?}"),
+    }
+}
+
+/// A KEY under the pair key `pairing` gives, sent to `member`; whether it
+/// was acked.
+fn keyed(
+    ctrl: &Unit,
+    member: &Unit,
+    public: &[u8; 32],
+    mesh_key: &[u8; 32],
+    pairing: crate::Pairing,
+) -> bool {
+    let key = ctrl
+        .remote
+        .auth_build_key(
+            member.uid(),
+            public,
+            pairing.code(),
+            1,
+            mesh_key,
+            AuthMode::Signing,
+            true,
+            1,
+        )
+        .expect("key");
+    let _ = ctrl.remote.auth_send(&key);
+    member.hear(ctrl);
+    member
+        .tap
+        .frames()
+        .iter()
+        .any(|f| auth_op_of(f) == Some((auth_op::KEY_ACK, true)))
+}
+
+/// The installer reads the code off the member and enters it on the
+/// controller: the member requires it, and pairs under the claimed key.
+#[test]
+fn a_member_pairs_with_its_claim_code() {
+    let (ctrl, member, mesh_key) = admission();
+    let code = member
+        .remote
+        .auth_claim_code()
+        .expect("auth")
+        .expect("unpinned");
+    assert_eq!(
+        member.remote.auth_status().and_then(|s| s.claim_code),
+        Some(code)
+    );
+    let (flags, public) = pubkey(&ctrl, &member);
+    assert!(flags.claim && !flags.open);
+    assert_eq!(flags.pairing(None), crate::Pairing::NeedsCode);
+
+    let wrong: crate::ClaimCode = "0000-0000-0000-0000".parse().expect("a code");
+    assert!(!keyed(
+        &ctrl,
+        &member,
+        &public,
+        &mesh_key,
+        flags.pairing(Some(wrong))
+    ));
+    assert!(!keyed(
+        &ctrl,
+        &member,
+        &public,
+        &mesh_key,
+        crate::Pairing::Unclaimed
+    ));
+    assert!(keyed(
+        &ctrl,
+        &member,
+        &public,
+        &mesh_key,
+        flags.pairing(Some(code))
+    ));
+    let status = member.remote.auth_status().expect("status");
+    assert_eq!(status.epoch, 1);
+
+    // MEMBERS and HANDOVER go under the same claimed key.
+    let successor = Unit::new(50);
+    let successor_public = successor.remote.auth_public_key().expect("auth");
+    let ctrl_public = ctrl.remote.auth_public_key().expect("auth");
+    let list = [
+        (ctrl.uid(), ctrl_public),
+        (member.uid(), public),
+        (successor.uid(), successor_public),
+    ];
+    for page in ctrl
+        .remote
+        .auth_build_members(member.uid(), &public, Some(&code), 2, &list)
+        .expect("members")
+    {
+        let _ = ctrl.remote.auth_send(&page);
+    }
+    member.hear(&ctrl);
+    assert_eq!(member.remote.auth_status().expect("status").peers.len(), 3);
+    let handover = ctrl
+        .remote
+        .auth_build_handover(
+            member.uid(),
+            &public,
+            Some(&code),
+            successor.uid(),
+            &successor_public,
+            3,
+        )
+        .expect("handover");
+    let _ = ctrl.remote.auth_send(&handover);
+    member.hear(&ctrl);
+    let status = member.remote.auth_status().expect("status");
+    assert_eq!(status.controller.map(|c| c.uid), Some(successor.uid()));
+    assert_eq!(status.claim_code, None, "shown only while unpinned");
+    assert!(matches!(
+        member.remote.auth_allow_no_code(),
+        Err(ControlError::InvalidRequest(_))
+    ));
+    assert!(matches!(
+        member.remote.auth_send_join(),
+        Err(ControlError::InvalidRequest(_))
+    ));
+}
+
+/// Inside the member's no-code window, the controller pairs it without the
+/// code, under the unclaimed key.
+#[test]
+fn a_member_in_its_no_code_window_pairs_without_its_code() {
+    let (ctrl, member, mesh_key) = admission();
+    member.remote.auth_allow_no_code().expect("unpinned");
+    let left = member.remote.auth_status().and_then(|s| s.no_code_left);
+    assert!(
+        left.is_some_and(|l| l > Duration::from_secs(590)),
+        "{left:?}"
+    );
+    let (flags, public) = pubkey(&ctrl, &member);
+    assert!(flags.claim && flags.open);
+    assert_eq!(flags.pairing(None), crate::Pairing::Unclaimed);
+    assert!(keyed(
+        &ctrl,
+        &member,
+        &public,
+        &mesh_key,
+        flags.pairing(None)
+    ));
+    assert_eq!(
+        member.remote.auth_status().and_then(|s| s.no_code_left),
+        None
+    );
+}
+
+/// A unit sends JOIN; the mesh controller lists it until rejected, and sends
+/// SHOW_CODE on request.
+#[test]
+fn a_mesh_controller_lists_join_requests() {
+    let (ctrl, member, _) = admission();
+    let _ = member.remote.auth_send_join();
+    ctrl.hear(&member);
+    assert_eq!(
+        ctrl.remote.auth_joins(),
+        vec![],
+        "not yet a mesh controller"
+    );
+
+    ctrl.remote.set_mesh_controller(ctrl.uid());
+    let _ = member.remote.auth_send_join();
+    let join = member.tap.frames();
+    assert_eq!(auth_ops(&join), vec![(auth_op::JOIN, false)]);
+    ctrl.hear(&member);
+    let public = member.remote.auth_public_key().expect("auth");
+    let joins = ctrl.remote.auth_joins();
+    assert_eq!(joins.len(), 1);
+    assert_eq!((joins[0].uid, joins[0].public), (member.uid(), public));
+    assert!(joins[0].flags.claim);
+    assert_eq!(
+        ctrl.events.take(),
+        vec![AuthEvent::Join {
+            peer: member.uid(),
+            flags: joins[0].flags,
+            public
+        }]
+    );
+
+    // A mesh member's request is not listed, nor taken.
+    lock(&ctrl.remote.shared.state)
+        .device_mut(member.uid())
+        .expect("known")
+        .set_mesh_master(ctrl.uid(), false, 0, &mut Vec::new());
+    assert_eq!(ctrl.remote.auth_joins(), vec![]);
+    let _ = ctrl.remote.auth_reject_join(member.uid());
+    let _ = ctrl.remote.auth_send_show_code(member.uid());
+    assert_eq!(
+        auth_ops(&ctrl.tap.frames()),
+        vec![(auth_op::SHOW_CODE, false)]
+    );
+    assert!(matches!(
+        ctrl.remote.auth_reject_join(uid_n(99)),
+        Err(ControlError::InvalidRequest(_))
+    ));
+}
+
+/// A mesh controller ignores a JOIN from its member.
+#[test]
+fn a_join_from_a_mesh_member_is_not_taken() {
+    let (ctrl, member, _) = admission();
+    ctrl.remote.set_mesh_controller(ctrl.uid());
+    lock(&ctrl.remote.shared.state)
+        .device_mut(member.uid())
+        .expect("known")
+        .set_mesh_master(ctrl.uid(), false, 0, &mut Vec::new());
+    let _ = member.remote.auth_send_join();
+    ctrl.hear(&member);
+    assert_eq!(ctrl.events.take(), vec![]);
+    lock(&ctrl.remote.shared.state)
+        .device_mut(member.uid())
+        .expect("known")
+        .set_mesh_master(uid_n(99), false, 0, &mut Vec::new());
+    assert_eq!(ctrl.remote.auth_joins(), vec![]);
 }

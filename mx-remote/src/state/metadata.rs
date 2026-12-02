@@ -471,7 +471,7 @@ impl State {
     }
 
     /// Whether `sender` is a member of the mesh this client controls.
-    fn is_member(&self, sender: DeviceUid) -> bool {
+    pub(crate) fn is_member(&self, sender: DeviceUid) -> bool {
         self.controls_mesh()
             && self
                 .device(sender)

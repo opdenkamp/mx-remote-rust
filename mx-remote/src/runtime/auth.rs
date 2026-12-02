@@ -3,14 +3,14 @@
 
 //! Frame authentication on a running client ([`Config::auth`](crate::Config::auth)).
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use super::{ControlError, Remote, Shared};
 use crate::auth::crypto::{fingerprint, Key, Nonce24};
 use crate::auth::engine::Outbound;
 use crate::auth::msg;
 use crate::auth::store::{Epoch, Pin};
-use crate::auth::{lock, AuthMode};
+use crate::auth::{lock, AuthMode, ClaimCode, PairFlags};
 use crate::wire::{op, Addressee, DeviceUid};
 
 /// A keyed peer: a unit that holds the mesh keys.
@@ -61,6 +61,29 @@ pub struct AuthStatus {
     pub peers: Vec<AuthPeer>,
     /// How many received frames verified since this client started.
     pub verified_frames: u64,
+    /// This client's claim code, while it has a key pair and has pinned no
+    /// controller ([`Remote::auth_claim_code`]).
+    pub claim_code: Option<ClaimCode>,
+    /// What is left of the no-code window ([`Remote::auth_allow_no_code`]),
+    /// `None` while it is closed.
+    pub no_code_left: Option<Duration>,
+}
+
+/// A unit's request to join the mesh this client controls: what its last JOIN
+/// carried.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct AuthJoin {
+    /// The unit asking. Anyone can send a JOIN for any uid.
+    pub uid: DeviceUid,
+    /// How it can be paired.
+    pub flags: PairFlags,
+    /// Its public key, which the PUBKEY that pairs it must carry.
+    pub public: [u8; 32],
+    /// The fingerprint of `public`.
+    pub fingerprint: String,
+    /// When its last JOIN arrived.
+    pub heard: Instant,
 }
 
 impl Shared {
@@ -144,6 +167,92 @@ impl Remote {
                 .map(|(uid, public)| AuthPeer::new(*uid, *public))
                 .collect(),
             verified_frames: e.verified_frames(),
+            claim_code: e.claim_code_held(),
+            no_code_left: e.no_code_left(Instant::now()),
+        })
+    }
+
+    /// This client's claim code, which an installer enters on the controller
+    /// to pair it, making its key pair now if it has none. `None` once a
+    /// controller is pinned.
+    pub fn auth_claim_code(&self) -> Result<Option<ClaimCode>, ControlError> {
+        let auth = self.auth_engine()?;
+        let code = lock(auth).claim_code();
+        self.shared.deliver_auth_events();
+        Ok(code)
+    }
+
+    /// Opens the no-code window: for ten minutes, or until this client pins
+    /// a controller, it also takes a KEY under the unclaimed pair key, and
+    /// its PUBKEY and JOIN say so. Only the fingerprint then vouches for the
+    /// key it pairs under.
+    pub fn auth_allow_no_code(&self) -> Result<(), ControlError> {
+        if lock(self.auth_engine()?).allow_no_code(Instant::now()) {
+            Ok(())
+        } else {
+            Err(ControlError::InvalidRequest("already paired"))
+        }
+    }
+
+    /// Sends a JOIN to every unit: this client asks the mesh controller to be
+    /// paired. A unit sends one every 30 s while it has pinned no controller,
+    /// unless it is a mesh controller itself.
+    pub fn auth_send_join(&self) -> Result<(), ControlError> {
+        let auth = self.auth_engine()?;
+        let payload = {
+            let mut e = lock(auth);
+            if e.record().pin.is_some() {
+                return Err(ControlError::InvalidRequest("already paired"));
+            }
+            let public = *e.key_pair().public();
+            msg::join(e.pair_flags(Instant::now()), &public)
+        };
+        self.shared.deliver_auth_events();
+        self.shared.send_auth(&Addressee::Broadcast, &payload)?;
+        Ok(())
+    }
+
+    /// The join requests this client holds as a mesh controller: each heard
+    /// within two minutes, not rejected, and from a unit that is neither a
+    /// member nor a keyed peer.
+    pub fn auth_joins(&self) -> Vec<AuthJoin> {
+        let Some(auth) = &self.shared.auth else {
+            return Vec::new();
+        };
+        let state = super::lock(&self.shared.state);
+        let joins = lock(auth).joins(Instant::now());
+        joins
+            .into_iter()
+            .filter(|(uid, _)| !state.is_member(*uid))
+            .map(|(uid, j)| AuthJoin {
+                uid,
+                flags: j.flags,
+                public: j.public,
+                fingerprint: fingerprint(&j.public),
+                heard: j.heard,
+            })
+            .collect()
+    }
+
+    /// Rejects `uid`'s join request: its JOINs are ignored for an hour.
+    /// Nothing changes on the unit.
+    pub fn auth_reject_join(&self, uid: DeviceUid) -> Result<(), ControlError> {
+        if lock(self.auth_engine()?).reject_join(uid, Instant::now()) {
+            Ok(())
+        } else {
+            Err(ControlError::InvalidRequest(
+                "no join request from that unit",
+            ))
+        }
+    }
+
+    /// Sends SHOW_CODE to `uid`: a unit that has pinned no controller and has
+    /// an output shows its claim code there for two minutes.
+    pub fn auth_send_show_code(&self, uid: DeviceUid) -> Result<(), ControlError> {
+        self.auth_send(&AuthFrame {
+            to: uid,
+            seq: 0,
+            payload: msg::show_code(uid),
         })
     }
 
@@ -400,10 +509,11 @@ impl Remote {
         &self,
         member: DeviceUid,
         member_public: &[u8; 32],
+        code: Option<&ClaimCode>,
     ) -> Result<Key, ControlError> {
         let auth = self.auth_engine()?;
         let keys = lock(auth).key_pair();
-        keys.pair_key(self.shared.uid, keys.public(), member, member_public)
+        keys.pair_key(self.shared.uid, keys.public(), member, member_public, code)
             .ok_or(ControlError::InvalidRequest(
                 "a low-order public key refuses pairing",
             ))
@@ -427,21 +537,24 @@ impl Remote {
         })
     }
 
-    /// Builds a KEY for `member`, locked under the pair key with it. The KEY
-    /// that pairs a unit must carry `activate`: a unit holding no current key
+    /// Builds a KEY for `member`, locked under the pair key with it: claimed
+    /// with `code` when the unit was paired with its claim code
+    /// ([`Pairing::code`](crate::Pairing::code)), else unclaimed. The KEY that
+    /// pairs a unit must carry `activate`: a unit holding no current key
     /// cannot sign its ack.
     #[allow(clippy::too_many_arguments)]
     pub fn auth_build_key(
         &self,
         member: DeviceUid,
         member_public: &[u8; 32],
+        code: Option<&ClaimCode>,
         epoch: u32,
         mesh_key: &[u8; 32],
         mode: AuthMode,
         activate: bool,
         seq: u32,
     ) -> Result<AuthFrame, ControlError> {
-        let pair_key = self.pair_key_with(member, member_public)?;
+        let pair_key = self.pair_key_with(member, member_public, code)?;
         let public = self.auth_public_key()?;
         let fields = msg::KeyFields {
             target: member,
@@ -460,16 +573,18 @@ impl Remote {
     }
 
     /// Builds the MEMBERS pages of `list` for `member`, the first carrying
-    /// `first_seq` and each next one the seq after. The unit acks the batch
-    /// once with the last page's seq.
+    /// `first_seq` and each next one the seq after, under the pair key as
+    /// [`Remote::auth_build_key`] takes `code`. The unit acks the batch once
+    /// with the last page's seq.
     pub fn auth_build_members(
         &self,
         member: DeviceUid,
         member_public: &[u8; 32],
+        code: Option<&ClaimCode>,
         first_seq: u32,
         list: &[(DeviceUid, [u8; 32])],
     ) -> Result<Vec<AuthFrame>, ControlError> {
-        let pair_key = self.pair_key_with(member, member_public)?;
+        let pair_key = self.pair_key_with(member, member_public, code)?;
         let chunks: Vec<_> = list.chunks(msg::MEMBERS_PER_PAGE).collect();
         let pages = u8::try_from(chunks.len().max(1))
             .map_err(|_| ControlError::InvalidRequest("more members than 255 pages carry"))?;
@@ -502,16 +617,19 @@ impl Remote {
     }
 
     /// Builds a HANDOVER for `member`, naming `controller` and its public key
-    /// as the new controller of the keys.
+    /// as the new controller of the keys, under the pair key as
+    /// [`Remote::auth_build_key`] takes `code`. The member pairs with the new
+    /// controller under the unclaimed key: this client vouches for it.
     pub fn auth_build_handover(
         &self,
         member: DeviceUid,
         member_public: &[u8; 32],
+        code: Option<&ClaimCode>,
         controller: DeviceUid,
         controller_public: &[u8; 32],
         seq: u32,
     ) -> Result<AuthFrame, ControlError> {
-        let pair_key = self.pair_key_with(member, member_public)?;
+        let pair_key = self.pair_key_with(member, member_public, code)?;
         Ok(AuthFrame {
             to: member,
             seq,
@@ -529,14 +647,15 @@ impl Remote {
 
     /// Builds a SUCCESSION for `member`: this client takes the keys of a
     /// controller gone silent. `seq` is [`Remote::auth_succession_seq`] or
-    /// above.
+    /// above. It is locked under the unclaimed pair key: the member list
+    /// vouches for both public keys.
     pub fn auth_build_succession(
         &self,
         member: DeviceUid,
         member_public: &[u8; 32],
         seq: u32,
     ) -> Result<AuthFrame, ControlError> {
-        let pair_key = self.pair_key_with(member, member_public)?;
+        let pair_key = self.pair_key_with(member, member_public, None)?;
         let public = self.auth_public_key()?;
         Ok(AuthFrame {
             to: member,

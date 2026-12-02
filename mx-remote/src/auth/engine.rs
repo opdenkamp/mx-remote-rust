@@ -11,6 +11,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use super::claim::{ClaimCode, PairFlags};
 use super::crypto::{EpochKeys, KeyPair, Public};
 use super::frame::{sign, Signed, STAMP_MASK};
 use super::msg::{self, auth_op, AuthMsg, ChallengeNonce, AUTH_OPCODE, MEMBERS_PER_PAGE};
@@ -34,6 +35,18 @@ pub(crate) const SUCCESSION_AFTER: Duration = Duration::from_secs(600);
 const STALE_EPOCH_EVERY: Duration = Duration::from_secs(60);
 
 const HOUR: Duration = Duration::from_secs(3600);
+
+/// How long a unit may allow a pairing without its claim code.
+pub(crate) const NO_CODE_WINDOW: Duration = Duration::from_secs(600);
+
+/// The join requests a mesh controller holds.
+pub(crate) const JOINS_MAX: usize = 16;
+
+/// How long a join request is listed after its last JOIN.
+pub(crate) const JOIN_LISTED: Duration = Duration::from_secs(120);
+
+/// How long a rejected unit's join requests are ignored.
+pub(crate) const JOIN_REJECTED: Duration = HOUR;
 
 /// The shortest 0x3B payload that is a mesh operation.
 const MESH_OPERATION_LEN: usize = 40;
@@ -60,10 +73,31 @@ pub enum AuthEvent {
         seq: u32,
     },
     /// A PUBKEY addressed to this client, in answer to its PAIR.
+    /// [`PairFlags::pairing`] says how to pair the unit.
     Pubkey {
         /// The unit pairing.
         from: DeviceUid,
+        /// How it can be paired.
+        flags: PairFlags,
         /// Its public key.
+        public: [u8; 32],
+    },
+    /// A PUBKEY addressed to this client carried another public key than the
+    /// unit's last JOIN: the pairing fails, as someone else answered for the
+    /// unit or it was reset since.
+    PubkeyNotJoined {
+        /// The unit pairing.
+        from: DeviceUid,
+    },
+    /// A unit asked this mesh controller to join it, or asked again with
+    /// other flags or another public key. A JOIN carries no authority: anyone
+    /// can send one for any uid.
+    Join {
+        /// The unit asking.
+        peer: DeviceUid,
+        /// How it can be paired.
+        flags: PairFlags,
+        /// Its public key, which the PUBKEY that pairs it must carry.
         public: [u8; 32],
     },
     /// A HANDOVER named this client the controller of the keys: it is now
@@ -133,6 +167,27 @@ struct MembersBatch {
     got: Vec<Option<Vec<(DeviceUid, Public)>>>,
 }
 
+/// One unit's join request, as a mesh controller holds it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Joining {
+    pub(crate) flags: PairFlags,
+    pub(crate) public: Public,
+    pub(crate) heard: Instant,
+    /// When the installer rejected it: its JOINs are ignored for an hour.
+    pub(crate) rejected: Option<Instant>,
+}
+
+impl Joining {
+    fn rejected_at(&self, now: Instant) -> bool {
+        self.rejected
+            .is_some_and(|t| now.saturating_duration_since(t) < JOIN_REJECTED)
+    }
+
+    fn listed_at(&self, now: Instant) -> bool {
+        !self.rejected_at(now) && now.saturating_duration_since(self.heard) < JOIN_LISTED
+    }
+}
+
 #[derive(Debug, Default, Clone, Copy)]
 struct PlainCount {
     hour: u64,
@@ -177,6 +232,10 @@ pub(crate) struct Engine {
     /// Driver uids whose relayed frames this unit signs, and whose
     /// challenges it answers.
     signs_for: std::collections::HashSet<DeviceUid>,
+    /// Until when this unit also takes a KEY under the unclaimed pair key.
+    no_code_until: Option<Instant>,
+    /// The join requests this unit took as a mesh controller.
+    joins: HashMap<DeviceUid, Joining>,
 }
 
 impl core::fmt::Debug for Engine {
@@ -238,6 +297,8 @@ impl Engine {
             events: Vec::new(),
             verified_frames: 0,
             signs_for: std::collections::HashSet::new(),
+            no_code_until: None,
+            joins: HashMap::new(),
         };
         e.session = e.fresh_session();
         e.adopt(rec);
@@ -357,7 +418,118 @@ impl Engine {
         self.pair_asked_by = None;
         self.members_rx = None;
         self.handed_over_from = None;
+        self.no_code_until = None;
         self.events.push(AuthEvent::Changed);
+    }
+
+    // ---- admission -----------------------------------------------------
+
+    /// This unit's claim code while it has pinned no controller, making its
+    /// key pair now if it has none.
+    pub(crate) fn claim_code(&mut self) -> Option<ClaimCode> {
+        if self.rec.pin.is_some() {
+            return None;
+        }
+        Some(self.key_pair().claim_code())
+    }
+
+    /// This unit's claim code while it has a key pair and has pinned no
+    /// controller.
+    pub(crate) fn claim_code_held(&self) -> Option<ClaimCode> {
+        self.keys
+            .as_ref()
+            .filter(|_| self.rec.pin.is_none())
+            .map(KeyPair::claim_code)
+    }
+
+    /// Opens the no-code window: for ten minutes, or until this unit pins a
+    /// controller, it also takes a KEY under the unclaimed pair key. `false`
+    /// on a unit that has pinned one.
+    pub(crate) fn allow_no_code(&mut self, now: Instant) -> bool {
+        if self.rec.pin.is_some() {
+            return false;
+        }
+        self.no_code_until = Some(now + NO_CODE_WINDOW);
+        true
+    }
+
+    /// What is left of the no-code window, `None` while it is closed.
+    pub(crate) fn no_code_left(&self, now: Instant) -> Option<Duration> {
+        let until = self.no_code_until.filter(|_| self.rec.pin.is_none())?;
+        let left = until.saturating_duration_since(now);
+        (!left.is_zero()).then_some(left)
+    }
+
+    /// The flags this unit's PUBKEY and JOIN carry.
+    pub(crate) fn pair_flags(&self, now: Instant) -> PairFlags {
+        PairFlags {
+            claim: true,
+            open: self.no_code_left(now).is_some(),
+            screen: false,
+        }
+    }
+
+    /// The join requests listed: heard within two minutes, not rejected, and
+    /// from a unit that is not a keyed peer.
+    pub(crate) fn joins(&self, now: Instant) -> Vec<(DeviceUid, Joining)> {
+        let mut list: Vec<_> = self
+            .joins
+            .iter()
+            .filter(|(uid, j)| j.listed_at(now) && !self.is_member(**uid))
+            .map(|(uid, j)| (*uid, *j))
+            .collect();
+        list.sort_by_key(|(uid, _)| *uid.as_bytes());
+        list
+    }
+
+    /// Rejects `peer`'s join request: its JOINs are ignored for an hour.
+    /// `false` when no request from it is held.
+    pub(crate) fn reject_join(&mut self, peer: DeviceUid, now: Instant) -> bool {
+        match self.joins.get_mut(&peer) {
+            Some(j) => {
+                j.rejected = Some(now);
+                true
+            }
+            None => false,
+        }
+    }
+
+    fn take_join(&mut self, sender: DeviceUid, flags: PairFlags, public: Public, now: Instant) {
+        if sender == self.me || self.is_member(sender) {
+            return;
+        }
+        let held = self.joins.get(&sender).copied();
+        if held.is_some_and(|j| j.rejected_at(now)) {
+            return;
+        }
+        if held.is_none() && self.joins.len() >= JOINS_MAX {
+            let oldest = self
+                .joins
+                .iter()
+                .min_by_key(|(_, j)| j.heard)
+                .map(|(u, _)| *u);
+            if let Some(oldest) = oldest {
+                self.joins.remove(&oldest);
+            }
+        }
+        let unchanged =
+            held.is_some_and(|j| j.listed_at(now) && j.public == public && j.flags == flags);
+        self.joins.insert(
+            sender,
+            Joining {
+                flags,
+                public,
+                heard: now,
+                rejected: None,
+            },
+        );
+        if !unchanged {
+            self.events.push(AuthEvent::Join {
+                peer: sender,
+                flags,
+                public,
+            });
+        }
     }
 
     /// Pins `controller` as the controller of the keys, keeping the epoch
@@ -367,7 +539,7 @@ impl Engine {
     pub(crate) fn pin_to(&mut self, controller: DeviceUid, public: &Public, now: Instant) -> bool {
         let me = self.me;
         let keys = self.key_pair();
-        let Some(pair_key) = keys.pair_key(controller, public, me, keys.public()) else {
+        let Some(pair_key) = keys.pair_key(controller, public, me, keys.public(), None) else {
             return false;
         };
         self.rec.pin = Some(Pin {
@@ -711,11 +883,15 @@ impl Engine {
     /// CHALLENGE or KEY_ACK from any sender.
     /// `frame` is the frame as handed on: unsigned, flags cleared.
     /// `mesh_controller` is the unit this one stores as its mesh controller.
+    /// `takes_join` says this unit is a mesh controller and the sender is not
+    /// its member.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn on_auth(
         &mut self,
         frame: &[u8],
         verified: bool,
         mesh_controller: DeviceUid,
+        takes_join: bool,
         now: Instant,
         out: &mut Vec<Outbound>,
     ) {
@@ -760,29 +936,41 @@ impl Engine {
                     out.push(Outbound {
                         from: None,
                         opcode: AUTH_OPCODE,
-                        payload: msg::pubkey(sender, &public),
+                        payload: msg::pubkey(sender, self.pair_flags(now), &public),
                         to: sender,
                     });
                 }
             }
-            AuthMsg::Key(k) => self.take_key(sender, header, &k, out),
+            AuthMsg::Key(k) => self.take_key(sender, header, &k, now, out),
             AuthMsg::Members(p) => self.take_members(sender, header, &p, out),
             AuthMsg::Handover(h) => self.take_handover(sender, header, &h, out),
             AuthMsg::Succession(s) => self.take_succession(sender, header, &s, now, out),
             AuthMsg::KeyAck { epoch, seq, .. } if verified => {
+                self.joins.remove(&sender);
                 self.events.push(AuthEvent::KeyAck {
                     from: sender,
                     epoch,
                     seq,
                 });
             }
-            AuthMsg::Pubkey { public, .. } => {
-                self.events.push(AuthEvent::Pubkey {
-                    from: sender,
-                    public,
+            AuthMsg::Pubkey { flags, public, .. } => {
+                let joined = self.joins.get(&sender).map(|j| j.public);
+                self.events.push(match joined {
+                    Some(joined) if joined != public => AuthEvent::PubkeyNotJoined { from: sender },
+                    _ => AuthEvent::Pubkey {
+                        from: sender,
+                        flags,
+                        public,
+                    },
                 });
             }
-            AuthMsg::KeyAck { .. } | AuthMsg::Response { .. } => {}
+            AuthMsg::Join { flags, public } if takes_join => {
+                self.take_join(sender, flags, public, now);
+            }
+            AuthMsg::KeyAck { .. }
+            | AuthMsg::Response { .. }
+            | AuthMsg::Join { .. }
+            | AuthMsg::ShowCode { .. } => {}
         }
     }
 
@@ -795,30 +983,41 @@ impl Engine {
         });
     }
 
+    /// Takes a KEY. While nothing is pinned, the KEY must be locked under the
+    /// claimed pair key, or under the unclaimed one inside the no-code
+    /// window.
     fn take_key(
         &mut self,
         sender: DeviceUid,
         header: &[u8],
         k: &msg::LockedKey,
+        now: Instant,
         out: &mut Vec<Outbound>,
     ) {
         let Some(mode) = AuthMode::from_wire(k.mode) else {
             return;
         };
-        let pair_key = match self.rec.pin {
-            Some(pin) if pin.uid == sender && pin.public == k.controller_public => pin.pair_key,
+        let candidates = match self.rec.pin {
+            Some(pin) if pin.uid == sender && pin.public == k.controller_public => {
+                vec![pin.pair_key]
+            }
             Some(_) => return,
             None if self.pair_asked_by == Some(sender) => {
                 let me = self.me;
+                let open = self.no_code_left(now).is_some();
                 let keys = self.key_pair();
-                match keys.pair_key(sender, &k.controller_public, me, keys.public()) {
-                    Some(pk) => pk,
+                match keys.member_pair_keys(sender, &k.controller_public, me) {
+                    Some((claimed, _)) if !open => vec![claimed],
+                    Some((claimed, unclaimed)) => vec![claimed, unclaimed],
                     None => return,
                 }
             }
             None => return,
         };
-        let Some(mesh_key) = k.unlock(header, &pair_key) else {
+        let Some((pair_key, mesh_key)) = candidates
+            .into_iter()
+            .find_map(|pk| k.unlock(header, &pk).map(|mesh_key| (pk, mesh_key)))
+        else {
             return;
         };
         if self.rec.pin.is_some() {
@@ -930,7 +1129,7 @@ impl Engine {
         let pair_key = if h.controller == me {
             [0u8; 32]
         } else {
-            match keys.pair_key(h.controller, &h.controller_public, me, keys.public()) {
+            match keys.pair_key(h.controller, &h.controller_public, me, keys.public(), None) {
                 Some(pk) => pk,
                 None => return,
             }
@@ -977,7 +1176,8 @@ impl Engine {
         }
         let me = self.me;
         let keys = self.key_pair();
-        let Some(pair_key) = keys.pair_key(sender, &s.controller_public, me, keys.public()) else {
+        let Some(pair_key) = keys.pair_key(sender, &s.controller_public, me, keys.public(), None)
+        else {
             return;
         };
         if !s.verify(header, &pair_key) {
