@@ -503,10 +503,11 @@ impl super::store::AuthStore for NoStore {
 }
 
 /// PAKE, PAKE_REPLY and the pair key they agree, the controller side driven
-/// through the engine and the unit side built from the CPace functions. No
-/// reference peer builds these: a second implementation of CPace, written
-/// from the draft and the specification alone, gives the same bytes. CANCEL's
-/// layout rests on the specification alone.
+/// through the engine and the unit side built from the CPace functions. The
+/// reference peer, which has paired with a controller on the wire this way,
+/// gives the same bytes, as does a second implementation of CPace written
+/// from the draft and the specification alone. CANCEL's layout rests on the
+/// specification alone.
 #[test]
 fn a_pake_run_agrees_the_pair_key() {
     use super::claim::{PairFlags, PairKey, PairingCode};
