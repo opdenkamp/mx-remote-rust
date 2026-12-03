@@ -534,6 +534,7 @@ impl Engine {
             open: self.no_code_left(now).is_some(),
             screen: false,
             otp: false,
+            upgrade: false,
         }
     }
 

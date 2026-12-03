@@ -212,12 +212,19 @@ pub struct PairFlags {
     /// it through CPace ([`Remote::auth_build_pake`](crate::Remote::auth_build_pake)).
     /// It still takes a KEY under the claimed pair key.
     pub otp: bool,
+    /// It is answering a PAIR from the controller it was a member of before
+    /// frame authentication. It takes one KEY under the unclaimed pair key
+    /// from that controller alone, within two minutes of the PAIR.
+    /// [`PairFlags::pairing`] ignores this flag: the controller that sent the
+    /// PAIR chooses the unclaimed key itself.
+    pub upgrade: bool,
 }
 
 const FLAG_CLAIM: u8 = 1;
 const FLAG_OPEN: u8 = 2;
 const FLAG_SCREEN: u8 = 4;
 const FLAG_OTP: u8 = 8;
+const FLAG_UPGRADE: u8 = 0x10;
 
 impl PairFlags {
     pub(crate) fn from_wire(b: u8) -> Self {
@@ -226,6 +233,7 @@ impl PairFlags {
             open: b & FLAG_OPEN != 0,
             screen: b & FLAG_SCREEN != 0,
             otp: b & FLAG_OTP != 0,
+            upgrade: b & FLAG_UPGRADE != 0,
         }
     }
 
@@ -235,6 +243,7 @@ impl PairFlags {
             (self.open, FLAG_OPEN),
             (self.screen, FLAG_SCREEN),
             (self.otp, FLAG_OTP),
+            (self.upgrade, FLAG_UPGRADE),
         ]
         .into_iter()
         .filter(|(set, _)| *set)
@@ -322,13 +331,15 @@ mod tests {
 
     #[test]
     fn flags_round_trip_bit_by_bit() {
-        for b in 0..16u8 {
+        for b in 0..32u8 {
             assert_eq!(PairFlags::from_wire(b).to_wire(), b);
         }
         let f = PairFlags::from_wire(FLAG_OPEN);
         assert!(f.open && !f.claim && !f.screen && !f.otp);
         let f = PairFlags::from_wire(FLAG_OTP);
-        assert!(f.otp && !f.claim && !f.open && !f.screen);
+        assert!(f.otp && !f.claim && !f.open && !f.screen && !f.upgrade);
+        let f = PairFlags::from_wire(FLAG_UPGRADE);
+        assert!(f.upgrade && !f.claim && !f.open && !f.screen && !f.otp);
     }
 
     #[test]

@@ -626,10 +626,11 @@ fn join_show_code_and_the_flags_byte() {
         open: true,
         screen: true,
         otp: true,
+        upgrade: true,
     };
     let join = msg::join(flags, &public);
     assert_eq!(join.len(), 52);
-    assert_eq!(join[..4], [auth_op::JOIN, 0x0F, 0, 0]);
+    assert_eq!(join[..4], [auth_op::JOIN, 0x1F, 0, 0]);
     assert_eq!(join[4..20], [0; 16]);
     assert_eq!(join[20..], public);
     assert_eq!(AuthMsg::parse(&join), Some(AuthMsg::Join { flags, public }));
