@@ -109,6 +109,18 @@ pub enum AuthEvent {
         /// Its public key, which the PUBKEY that pairs it must carry.
         public: [u8; 32],
     },
+    /// This mesh controller heard a JOIN, from its member or any other unit,
+    /// other than one whose request it rejected. Reported on every JOIN; a
+    /// member that may pair on upgrade repeats one every 30 seconds. A JOIN
+    /// carries no authority: anyone can send one for any uid.
+    JoinHeard {
+        /// The unit that sent it.
+        peer: DeviceUid,
+        /// How it can be paired.
+        flags: PairFlags,
+        /// The public key it carried.
+        public: Public,
+    },
     /// A HANDOVER named this client the controller of the keys: it is now
     /// pinned to itself. It continues the seq at `seq + 65536`, pairs with
     /// every peer, and rekeys with ACTIVATE.
@@ -306,6 +318,17 @@ struct PakeReply {
     share: Public,
     sid: Sid,
     tag: PakeTag,
+}
+
+/// How a unit takes a JOIN, by its own role and the sender's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum JoinFrom {
+    /// It is not a mesh controller: it ignores JOINs.
+    Ignored,
+    /// From its mesh member: reported, not listed as a request.
+    Member,
+    /// From any other unit: reported, and listed as a request.
+    Stranger,
 }
 
 /// CPace's channel identifier for a run between `controller` and `unit`:
@@ -644,6 +667,30 @@ impl Engine {
                 key: PairKey::from_bytes(key),
             },
             None => AuthEvent::WrongCode { from: sender },
+        });
+    }
+
+    fn hear_join(
+        &mut self,
+        sender: DeviceUid,
+        join_from: JoinFrom,
+        flags: PairFlags,
+        public: Public,
+        now: Instant,
+    ) {
+        if join_from == JoinFrom::Ignored || sender == self.me {
+            return;
+        }
+        if self.joins.get(&sender).is_some_and(|j| j.rejected_at(now)) {
+            return;
+        }
+        if join_from == JoinFrom::Stranger {
+            self.take_join(sender, flags, public, now);
+        }
+        self.events.push(AuthEvent::JoinHeard {
+            peer: sender,
+            flags,
+            public,
         });
     }
 
@@ -1036,15 +1083,14 @@ impl Engine {
     /// CHALLENGE or KEY_ACK from any sender.
     /// `frame` is the frame as handed on: unsigned, flags cleared.
     /// `mesh_controller` is the unit this one stores as its mesh controller.
-    /// `takes_join` says this unit is a mesh controller and the sender is not
-    /// its member.
+    /// `join_from` says how this unit takes the sender's JOIN.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn on_auth(
         &mut self,
         frame: &[u8],
         verified: bool,
         mesh_controller: DeviceUid,
-        takes_join: bool,
+        join_from: JoinFrom,
         now: Instant,
         out: &mut Vec<Outbound>,
     ) {
@@ -1117,8 +1163,8 @@ impl Engine {
                     },
                 });
             }
-            AuthMsg::Join { flags, public } if takes_join => {
-                self.take_join(sender, flags, public, now);
+            AuthMsg::Join { flags, public } => {
+                self.hear_join(sender, join_from, flags, public, now);
             }
             AuthMsg::PakeReply {
                 target,
@@ -1139,7 +1185,6 @@ impl Engine {
             }
             AuthMsg::KeyAck { .. }
             | AuthMsg::Response { .. }
-            | AuthMsg::Join { .. }
             | AuthMsg::ShowCode { .. }
             | AuthMsg::Pake { .. }
             | AuthMsg::PakeReply { .. }

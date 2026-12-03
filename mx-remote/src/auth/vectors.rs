@@ -513,7 +513,7 @@ fn a_pake_run_agrees_the_pair_key() {
     use super::claim::{PairFlags, PairKey, PairingCode};
     use super::cpace;
     use super::crypto::pake_tag;
-    use super::engine::{pake_ci, AuthEvent, Engine};
+    use super::engine::{pake_ci, AuthEvent, Engine, JoinFrom};
     use std::cell::Cell;
 
     thread_local! {
@@ -584,7 +584,7 @@ fn a_pake_run_agrees_the_pair_key() {
         &auth_frame(member(), &reply),
         false,
         controller(),
-        false,
+        JoinFrom::Ignored,
         now,
         &mut out,
     );

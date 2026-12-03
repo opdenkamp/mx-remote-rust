@@ -892,11 +892,18 @@ fn a_mesh_controller_lists_join_requests() {
     assert!(joins[0].flags.claim);
     assert_eq!(
         ctrl.events.take(),
-        vec![AuthEvent::Join {
-            peer: member.uid(),
-            flags: joins[0].flags,
-            public
-        }]
+        vec![
+            AuthEvent::Join {
+                peer: member.uid(),
+                flags: joins[0].flags,
+                public
+            },
+            AuthEvent::JoinHeard {
+                peer: member.uid(),
+                flags: joins[0].flags,
+                public
+            }
+        ]
     );
 
     // A mesh member's request is not listed, nor taken.
@@ -917,9 +924,9 @@ fn a_mesh_controller_lists_join_requests() {
     ));
 }
 
-/// A mesh controller ignores a JOIN from its member.
+/// A mesh controller hears a JOIN from its member but does not list it.
 #[test]
-fn a_join_from_a_mesh_member_is_not_taken() {
+fn a_join_from_a_mesh_member_is_heard_not_listed() {
     let (ctrl, member, _) = admission();
     ctrl.remote.set_mesh_controller(ctrl.uid());
     lock(&ctrl.remote.shared.state)
@@ -928,7 +935,12 @@ fn a_join_from_a_mesh_member_is_not_taken() {
         .set_mesh_master(ctrl.uid(), false, 0, &mut Vec::new());
     let _ = member.remote.auth_send_join();
     ctrl.hear(&member);
-    assert_eq!(ctrl.events.take(), vec![]);
+    let events = ctrl.events.take();
+    assert!(
+        matches!(events[..], [AuthEvent::JoinHeard { peer, .. }] if peer == member.uid()),
+        "{events:?}"
+    );
+    assert_eq!(ctrl.remote.auth_joins(), vec![]);
     lock(&ctrl.remote.shared.state)
         .device_mut(member.uid())
         .expect("known")

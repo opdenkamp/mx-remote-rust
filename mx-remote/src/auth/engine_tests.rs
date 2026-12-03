@@ -13,7 +13,7 @@ use super::claim::{ClaimCode, PairFlags, PairKey, PairingCode};
 use super::cpace;
 use super::crypto::{pake_tag, EpochKeys, Key, KeyPair, Public};
 use super::engine::{
-    pake_ci, AuthEvent, Engine, Outbound, Verdict, JOINS_MAX, JOIN_LISTED, JOIN_REJECTED,
+    pake_ci, AuthEvent, Engine, JoinFrom, Outbound, Verdict, JOINS_MAX, JOIN_LISTED, JOIN_REJECTED,
     NO_CODE_WINDOW, PAKE_RUNS_MAX, PAKE_RUN_LIFE, PRESENCE_AFTER, SUCCESSION_AFTER,
 };
 use super::frame::{sign, Signed};
@@ -212,8 +212,14 @@ impl Member {
             frame, verified, ..
         } = self.receive(data)
         {
-            self.engine
-                .on_auth(&frame, verified, CTRL, false, self.now, &mut self.out);
+            self.engine.on_auth(
+                &frame,
+                verified,
+                CTRL,
+                JoinFrom::Ignored,
+                self.now,
+                &mut self.out,
+            );
         }
     }
 
@@ -347,7 +353,7 @@ fn pair_is_answered_only_from_the_expected_controller() {
     } = m.receive(&from_other)
     {
         m.engine
-            .on_auth(&frame, verified, CTRL, false, m.now, &mut m.out);
+            .on_auth(&frame, verified, CTRL, JoinFrom::Ignored, m.now, &mut m.out);
     }
     assert_eq!(m.sent().len(), 1);
 
@@ -1135,13 +1141,25 @@ fn a_challenge_to_a_driver_is_answered_for_it() {
     let mut c = Controller::new();
     let mut m = Member::paired(&mut c, AuthMode::Signing);
     let challenge = auth(OTHER, &msg::challenge(auth_op::CHALLENGE, DRIVER, &[7; 16]));
-    m.engine
-        .on_auth(&challenge, false, CTRL, false, m.now, &mut m.out);
+    m.engine.on_auth(
+        &challenge,
+        false,
+        CTRL,
+        JoinFrom::Ignored,
+        m.now,
+        &mut m.out,
+    );
     assert_eq!(m.out, vec![]);
 
     m.engine.sign_for(DRIVER, true);
-    m.engine
-        .on_auth(&challenge, false, CTRL, false, m.now, &mut m.out);
+    m.engine.on_auth(
+        &challenge,
+        false,
+        CTRL,
+        JoinFrom::Ignored,
+        m.now,
+        &mut m.out,
+    );
     assert_eq!(
         std::mem::take(&mut m.out),
         vec![Outbound {
@@ -1153,8 +1171,14 @@ fn a_challenge_to_a_driver_is_answered_for_it() {
     );
 
     m.engine.sign_for(DRIVER, false);
-    m.engine
-        .on_auth(&challenge, false, CTRL, false, m.now, &mut m.out);
+    m.engine.on_auth(
+        &challenge,
+        false,
+        CTRL,
+        JoinFrom::Ignored,
+        m.now,
+        &mut m.out,
+    );
     assert_eq!(m.out, vec![]);
 }
 
@@ -1178,8 +1202,14 @@ fn answers_for_a_driver_are_limited() {
     m.engine.sign_for(DRIVER, true);
     let challenge = auth(OTHER, &msg::challenge(auth_op::CHALLENGE, DRIVER, &[7; 16]));
     for _ in 0..3 {
-        m.engine
-            .on_auth(&challenge, false, CTRL, false, m.now, &mut m.out);
+        m.engine.on_auth(
+            &challenge,
+            false,
+            CTRL,
+            JoinFrom::Ignored,
+            m.now,
+            &mut m.out,
+        );
     }
     assert_eq!(m.out.len(), 2);
 }
@@ -1216,7 +1246,7 @@ fn a_unit_repinned_to_a_new_controller_takes_its_key() {
     m.engine.take_events();
     let ack = auth(CTRL, &msg::key_ack(ME, 1, 99));
     m.engine
-        .on_auth(&ack, true, OTHER, false, m.now, &mut m.out);
+        .on_auth(&ack, true, OTHER, JoinFrom::Ignored, m.now, &mut m.out);
     assert_eq!(
         m.engine.take_events(),
         vec![AuthEvent::KeyAck {
@@ -1389,12 +1419,16 @@ impl Member {
     /// Receives a 0x5A frame as a mesh controller would from a unit that is
     /// not its member.
     fn auth_as_mesh_controller(&mut self, data: &[u8]) {
+        self.auth_joining(data, JoinFrom::Stranger);
+    }
+
+    fn auth_joining(&mut self, data: &[u8], join_from: JoinFrom) {
         if let Verdict::Pass {
             frame, verified, ..
         } = self.receive(data)
         {
             self.engine
-                .on_auth(&frame, verified, ME, true, self.now, &mut self.out);
+                .on_auth(&frame, verified, ME, join_from, self.now, &mut self.out);
         }
     }
 
@@ -1419,33 +1453,42 @@ fn a_join_is_listed_for_two_minutes() {
     let public = [0x77; 32];
     m.auth(&join(STRANGER, claim_only(), &public));
     assert_eq!(m.joins(), vec![], "only a mesh controller takes it");
+    assert_eq!(m.engine.take_events(), vec![]);
 
     m.auth_as_mesh_controller(&join(STRANGER, claim_only(), &public));
     assert_eq!(m.joins(), vec![(STRANGER, claim_only(), public)]);
-    let join_event = |flags, public| AuthEvent::Join {
-        peer: STRANGER,
-        flags,
-        public,
+    let join_event = |flags, public| {
+        vec![
+            AuthEvent::Join {
+                peer: STRANGER,
+                flags,
+                public,
+            },
+            AuthEvent::JoinHeard {
+                peer: STRANGER,
+                flags,
+                public,
+            },
+        ]
     };
-    assert_eq!(
-        m.engine.take_events(),
-        vec![join_event(claim_only(), public)]
-    );
+    assert_eq!(m.engine.take_events(), join_event(claim_only(), public));
 
     m.later(Duration::from_secs(30));
     m.auth_as_mesh_controller(&join(STRANGER, claim_only(), &public));
-    assert_eq!(m.engine.take_events(), vec![], "a repeat is not reported");
-    m.auth_as_mesh_controller(&join(STRANGER, claim_open(), &public));
     assert_eq!(
         m.engine.take_events(),
-        vec![join_event(claim_open(), public)]
+        vec![AuthEvent::JoinHeard {
+            peer: STRANGER,
+            flags: claim_only(),
+            public
+        }],
+        "a repeat is heard, not a new request"
     );
+    m.auth_as_mesh_controller(&join(STRANGER, claim_open(), &public));
+    assert_eq!(m.engine.take_events(), join_event(claim_open(), public));
     let other = [0x78; 32];
     m.auth_as_mesh_controller(&join(STRANGER, claim_open(), &other));
-    assert_eq!(
-        m.engine.take_events(),
-        vec![join_event(claim_open(), other)]
-    );
+    assert_eq!(m.engine.take_events(), join_event(claim_open(), other));
     assert_eq!(m.joins(), vec![(STRANGER, claim_open(), other)]);
 
     m.later(JOIN_LISTED - Duration::from_secs(1));
@@ -1455,20 +1498,28 @@ fn a_join_is_listed_for_two_minutes() {
     m.auth_as_mesh_controller(&join(STRANGER, claim_open(), &other));
     assert_eq!(
         m.engine.take_events(),
-        vec![join_event(claim_open(), other)],
+        join_event(claim_open(), other),
         "listed again, so reported again"
     );
 }
 
-/// A JOIN from a keyed peer, or from this unit itself, is ignored.
+/// A JOIN from a keyed peer is heard, not listed; one from this unit itself
+/// is ignored.
 #[test]
-fn a_join_from_a_keyed_peer_is_ignored() {
+fn a_join_from_a_keyed_peer_is_heard_not_listed() {
     let mut c = Controller::new();
     let mut m = Member::paired(&mut c, AuthMode::Off);
     m.auth_as_mesh_controller(&join(OTHER, claim_only(), &[0x77; 32]));
     m.auth_as_mesh_controller(&join(ME, claim_only(), &[0x77; 32]));
     assert_eq!(m.joins(), vec![]);
-    assert_eq!(m.engine.take_events(), vec![]);
+    assert_eq!(
+        m.engine.take_events(),
+        vec![AuthEvent::JoinHeard {
+            peer: OTHER,
+            flags: claim_only(),
+            public: [0x77; 32]
+        }]
+    );
 
     // A request taken before the unit was keyed is listed no longer.
     m.auth_as_mesh_controller(&join(STRANGER, claim_only(), &[0x77; 32]));
@@ -1476,6 +1527,24 @@ fn a_join_from_a_keyed_peer_is_ignored() {
     let mut rec = m.engine.record().clone();
     rec.members.push((STRANGER, [0x77; 32]));
     m.engine.set_record(rec);
+    assert_eq!(m.joins(), vec![]);
+}
+
+/// A mesh member's JOIN is heard every time it is sent, and never listed.
+#[test]
+fn a_join_from_a_mesh_member_is_heard_every_time() {
+    let mut m = Member::new();
+    let flags = PairFlags::from_wire(0x11);
+    let heard = vec![AuthEvent::JoinHeard {
+        peer: STRANGER,
+        flags,
+        public: [0x77; 32],
+    }];
+    m.auth_joining(&join(STRANGER, flags, &[0x77; 32]), JoinFrom::Member);
+    assert_eq!(m.engine.take_events(), heard);
+    m.later(Duration::from_secs(30));
+    m.auth_joining(&join(STRANGER, flags, &[0x77; 32]), JoinFrom::Member);
+    assert_eq!(m.engine.take_events(), heard);
     assert_eq!(m.joins(), vec![]);
 }
 
@@ -1544,9 +1613,11 @@ fn a_pubkey_must_carry_the_joined_key() {
     );
 
     let ack = auth(STRANGER, &msg::key_ack(ME, 1, 1));
-    m.engine.on_auth(&ack, false, CTRL, true, m.now, &mut m.out);
+    m.engine
+        .on_auth(&ack, false, CTRL, JoinFrom::Stranger, m.now, &mut m.out);
     assert_eq!(m.joins().len(), 1, "an unverified ack changes nothing");
-    m.engine.on_auth(&ack, true, CTRL, true, m.now, &mut m.out);
+    m.engine
+        .on_auth(&ack, true, CTRL, JoinFrom::Stranger, m.now, &mut m.out);
     assert_eq!(m.joins(), vec![]);
     m.auth(&auth(STRANGER, &msg::pubkey(ME, claim_only(), &[0x78; 32])));
     assert!(matches!(

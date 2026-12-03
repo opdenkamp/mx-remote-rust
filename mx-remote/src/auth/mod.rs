@@ -21,6 +21,7 @@ pub use claim::{
     ClaimCode, InvalidClaimCode, InvalidPairingCode, PairFlags, PairKey, Pairing, PairingCode,
 };
 pub use engine::AuthEvent;
+pub(crate) use engine::JoinFrom;
 
 /// The key id an epoch's mesh key gives: what a signed frame's trailer
 /// names it by, and what [`AuthEvent::StaleEpoch`] reports.
