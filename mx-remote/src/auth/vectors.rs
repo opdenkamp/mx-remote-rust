@@ -569,7 +569,7 @@ fn a_pake_run_agrees_the_pair_key() {
     assert_eq!(isk.to_vec(), unhex_spaced(PAKE_ISK));
     let reply = msg::pake_reply(
         controller(),
-        flags,
+        flags.to_wire(),
         unit.public(),
         &yb,
         &sid,

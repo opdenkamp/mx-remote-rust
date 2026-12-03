@@ -975,7 +975,7 @@ fn otp_answer(
     ad_b.push(flags.to_wire());
     let isk = cpace::isk(&sid, &k, &share, &public, &yb, &ad_b);
     let tag = crate::auth::crypto::pake_tag(&isk);
-    let reply = msg::pake_reply(ctrl.uid(), flags, unit.public(), &yb, &sid, &tag);
+    let reply = msg::pake_reply(ctrl.uid(), flags.to_wire(), unit.public(), &yb, &sid, &tag);
     let mut datagram = msg::plain_header(unit_uid, reply.len()).to_vec();
     datagram.extend_from_slice(&reply);
     let key = unit.pake_pair_key(&public, &isk).expect("pair key");

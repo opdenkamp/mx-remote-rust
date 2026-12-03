@@ -191,7 +191,9 @@ pub(crate) enum AuthMsg {
     /// ```
     PakeReply {
         target: DeviceUid,
-        flags: PairFlags,
+        /// As sent: CPace binds the whole byte, bits [`PairFlags`] does not
+        /// know included.
+        flags: u8,
         public: Public,
         share: Public,
         sid: Sid,
@@ -316,7 +318,7 @@ impl AuthMsg {
                 exact(PAKE_REPLY_LEN)?;
                 Self::PakeReply {
                     target,
-                    flags: PairFlags::from_wire(p[1]),
+                    flags: p[1],
                     public: array(p, 20),
                     share: array(p, 52),
                     sid: array(p, 84),
@@ -488,14 +490,14 @@ pub(crate) fn pake(target: DeviceUid, sid: &Sid, public: &Public, share: &Public
 #[cfg(test)]
 pub(crate) fn pake_reply(
     target: DeviceUid,
-    flags: PairFlags,
+    flags: u8,
     public: &Public,
     share: &Public,
     sid: &Sid,
     tag: &PakeTag,
 ) -> Vec<u8> {
     let mut p = common(auth_op::PAKE_REPLY, target, PAKE_REPLY_LEN);
-    p[1] = flags.to_wire();
+    p[1] = flags;
     p.extend_from_slice(public);
     p.extend_from_slice(share);
     p.extend_from_slice(sid);

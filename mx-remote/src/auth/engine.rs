@@ -301,7 +301,7 @@ fn u16_at(b: &[u8], at: usize) -> Option<u16> {
 
 /// What a PAKE_REPLY carries besides its target.
 struct PakeReply {
-    flags: PairFlags,
+    flags: u8,
     public: Public,
     share: Public,
     sid: Sid,
@@ -629,7 +629,7 @@ impl Engine {
         let agreed = cpace::secret_point(&run.scalar, &reply.share).and_then(|k| {
             let mut ad_b = [0u8; 33];
             ad_b[..32].copy_from_slice(&reply.public);
-            ad_b[32] = reply.flags.to_wire();
+            ad_b[32] = reply.flags;
             let isk = cpace::isk(&run.sid, &k, &run.share, keys.public(), &reply.share, &ad_b);
             if !ct_eq(&pake_tag(&isk), &reply.tag) {
                 return None;
@@ -639,7 +639,7 @@ impl Engine {
         self.events.push(match agreed {
             Some(key) => AuthEvent::PakeAgreed {
                 from: sender,
-                flags: reply.flags,
+                flags: PairFlags::from_wire(reply.flags),
                 key: PairKey::from_bytes(key),
             },
             None => AuthEvent::WrongCode { from: sender },

@@ -1562,7 +1562,8 @@ fn a_pubkey_must_carry_the_joined_key() {
 struct OtpUnit {
     uid: DeviceUid,
     keys: KeyPair,
-    flags: PairFlags,
+    /// The flags byte it binds into the run, as sent.
+    flags: u8,
 }
 
 impl OtpUnit {
@@ -1570,7 +1571,7 @@ impl OtpUnit {
         Self {
             uid,
             keys: KeyPair::from_secret([0x61; 32]),
-            flags: PairFlags::from_wire(0x0D),
+            flags: 0x0D,
         }
     }
 
@@ -1580,7 +1581,7 @@ impl OtpUnit {
 
     /// Its PAKE_REPLY to `pake` under `shown`, carrying `wire_flags`, and
     /// the pair key it agreed.
-    fn answer(&self, pake: &[u8], shown: &[u8], wire_flags: PairFlags) -> (Vec<u8>, PairKey) {
+    fn answer(&self, pake: &[u8], shown: &[u8], wire_flags: u8) -> (Vec<u8>, PairKey) {
         let Some(AuthMsg::Pake {
             target,
             sid,
@@ -1596,7 +1597,7 @@ impl OtpUnit {
         let yb = cpace::scalar_mult(&scalar, &g);
         let k = cpace::secret_point(&scalar, &share).expect("not low order");
         let mut ad_b = self.public().to_vec();
-        ad_b.push(self.flags.to_wire());
+        ad_b.push(self.flags);
         let isk = cpace::isk(&sid, &k, &share, &public, &yb, &ad_b);
         let reply = msg::pake_reply(ME, wire_flags, &self.public(), &yb, &sid, &pake_tag(&isk));
         let key = self.keys.pake_pair_key(&public, &isk).expect("pair key");
@@ -1632,13 +1633,34 @@ fn a_pake_under_the_shown_code_agrees_the_pair_key() {
         m.engine.take_events(),
         vec![AuthEvent::PakeAgreed {
             from: STRANGER,
-            flags: unit.flags,
+            flags: PairFlags::from_wire(unit.flags),
             key
         }]
     );
     assert_eq!(m.sent(), vec![], "the KEY is the application's to send");
     m.auth(&reply);
     assert_eq!(m.engine.take_events(), vec![], "the run is over");
+}
+
+/// A flag bit this crate does not know is still bound as the unit sent it.
+#[test]
+fn a_pake_reply_binds_flag_bits_this_crate_does_not_know() {
+    let mut m = Member::new();
+    let unit = OtpUnit {
+        flags: 0x8D,
+        ..OtpUnit::new(STRANGER)
+    };
+    let pake = m.pake(&unit);
+    let (reply, key) = unit.answer(&pake, b"042917", unit.flags);
+    m.auth(&reply);
+    assert_eq!(
+        m.engine.take_events(),
+        vec![AuthEvent::PakeAgreed {
+            from: STRANGER,
+            flags: PairFlags::from_wire(0x8D),
+            key
+        }]
+    );
 }
 
 /// A reply under another code ends the run with WrongCode, as does a
@@ -1664,7 +1686,7 @@ fn a_pake_under_another_code_is_a_wrong_code() {
     assert_eq!(m.engine.take_events(), wrong, "a low-order share");
 
     let pake = m.pake(&unit);
-    let (reply, _) = unit.answer(&pake, b"042917", PairFlags::from_wire(0x0F));
+    let (reply, _) = unit.answer(&pake, b"042917", 0x0F);
     m.auth(&reply);
     assert_eq!(m.engine.take_events(), wrong, "flags the unit did not bind");
 }
@@ -1701,7 +1723,7 @@ fn a_reply_that_is_not_the_runs_leaves_it_waiting() {
         m.engine.take_events(),
         vec![AuthEvent::PakeAgreed {
             from: STRANGER,
-            flags: unit.flags,
+            flags: PairFlags::from_wire(unit.flags),
             key
         }]
     );
