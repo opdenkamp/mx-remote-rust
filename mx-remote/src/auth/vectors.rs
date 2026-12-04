@@ -697,9 +697,9 @@ fn join_show_code_and_the_flags_byte() {
     );
 }
 
-/// MOVE_REQUEST, MOVE_REPLY, MOVE_GRANT and the grant they carry. No
-/// reference peer builds these yet, so they rest on the specification's
-/// layout alone.
+/// MOVE_REQUEST, MOVE_REPLY, MOVE_GRANT and the grant they carry. The ops
+/// rest on the specification's layout alone; the grant's bytes are pinned by
+/// the firmware's vector below.
 #[test]
 fn move_ops_and_the_grant() {
     let new_public = [0x77; 32];
@@ -783,3 +783,26 @@ fn move_ops_and_the_grant() {
         assert_eq!(AuthMsg::parse(&[&bytes[..], &[0]].concat()), None);
     }
 }
+
+/// A move grant as the firmware's reference build locks it.
+#[test]
+fn the_move_grant_matches_the_firmware() {
+    let pair_key: Key = run(0x00);
+    assert_eq!(
+        super::crypto::grant_key(&pair_key).to_vec(),
+        unhex("dec2baff5e710a621f44a28832d174f0e166553a9edeb553b0147e1a6c60b74b")
+    );
+    let new_public = run(0x40);
+    let fields = msg::GrantFields {
+        unit: DeviceUid::from_array(run(0x10)),
+        old_controller: DeviceUid::from_array(run(0x20)),
+        new_controller: DeviceUid::from_array(run(0x30)),
+        new_controller_public: &new_public,
+        seq: 0x0102_0304,
+    };
+    let g = msg::grant(&fields, 123_456, &run(0x80), &pair_key);
+    assert_eq!(g.to_vec(), unhex(GRANT));
+    assert_eq!(msg::grant_code(&g, &pair_key), Some(123_456));
+}
+
+const GRANT: &str = "101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f04030201808182838485868788898a8b8c8d8e8f909192939495969789dd21d6f604fd12e2696fd65216dffbb01194b2";
