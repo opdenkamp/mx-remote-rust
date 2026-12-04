@@ -61,12 +61,15 @@ pub struct AuthStatus {
     pub peers: Vec<AuthPeer>,
     /// How many received frames verified since this client started.
     pub verified_frames: u64,
-    /// This client's claim code, while it has a key pair and has pinned no
-    /// controller ([`Remote::auth_claim_code`]).
+    /// This client's claim code, while it has a key pair and is not the
+    /// controller of the keys ([`Remote::auth_claim_code`]).
     pub claim_code: Option<ClaimCode>,
     /// What is left of the no-code window ([`Remote::auth_allow_no_code`]),
     /// `None` while it is closed.
     pub no_code_left: Option<Duration>,
+    /// What is left of the lock on pairing with another controller
+    /// ([`Remote::auth_unlock_pairing`]), `None` while pairing is open.
+    pub pairing_lock_left: Option<Duration>,
 }
 
 /// A unit's request to join the mesh this client controls: what its last JOIN
@@ -172,12 +175,14 @@ impl Remote {
             verified_frames: e.verified_frames(),
             claim_code: e.claim_code_held(),
             no_code_left: e.no_code_left(Instant::now()),
+            pairing_lock_left: e.pairing_lock_left(Instant::now()),
         })
     }
 
-    /// This client's claim code, which an installer enters on the controller
-    /// to pair it, making its key pair now if it has none. `None` once a
-    /// controller is pinned.
+    /// This client's claim code, which an installer enters on a controller
+    /// to pair it, making its key pair now if it has none. A pinned client
+    /// keeps it: entered on another mesh's controller, it moves this client
+    /// there. `None` on the controller of the keys, which never moves.
     pub fn auth_claim_code(&self) -> Result<Option<ClaimCode>, ControlError> {
         let auth = self.auth_engine()?;
         let code = lock(auth).claim_code();
@@ -197,18 +202,16 @@ impl Remote {
         }
     }
 
-    /// Sends a JOIN to every unit: this client asks the mesh controller to be
-    /// paired. A unit sends one every 30 s while it has pinned no controller,
-    /// unless it is a mesh controller itself.
+    /// Sends a JOIN to every unit: this client asks a mesh controller to
+    /// pair it. A unit sends one every 30 s unless it is a mesh controller
+    /// itself: while it has pinned no controller, and with PINNED, naming its
+    /// controller, for two minutes after it dropped a plain REGISTER from
+    /// outside its mesh and while its controller has been silent for ten
+    /// minutes. An error when none is due.
     pub fn auth_send_join(&self) -> Result<(), ControlError> {
         let auth = self.auth_engine()?;
-        let payload = {
-            let mut e = lock(auth);
-            if e.record().pin.is_some() {
-                return Err(ControlError::InvalidRequest("already paired"));
-            }
-            let public = *e.key_pair().public();
-            msg::join(e.pair_flags(Instant::now()), &public, None)
+        let Some(payload) = lock(auth).join(Instant::now()) else {
+            return Err(ControlError::InvalidRequest("already paired"));
         };
         self.shared.deliver_auth_events();
         self.shared.send_auth(&Addressee::Broadcast, &payload)?;
@@ -279,6 +282,14 @@ impl Remote {
         if let Some(auth) = &self.shared.auth {
             lock(auth).expect_pairing(controller);
         }
+    }
+
+    /// Ends a lock on pairing with another controller, which ten wrong codes
+    /// set for ten minutes, and clears the wrong codes counted.
+    pub fn auth_unlock_pairing(&self) -> Result<(), ControlError> {
+        lock(self.auth_engine()?).unlock_pairing();
+        self.shared.deliver_auth_events();
+        Ok(())
     }
 
     /// Deletes this client's key pair, mesh keys, pin and member list. It
@@ -568,9 +579,11 @@ impl Remote {
         n
     }
 
-    /// Asks `member` for its public key (PAIR). A unit answers once nothing
-    /// is pinned and this client is the mesh controller it follows, or the
-    /// controller it was told to pair with; the answer arrives as
+    /// Asks `member` for its public key (PAIR). A unit that pinned nothing
+    /// answers the mesh controller it follows, the controller it was told to
+    /// pair with, or any controller while it follows none. A unit pinned to
+    /// another controller answers with [`PairFlags::pinned`], and then takes
+    /// a KEY under its claimed pair key only. The answer arrives as
     /// [`AuthEvent::Pubkey`](crate::AuthEvent::Pubkey).
     pub fn auth_send_pair(&self, member: DeviceUid) -> Result<(), ControlError> {
         self.auth_send(&AuthFrame {

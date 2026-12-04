@@ -139,9 +139,16 @@ pub(crate) struct Record {
     pub(crate) last_members_seq: u32,
     /// Every keyed peer, this unit and the controller of the keys included.
     pub(crate) members: Vec<(DeviceUid, Public)>,
+    /// Wrong codes counted towards locking pairing with another controller.
+    pub(crate) pairing_attempts: u8,
+    /// Pairing with another controller is locked. A restart starts the lock
+    /// over.
+    pub(crate) pairing_locked: bool,
 }
 
-const FORMAT: u8 = 1;
+/// The format [`Record::encode`] writes. Format 1 is format 2 without the
+/// pairing attempts and lock.
+const FORMAT: u8 = 2;
 const HAS_SECRET: u8 = 1 << 0;
 const HAS_PIN: u8 = 1 << 1;
 const HAS_CURRENT: u8 = 1 << 2;
@@ -177,13 +184,16 @@ impl Record {
             out.extend_from_slice(uid.as_bytes());
             out.extend_from_slice(public);
         }
+        out.push(self.pairing_attempts);
+        out.push(u8::from(self.pairing_locked));
         out
     }
 
     /// Reads a record [`Record::encode`] wrote, or `None` for any other bytes.
     pub(crate) fn decode(b: &[u8]) -> Option<Self> {
         let mut r = Reader(b);
-        if r.u8()? != FORMAT {
+        let format = r.u8()?;
+        if !(1..=FORMAT).contains(&format) {
             return None;
         }
         let flags = r.u8()?;
@@ -217,6 +227,14 @@ impl Record {
         for _ in 0..n {
             rec.members
                 .push((DeviceUid::from_array(r.array()?), r.array()?));
+        }
+        if format >= 2 {
+            rec.pairing_attempts = r.u8()?;
+            rec.pairing_locked = match r.u8()? {
+                0 => false,
+                1 => true,
+                _ => return None,
+            };
         }
         r.0.is_empty().then_some(rec)
     }
@@ -268,6 +286,8 @@ mod tests {
                 (DeviceUid::from_array([11; 16]), [12; 32]),
                 (DeviceUid::from_array([13; 16]), [14; 32]),
             ],
+            pairing_attempts: 15,
+            pairing_locked: true,
         };
         for rec in [Record::default(), full] {
             let bytes = rec.encode();
@@ -277,6 +297,28 @@ mod tests {
             longer.push(0);
             assert!(Record::decode(&longer).is_none());
         }
+    }
+
+    /// A format 1 record reads as one with no pairing attempts.
+    #[test]
+    fn a_format_1_record_still_reads() {
+        let rec = Record {
+            secret: Some([1; 32]),
+            pairing_attempts: 3,
+            pairing_locked: true,
+            ..Record::default()
+        };
+        let mut bytes = rec.encode();
+        bytes.truncate(bytes.len() - 2);
+        bytes[0] = 1;
+        let old = Record::decode(&bytes).expect("format 1");
+        assert!(old.secret == rec.secret);
+        assert_eq!((old.pairing_attempts, old.pairing_locked), (0, false));
+        bytes[0] = 3;
+        assert!(Record::decode(&bytes).is_none(), "a later format");
+        let mut bad_lock = rec.encode();
+        *bad_lock.last_mut().expect("lock") = 2;
+        assert!(Record::decode(&bad_lock).is_none());
     }
 
     #[test]

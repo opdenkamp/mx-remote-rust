@@ -829,7 +829,7 @@ fn a_member_pairs_with_its_claim_code() {
     member.hear(&ctrl);
     let status = member.remote.auth_status().expect("status");
     assert_eq!(status.controller.map(|c| c.uid), Some(successor.uid()));
-    assert_eq!(status.claim_code, None, "shown only while unpinned");
+    assert!(status.claim_code.is_some(), "kept, to move");
     assert!(matches!(
         member.remote.auth_allow_no_code(),
         Err(ControlError::InvalidRequest(_))
@@ -1091,4 +1091,151 @@ fn a_unit_pairs_by_its_pairing_code() {
     ));
     let _ = ctrl.remote.auth_send_cancel(member.uid());
     assert_eq!(auth_ops(&ctrl.tap.frames()), vec![(auth_op::CANCEL, false)]);
+}
+
+/// A paired member and the controller of another mesh, which knows it.
+fn moving() -> (Unit, Unit, Unit, crate::ClaimCode) {
+    let (ctrl, member, mesh_key) = admission();
+    let code = member
+        .remote
+        .auth_claim_code()
+        .expect("auth")
+        .expect("a code");
+    let (flags, public) = pubkey(&ctrl, &member);
+    assert!(keyed(
+        &ctrl,
+        &member,
+        &public,
+        &mesh_key,
+        flags.pairing(Some(code))
+    ));
+    let other = Unit::new(60);
+    other.knows(&member);
+    member.knows(&other);
+    let other_public = other.remote.auth_public_key().expect("auth");
+    other
+        .remote
+        .auth_set_key_controller(&KeyControllerState::new(
+            (1, [0xD0; 32]),
+            AuthMode::Signing,
+            vec![(other.uid(), other_public)],
+        ))
+        .expect("auth");
+    other.events.take();
+    member.events.take();
+    (ctrl, member, other, code)
+}
+
+/// The installer enters a pinned unit's claim code on another mesh's
+/// controller: it answers that PAIR with PINNED, and its KEY moves it.
+#[test]
+fn a_pinned_unit_moves_with_its_claim_code() {
+    let (ctrl, member, other, code) = moving();
+    let (flags, public) = pubkey(&other, &member);
+    assert!(flags.pinned && flags.claim);
+    assert_eq!(flags.pairing(None), crate::Pairing::NeedsCode);
+    assert!(!keyed(
+        &other,
+        &member,
+        &public,
+        &[0xD0; 32],
+        crate::Pairing::Unclaimed
+    ));
+    assert!(keyed(
+        &other,
+        &member,
+        &public,
+        &[0xD0; 32],
+        flags.pairing(Some(code))
+    ));
+    let status = member.remote.auth_status().expect("status");
+    let pinned = status.controller.map(|c| c.uid);
+    assert_eq!(pinned, Some(other.uid()));
+    assert_ne!(pinned, Some(ctrl.uid()));
+}
+
+/// Ten wrong codes lock pairing with another controller; the installer ends
+/// the lock.
+#[test]
+fn wrong_codes_lock_moving_until_unlocked() {
+    let (_ctrl, member, other, code) = moving();
+    let wrong: crate::ClaimCode = "0000-0000-0000-0000".parse().expect("a code");
+    for _ in 0..10 {
+        let (flags, public) = pubkey(&other, &member);
+        assert!(!keyed(
+            &other,
+            &member,
+            &public,
+            &[0xD0; 32],
+            flags.pairing(Some(wrong))
+        ));
+    }
+    let lock = member
+        .remote
+        .auth_status()
+        .expect("status")
+        .pairing_lock_left;
+    assert!(
+        lock.is_some_and(|l| l > Duration::from_secs(590)),
+        "{lock:?}"
+    );
+    let _ = other.remote.auth_send_pair(member.uid());
+    member.hear(&other);
+    assert!(member.tap.frames().is_empty(), "locked: no PUBKEY");
+
+    member.remote.auth_unlock_pairing().expect("auth");
+    assert_eq!(
+        member
+            .remote
+            .auth_status()
+            .expect("status")
+            .pairing_lock_left,
+        None
+    );
+    let (flags, public) = pubkey(&other, &member);
+    assert!(keyed(
+        &other,
+        &member,
+        &public,
+        &[0xD0; 32],
+        flags.pairing(Some(code))
+    ));
+}
+
+/// The controller's UNREGISTER, then following no mesh controller, releases
+/// the member's keys: it asks to join again as a new unit.
+#[test]
+fn an_unregistered_member_releases_its_keys() {
+    let (ctrl, member, _other, _code) = moving();
+    member.remote.set_mesh_controller(DeviceUid::ZERO);
+    assert!(
+        member
+            .remote
+            .auth_status()
+            .expect("status")
+            .controller
+            .is_some(),
+        "no UNREGISTER"
+    );
+    member.remote.set_mesh_controller(ctrl.uid());
+
+    let unregister = crate::MeshOperation::unregister(member.uid(), ctrl.uid());
+    for _ in 0..3 {
+        let _ = ctrl.remote.send_mesh_operation(unregister);
+        member.hear(&ctrl);
+        ctrl.hear(&member);
+    }
+    member.remote.set_mesh_controller(DeviceUid::ZERO);
+    let status = member.remote.auth_status().expect("status");
+    assert_eq!(status.controller, None);
+    assert_eq!(status.epoch, 0);
+    member.tap.clear();
+    let _ = member.remote.auth_send_join();
+    let join = member.tap.frames();
+    assert_eq!(
+        auth_ops(&join),
+        vec![(auth_op::JOIN, false)],
+        "a plain JOIN"
+    );
+    assert_eq!(join[0].len(), HEADER_LEN + 52);
 }

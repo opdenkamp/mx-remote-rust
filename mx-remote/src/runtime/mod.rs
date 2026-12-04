@@ -785,6 +785,14 @@ impl Remote {
         };
         // What a write to this client is judged against.
         lock(&self.shared.state).mesh_controller = controller;
+        // Leaving the mesh after its controller's UNREGISTER drops the keys.
+        #[cfg(feature = "auth")]
+        if controller.is_zero() {
+            if let Some(auth) = &self.shared.auth {
+                crate::auth::lock(auth).left_mesh(std::time::Instant::now());
+            }
+            self.shared.deliver_auth_events();
+        }
         if changed {
             self.shared.announce();
         }

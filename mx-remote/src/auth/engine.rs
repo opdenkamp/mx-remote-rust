@@ -57,6 +57,30 @@ pub(crate) const PAKE_RUNS_MAX: usize = 16;
 /// How long a CPace run waits for its PAKE_REPLY.
 pub(crate) const PAKE_RUN_LIFE: Duration = Duration::from_secs(60);
 
+/// The controllers a pinned unit may be moving to at once.
+pub(crate) const MOVE_SLOTS: usize = 4;
+
+/// How long a pinned unit takes a controller's KEY after its last PAIR.
+pub(crate) const MOVE_LIFE: Duration = Duration::from_secs(600);
+
+/// The wrong codes that lock pairing with another controller.
+pub(crate) const PAIRING_ATTEMPTS: u8 = 10;
+
+/// How long pairing with another controller stays locked.
+pub(crate) const PAIRING_LOCK: Duration = Duration::from_secs(600);
+
+/// How long after a verified UNREGISTER this unit drops its keys once it
+/// follows no mesh controller.
+pub(crate) const RELEASE_WITHIN: Duration = Duration::from_secs(30);
+
+/// How long the pinned controller must be silent before this unit asks to
+/// join with PINNED, and takes that controller's PAIR as of one it moves to.
+pub(crate) const CONTROLLER_SILENT: Duration = Duration::from_secs(600);
+
+/// How long a unit asks to join with PINNED after it dropped a plain
+/// REGISTER from outside its mesh.
+pub(crate) const PINNED_JOIN_AFTER_REGISTER: Duration = Duration::from_secs(120);
+
 /// The shortest 0x3B payload that is a mesh operation.
 const MESH_OPERATION_LEN: usize = 40;
 const MESH_REGISTER: u8 = 0;
@@ -297,6 +321,15 @@ pub(crate) struct Engine {
     signs_for: std::collections::HashSet<DeviceUid>,
     /// Until when this unit also takes a KEY under the unclaimed pair key.
     no_code_until: Option<Instant>,
+    /// The controllers this pinned unit is moving to.
+    moving: Vec<MoveSlot>,
+    /// Until when pairing with another controller is locked.
+    locked_until: Option<Instant>,
+    /// Until when a verified UNREGISTER releases the keys, once this unit
+    /// follows no mesh controller.
+    release_until: Option<Instant>,
+    /// When a plain REGISTER from outside the mesh was dropped.
+    register_dropped: Option<Instant>,
     /// The join requests this unit took as a mesh controller.
     joins: HashMap<DeviceUid, Joining>,
     /// The CPace runs this unit started as the controller of the keys.
@@ -315,6 +348,16 @@ impl core::fmt::Debug for Engine {
 
 fn u16_at(b: &[u8], at: usize) -> Option<u16> {
     Some(u16::from_le_bytes([*b.get(at)?, *b.get(at + 1)?]))
+}
+
+/// A controller a pinned unit is moving to: it answered its PAIR.
+#[derive(Debug, Clone, Copy)]
+struct MoveSlot {
+    uid: DeviceUid,
+    /// Its last PAIR.
+    heard: Instant,
+    /// A wrong code was counted since that PAIR.
+    counted: bool,
 }
 
 /// What a PAKE_REPLY carries besides its target.
@@ -402,8 +445,13 @@ impl Engine {
             no_code_until: None,
             joins: HashMap::new(),
             pake_runs: HashMap::new(),
+            moving: Vec::new(),
+            locked_until: None,
+            release_until: None,
+            register_dropped: None,
         };
         e.session = e.fresh_session();
+        e.locked_until = rec.pairing_locked.then(|| now + PAIRING_LOCK);
         e.adopt(rec);
         e
     }
@@ -523,27 +571,193 @@ impl Engine {
         self.handed_over_from = None;
         self.no_code_until = None;
         self.pake_runs.clear();
+        self.moving.clear();
+        self.locked_until = None;
+        self.release_until = None;
+        self.register_dropped = None;
         self.events.push(AuthEvent::Changed);
     }
 
     // ---- admission -----------------------------------------------------
 
-    /// This unit's claim code while it has pinned no controller, making its
-    /// key pair now if it has none.
+    /// This unit's claim code, making its key pair now if it has none. A
+    /// pinned unit keeps it, to move to another mesh; `None` on the
+    /// controller of the keys, which never moves.
     pub(crate) fn claim_code(&mut self) -> Option<ClaimCode> {
-        if self.rec.pin.is_some() {
+        if self.key_controller() {
             return None;
         }
         Some(self.key_pair().claim_code())
     }
 
-    /// This unit's claim code while it has a key pair and has pinned no
-    /// controller.
+    /// This unit's claim code while it has a key pair and is not the
+    /// controller of the keys.
     pub(crate) fn claim_code_held(&self) -> Option<ClaimCode> {
         self.keys
             .as_ref()
-            .filter(|_| self.rec.pin.is_none())
+            .filter(|_| !self.key_controller())
             .map(KeyPair::claim_code)
+    }
+
+    fn key_controller(&self) -> bool {
+        self.rec.pin.is_some_and(|p| p.uid == self.me)
+    }
+
+    // ---- moving to another mesh ------------------------------------------
+
+    /// What is left of the pairing lock, `None` while pairing is open.
+    pub(crate) fn pairing_lock_left(&self, now: Instant) -> Option<Duration> {
+        let left = self.locked_until?.saturating_duration_since(now);
+        (!left.is_zero()).then_some(left)
+    }
+
+    /// Whether pairing with another controller is locked now. A lock that
+    /// ran out is cleared.
+    fn pairing_locked(&mut self, now: Instant) -> bool {
+        if self.pairing_lock_left(now).is_some() {
+            return true;
+        }
+        if self.locked_until.take().is_some() {
+            self.rec.pairing_locked = false;
+            self.persist();
+        }
+        false
+    }
+
+    /// Ends a pairing lock and clears the wrong codes counted.
+    pub(crate) fn unlock_pairing(&mut self) {
+        self.locked_until = None;
+        if self.rec.pairing_locked || self.rec.pairing_attempts != 0 {
+            self.rec.pairing_locked = false;
+            self.rec.pairing_attempts = 0;
+            self.persist();
+        }
+    }
+
+    /// Counts a wrong code; the tenth locks pairing with another controller.
+    fn count_wrong_code(&mut self, now: Instant) {
+        self.rec.pairing_attempts = self.rec.pairing_attempts.saturating_add(1);
+        if self.rec.pairing_attempts >= PAIRING_ATTEMPTS {
+            self.rec.pairing_attempts = 0;
+            self.rec.pairing_locked = true;
+            self.locked_until = Some(now + PAIRING_LOCK);
+        }
+        self.persist();
+    }
+
+    fn controller_silent(&self, now: Instant) -> bool {
+        let heard = self.pinned_heard.unwrap_or(self.started);
+        now.saturating_duration_since(heard) >= CONTROLLER_SILENT
+    }
+
+    /// Whether this pinned unit answers `sender`'s PAIR as of a controller it
+    /// moves to: one other than its own, or its own once silent.
+    fn moves_to(&mut self, sender: DeviceUid, now: Instant) -> bool {
+        let Some(pin) = self.rec.pin else {
+            return false;
+        };
+        if pin.uid == self.me || sender == self.me {
+            return false;
+        }
+        if sender == pin.uid && !self.controller_silent(now) {
+            return false;
+        }
+        !self.pairing_locked(now)
+    }
+
+    /// Takes `sender`'s PAIR into the controllers this unit moves to. A fifth
+    /// replaces the one heard from longest ago.
+    fn hear_mover(&mut self, sender: DeviceUid, now: Instant) {
+        self.moving
+            .retain(|s| now.saturating_duration_since(s.heard) < MOVE_LIFE);
+        self.moving.retain(|s| s.uid != sender);
+        if self.moving.len() >= MOVE_SLOTS {
+            if let Some(oldest) = (0..self.moving.len()).min_by_key(|i| self.moving[*i].heard) {
+                self.moving.remove(oldest);
+            }
+        }
+        self.moving.push(MoveSlot {
+            uid: sender,
+            heard: now,
+            counted: false,
+        });
+    }
+
+    fn mover(&mut self, sender: DeviceUid, now: Instant) -> Option<&mut MoveSlot> {
+        self.moving
+            .iter_mut()
+            .find(|s| s.uid == sender && now.saturating_duration_since(s.heard) < MOVE_LIFE)
+    }
+
+    /// A verified UNREGISTER from the pinned controller: the keys go once
+    /// this unit follows no mesh controller, within 30 seconds.
+    fn note_unregister(&mut self, sender: DeviceUid, frame: &[u8], now: Instant) {
+        if !self
+            .rec
+            .pin
+            .is_some_and(|p| p.uid == sender && p.uid != self.me)
+        {
+            return;
+        }
+        if u16_at(frame, 20) != Some(OP_MESH_OPERATION) {
+            return;
+        }
+        let p = &frame[HEADER_LEN.min(frame.len())..];
+        if p.len() >= MESH_OPERATION_LEN
+            && p[0] == MESH_UNREGISTER
+            && &p[4..20] == self.me.as_bytes()
+        {
+            self.release_until = Some(now + RELEASE_WITHIN);
+        }
+    }
+
+    /// This unit follows no mesh controller any more: within 30 seconds of a
+    /// verified UNREGISTER, it drops its pin and keys and pairs as a new
+    /// unit, keeping its key pair.
+    pub(crate) fn left_mesh(&mut self, now: Instant) {
+        let Some(until) = self.release_until.take() else {
+            return;
+        };
+        if now >= until {
+            return;
+        }
+        self.release();
+    }
+
+    fn release(&mut self) {
+        let rec = Record {
+            secret: self.rec.secret,
+            pairing_attempts: self.rec.pairing_attempts,
+            pairing_locked: self.rec.pairing_locked,
+            ..Record::default()
+        };
+        self.adopt(rec);
+        self.pair_asked_by = None;
+        self.members_rx = None;
+        self.handed_over_from = None;
+        self.pinned_heard = None;
+        self.moving.clear();
+        self.register_dropped = None;
+        self.persist();
+    }
+
+    /// The JOIN this unit sends now: plain while it has pinned no
+    /// controller; with PINNED for two minutes after it dropped a plain
+    /// REGISTER from outside its mesh, or while its controller has been
+    /// silent for ten minutes. `None` when none is due.
+    pub(crate) fn join(&mut self, now: Instant) -> Option<Vec<u8>> {
+        let public = *self.key_pair().public();
+        let flags = self.pair_flags(now);
+        let Some(pin) = self.rec.pin else {
+            return Some(msg::join(flags, &public, None));
+        };
+        if pin.uid == self.me {
+            return None;
+        }
+        let asked = self
+            .register_dropped
+            .is_some_and(|t| now.saturating_duration_since(t) < PINNED_JOIN_AFTER_REGISTER);
+        (asked || self.controller_silent(now)).then(|| msg::join(flags, &public, Some(pin.uid)))
     }
 
     /// Opens the no-code window: for ten minutes, or until this unit pins a
@@ -572,7 +786,7 @@ impl Engine {
             screen: false,
             otp: false,
             upgrade: false,
-            pinned: false,
+            pinned: self.rec.pin.is_some(),
         }
     }
 
@@ -918,6 +1132,7 @@ impl Engine {
 
     fn verified(&mut self, sender: DeviceUid, frame: Vec<u8>, now: Instant) -> Verdict {
         self.heard_verified(sender, now);
+        self.note_unregister(sender, &frame, now);
         Verdict::Pass {
             frame,
             verified: true,
@@ -951,6 +1166,9 @@ impl Engine {
         } else if self.is_member(sender) {
             self.plain_from_member(&frame, sender, now)
         } else if self.changes_my_membership(&frame) {
+            if self.registers_me(&frame) {
+                self.register_dropped = Some(now);
+            }
             Verdict::Drop
         } else {
             pass(self.rec.mode == AuthMode::Signing)
@@ -1046,6 +1264,15 @@ impl Engine {
             MESH_REPLACE | MESH_PROMOTE => true,
             _ => false,
         }
+    }
+
+    /// A plain REGISTER of this unit.
+    fn registers_me(&self, frame: &[u8]) -> bool {
+        let p = &frame[HEADER_LEN.min(frame.len())..];
+        u16_at(frame, 20) == Some(OP_MESH_OPERATION)
+            && p.len() >= MESH_OPERATION_LEN
+            && p[0] == MESH_REGISTER
+            && &p[4..20] == self.me.as_bytes()
     }
 
     // ---- send ----------------------------------------------------------
@@ -1145,10 +1372,24 @@ impl Engine {
                 }
             }
             AuthMsg::Pair { .. } => {
-                let asked = sender == mesh_controller || Some(sender) == self.expect_pairing;
-                if self.rec.pin.is_none() && asked {
+                let asked = if self.rec.pin.is_none() {
+                    let in_no_mesh = mesh_controller.is_zero() && sender != self.me;
+                    let asked = in_no_mesh
+                        || sender == mesh_controller
+                        || Some(sender) == self.expect_pairing;
+                    if asked {
+                        self.pair_asked_by = Some(sender);
+                    }
+                    asked
+                } else {
+                    let moves = self.moves_to(sender, now);
+                    if moves {
+                        self.hear_mover(sender, now);
+                    }
+                    moves
+                };
+                if asked {
                     let public = *self.key_pair().public();
-                    self.pair_asked_by = Some(sender);
                     out.push(Outbound {
                         from: None,
                         opcode: AUTH_OPCODE,
@@ -1229,7 +1470,8 @@ impl Engine {
 
     /// Takes a KEY. While nothing is pinned, the KEY must be locked under the
     /// claimed pair key, or under the unclaimed one inside the no-code
-    /// window.
+    /// window. A pinned unit takes its controller's under the pinned pair
+    /// key, and one of a controller it moves to under the claimed pair key.
     fn take_key(
         &mut self,
         sender: DeviceUid,
@@ -1242,10 +1484,18 @@ impl Engine {
             return;
         };
         let candidates = match self.rec.pin {
-            Some(pin) if pin.uid == sender && pin.public == k.controller_public => {
+            Some(pin)
+                if pin.uid == sender
+                    && pin.public == k.controller_public
+                    && k.unlock(header, &pin.pair_key).is_some() =>
+            {
+                self.pinned_heard = Some(now);
                 vec![pin.pair_key]
             }
-            Some(_) => return,
+            Some(_) => {
+                self.take_moving_key(sender, header, k, mode, now, out);
+                return;
+            }
             None if self.pair_asked_by == Some(sender) => {
                 let me = self.me;
                 let open = self.no_code_left(now).is_some();
@@ -1296,8 +1546,67 @@ impl Engine {
                 rec.next = Some(epoch);
             }
         }
+        rec.pairing_attempts = 0;
         self.pair_asked_by = None;
         self.adopt(rec);
+        self.persist();
+        self.ack(sender, k.epoch, k.seq, out);
+    }
+
+    /// A KEY of a controller this pinned unit moves to: under the claimed
+    /// pair key it drops the old mesh's keys and pins that controller; under
+    /// any other key it counts a wrong code, once per PAIR.
+    fn take_moving_key(
+        &mut self,
+        sender: DeviceUid,
+        header: &[u8],
+        k: &msg::LockedKey,
+        mode: AuthMode,
+        now: Instant,
+        out: &mut Vec<Outbound>,
+    ) {
+        if self.mover(sender, now).is_none() || self.pairing_locked(now) {
+            return;
+        }
+        let me = self.me;
+        let keys = self.key_pair();
+        let Some((claimed, _)) = keys.member_pair_keys(sender, &k.controller_public, me) else {
+            return;
+        };
+        let Some(mesh_key) = k.unlock(header, &claimed) else {
+            let first = self
+                .mover(sender, now)
+                .is_some_and(|s| !std::mem::replace(&mut s.counted, true));
+            if first {
+                self.count_wrong_code(now);
+            }
+            return;
+        };
+        let epoch = Epoch {
+            number: k.epoch,
+            key: mesh_key,
+        };
+        let rec = Record {
+            secret: self.rec.secret,
+            pin: Some(Pin {
+                uid: sender,
+                public: k.controller_public,
+                pair_key: claimed,
+            }),
+            current: Some(epoch),
+            mode,
+            last_key_seq: k.seq,
+            ..Record::default()
+        };
+        self.adopt(rec);
+        self.pair_asked_by = None;
+        self.members_rx = None;
+        self.handed_over_from = None;
+        self.pinned_heard = Some(now);
+        self.moving.clear();
+        self.release_until = None;
+        self.register_dropped = None;
+        self.locked_until = None;
         self.persist();
         self.ack(sender, k.epoch, k.seq, out);
     }
