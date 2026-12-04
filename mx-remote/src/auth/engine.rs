@@ -639,8 +639,8 @@ impl Engine {
     }
 
     /// Counts a wrong code; the tenth locks pairing with another controller.
-    /// Only pinning a controller, an unlock or a lock clears the count: a
-    /// KEY of its own controller leaves it.
+    /// Only pinning a controller, which also ends a lock, an unlock or a lock
+    /// clears the count: a KEY of its own controller leaves it.
     fn count_wrong_code(&mut self, now: Instant) {
         self.rec.pairing_attempts = self.rec.pairing_attempts.saturating_add(1);
         if self.rec.pairing_attempts >= PAIRING_ATTEMPTS {
@@ -1554,6 +1554,8 @@ impl Engine {
         }
         if self.rec.pin.is_none() {
             rec.pairing_attempts = 0;
+            rec.pairing_locked = false;
+            self.locked_until = None;
         }
         self.pair_asked_by = None;
         self.adopt(rec);

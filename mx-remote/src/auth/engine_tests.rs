@@ -2232,11 +2232,12 @@ fn its_own_controllers_key_leaves_the_count() {
     assert!(m.engine.record().pairing_locked);
 }
 
-/// Pinning its first controller clears the wrong codes counted.
+/// Pinning its first controller clears the wrong codes counted and the lock.
 #[test]
 fn a_first_pin_clears_the_count() {
     let mut rec = Member::new().engine.record().clone();
     rec.pairing_attempts = PAIRING_ATTEMPTS - 1;
+    rec.pairing_locked = true;
     let store = Arc::new(MemStore(Mutex::new(Some(rec.encode()))));
     let mut m = Member::new();
     m.engine = Engine::new(store, ME, counting, m.now);
@@ -2248,6 +2249,8 @@ fn a_first_pin_clears_the_count() {
     m.auth(&c.key(&m.public(), 1, &MESH_KEY, 1, KEY_FLAG_ACTIVATE));
     assert_eq!(m.pinned_to(), Some(CTRL));
     assert_eq!(m.engine.record().pairing_attempts, 0);
+    assert!(!m.engine.record().pairing_locked);
+    assert_eq!(m.engine.pairing_lock_left(m.now), None);
 }
 
 /// A fifth controller replaces the one heard from longest ago.
