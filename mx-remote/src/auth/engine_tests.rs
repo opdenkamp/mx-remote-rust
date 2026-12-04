@@ -13,10 +13,10 @@ use super::claim::{ClaimCode, PairFlags, PairKey, PairingCode};
 use super::cpace;
 use super::crypto::{pake_tag, EpochKeys, Key, KeyPair, Public};
 use super::engine::{
-    pake_ci, AuthEvent, Engine, JoinFrom, Outbound, Verdict, CONTROLLER_SILENT, JOINS_MAX,
-    JOIN_LISTED, JOIN_REJECTED, MOVE_LIFE, NO_CODE_WINDOW, PAIRING_ATTEMPTS, PAIRING_LOCK,
-    PAKE_RUNS_MAX, PAKE_RUN_LIFE, PINNED_JOIN_AFTER_REGISTER, PRESENCE_AFTER, RELEASE_WITHIN,
-    SUCCESSION_AFTER,
+    pake_ci, AuthEvent, Engine, JoinFrom, MoveGrant, Outbound, Verdict, CONTROLLER_SILENT,
+    JOINS_MAX, JOIN_LISTED, JOIN_REJECTED, MOVE_LIFE, NO_CODE_WINDOW, PAIRING_ATTEMPTS,
+    PAIRING_LOCK, PAKE_RUNS_MAX, PAKE_RUN_LIFE, PINNED_JOIN_AFTER_REGISTER, PRESENCE_AFTER,
+    RELEASE_WITHIN, SUCCESSION_AFTER,
 };
 use super::frame::{sign, Signed};
 use super::msg::{self, auth_op, AuthMsg, KeyFields, KEY_FLAG_ACTIVATE};
@@ -2420,4 +2420,132 @@ fn a_unit_in_no_mesh_takes_a_strangers_key_only_with_its_code() {
     in_no_mesh(&mut m, &auth(STRANGER, &msg::pair(ME)));
     in_no_mesh(&mut m, &move_key(STRANGER, &public, None, 1));
     assert_eq!(m.pinned_to(), Some(STRANGER), "expected");
+}
+
+// ---- moving by approval ---------------------------------------------------
+
+/// The controller of the keys reports a MOVE_REQUEST for its keyed peer,
+/// addressed to it; it ignores one for any other unit, one addressed
+/// elsewhere, and every one while it is not the controller of the keys.
+#[test]
+fn a_move_request_is_reported_to_the_controller_of_the_keys() {
+    let request = |to, unit| auth(NEW, &msg::move_request(to, unit, &[0x77; 32]));
+    let mut c = Controller::new();
+    let mut m = Member::paired(&mut c, AuthMode::Signing);
+    m.engine.take_events();
+    m.auth(&request(ME, OTHER));
+    assert_eq!(
+        m.engine.take_events(),
+        vec![],
+        "not the controller of the keys"
+    );
+
+    m.become_key_controller();
+    m.engine.take_events();
+    m.auth(&request(ME, OTHER));
+    assert_eq!(
+        m.engine.take_events(),
+        vec![AuthEvent::MoveRequest {
+            from: NEW,
+            unit: OTHER,
+            public: [0x77; 32],
+        }]
+    );
+    m.auth(&request(ME, STRANGER));
+    m.auth(&request(ME, ME));
+    m.auth(&request(OTHER, OTHER));
+    m.auth(&request(DeviceUid::ZERO, OTHER));
+    assert_eq!(m.engine.take_events(), vec![]);
+    assert_eq!(m.sent(), vec![], "nothing answers by itself");
+}
+
+/// A MOVE_REPLY approving a move counts only when its grant names the
+/// sender as the old controller and this client, with its key, as the new
+/// one; a rejection is reported as it stands.
+#[test]
+fn a_move_reply_counts_only_when_its_grant_names_this_client() {
+    let mut m = Member::new();
+    m.code();
+    m.engine.take_events();
+    let public = m.public();
+    let fields = msg::GrantFields {
+        unit: OTHER,
+        old_controller: CTRL,
+        new_controller: ME,
+        new_controller_public: &public,
+        seq: 7,
+    };
+    let g = msg::grant(&fields, 42, &[1; 24], &[2; 32]);
+    let reply = |from, g: &msg::Grant| auth(from, &msg::move_reply(ME, true, g));
+
+    m.auth(&reply(CTRL, &g));
+    assert_eq!(
+        m.engine.take_events(),
+        vec![AuthEvent::MoveReply {
+            from: CTRL,
+            unit: OTHER,
+            grant: Some(MoveGrant(Box::new(g))),
+        }]
+    );
+
+    m.auth(&reply(STRANGER, &g));
+    let other_public = [0x66; 32];
+    for f in [
+        msg::GrantFields {
+            new_controller: OTHER,
+            ..fields
+        },
+        msg::GrantFields {
+            new_controller_public: &other_public,
+            ..fields
+        },
+    ] {
+        m.auth(&reply(CTRL, &msg::grant(&f, 42, &[1; 24], &[2; 32])));
+    }
+    m.auth(&auth(CTRL, &msg::move_reply(OTHER, true, &g)));
+    m.auth(&auth(CTRL, &msg::move_reply(DeviceUid::ZERO, true, &g)));
+    m.auth(&auth(
+        CTRL,
+        &msg::move_reply(DeviceUid::ZERO, false, &msg::rejected_grant(OTHER)),
+    ));
+    assert_eq!(m.engine.take_events(), vec![], "addressed to another");
+
+    m.auth(&auth(
+        CTRL,
+        &msg::move_reply(ME, false, &msg::rejected_grant(OTHER)),
+    ));
+    assert_eq!(
+        m.engine.take_events(),
+        vec![AuthEvent::MoveReply {
+            from: CTRL,
+            unit: OTHER,
+            grant: None,
+        }]
+    );
+}
+
+/// This crate's unit has no PAKE responder, so it moves by code only: a
+/// MOVE_GRANT changes nothing on it.
+#[test]
+fn a_unit_ignores_a_move_grant() {
+    let mut c = Controller::new();
+    let mut m = Member::paired(&mut c, AuthMode::Signing);
+    m.engine.take_events();
+    let public = [0x77; 32];
+    let fields = msg::GrantFields {
+        unit: ME,
+        old_controller: CTRL,
+        new_controller: NEW,
+        new_controller_public: &public,
+        seq: 9,
+    };
+    let g = msg::grant(
+        &fields,
+        42,
+        &[1; 24],
+        &m.engine.record().pin.expect("pinned").pair_key,
+    );
+    m.auth(&auth(NEW, &msg::move_grant(ME, &g)));
+    assert_eq!((m.sent(), m.engine.take_events()), (vec![], vec![]));
+    assert_eq!(m.pinned_to(), Some(CTRL));
 }

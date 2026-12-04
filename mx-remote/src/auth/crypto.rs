@@ -43,6 +43,7 @@ const LABEL_CLAIM: &[u8] = b"P8 mx_remote claim";
 const LABEL_CLAIM_CODE: &[u8] = b"P8 mx_remote claim code";
 const LABEL_PAKE: &[u8] = b"P8 mx_remote pake";
 const LABEL_PAKE_CONFIRM: &[u8] = b"P8 mx_remote pake confirm";
+const LABEL_MOVE_GRANT: &[u8] = b"P8 mx_remote move grant";
 
 fn hmac(key: &[u8], parts: &[&[u8]]) -> [u8; 32] {
     let mut mac =
@@ -285,6 +286,12 @@ pub(crate) fn pake_tag(isk: &Isk) -> PakeTag {
     let mut tag = [0u8; 16];
     tag.copy_from_slice(&full[..16]);
     tag
+}
+
+/// The key a move grant is locked under: its own, from the pair key of the
+/// unit and the controller that grants the move.
+pub(crate) fn grant_key(pair_key: &Key) -> Key {
+    hmac(pair_key, &[LABEL_MOVE_GRANT])
 }
 
 /// A public key's fingerprint: the first 8 bytes of its SHA-256, as 16

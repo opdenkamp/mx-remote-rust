@@ -10,7 +10,7 @@ use crate::auth::crypto::{fingerprint, Key, Nonce24};
 use crate::auth::engine::Outbound;
 use crate::auth::msg;
 use crate::auth::store::{Epoch, Pin};
-use crate::auth::{lock, AuthMode, ClaimCode, PairFlags, PairKey, PairingCode};
+use crate::auth::{lock, AuthMode, ClaimCode, MoveGrant, PairFlags, PairKey, PairingCode};
 use crate::wire::{op, Addressee, DeviceUid};
 
 /// A keyed peer: a unit that holds the mesh keys.
@@ -754,6 +754,101 @@ impl Remote {
                 &Self::nonce(),
                 &pair_key,
             ),
+        })
+    }
+
+    /// Builds a MOVE_REQUEST to `old_controller`, the controller of the keys
+    /// `unit` holds (the `other_mesh` of its JOIN): this client asks it to let
+    /// the unit move here. Send it every 30 s for as long as the move is
+    /// open, at most ten minutes while unanswered; the answer arrives as
+    /// [`AuthEvent::MoveReply`](crate::AuthEvent::MoveReply), and every
+    /// approved one carries the newest grant.
+    pub fn auth_build_move_request(
+        &self,
+        old_controller: DeviceUid,
+        unit: DeviceUid,
+    ) -> Result<AuthFrame, ControlError> {
+        let public = self.auth_public_key()?;
+        Ok(AuthFrame {
+            to: old_controller,
+            seq: 0,
+            payload: msg::move_request(old_controller, unit, &public),
+        })
+    }
+
+    /// Builds the MOVE_GRANT that passes `grant` on to its unit. In an
+    /// approved move this client sends no PAIR: it pairs the unit by
+    /// [`Remote::auth_build_pake`] with the code the installer read off the
+    /// old controller and the public key of the unit's JOIN, and sends this
+    /// right before every PAKE.
+    pub fn auth_build_move_grant(&self, grant: &MoveGrant) -> Result<AuthFrame, ControlError> {
+        self.auth_engine()?;
+        let unit = grant.unit();
+        Ok(AuthFrame {
+            to: unit,
+            seq: 0,
+            payload: msg::move_grant(unit, &grant.0),
+        })
+    }
+
+    /// A code for approving a move, drawn uniformly from 000000 to 999999 by
+    /// the OS entropy source. Show it to the installer on this controller
+    /// alone, and keep it for every grant of that move
+    /// ([`Remote::auth_build_move_approval`]).
+    pub fn auth_new_move_code(&self) -> PairingCode {
+        PairingCode::random()
+    }
+
+    /// Builds the MOVE_REPLY that approves `requester`'s request to move
+    /// `unit`, a keyed peer of this controller of the keys, to it. The grant
+    /// names `requester` and `requester_public`, the key the installer
+    /// approved by its fingerprint, and carries `code` locked under the pair
+    /// key with the unit, as [`Remote::auth_build_key`] takes `claimed`.
+    ///
+    /// `seq` comes from the key-management counter, as a KEY's does, and is
+    /// never also a KEY's: the unit takes key management only above it
+    /// afterwards. Answer the requester's repeated MOVE_REQUESTs with this
+    /// frame; after sending the unit a KEY, HANDOVER or SUCCESSION above
+    /// `seq`, build it again with a new seq and the same code.
+    #[allow(clippy::too_many_arguments)]
+    pub fn auth_build_move_approval(
+        &self,
+        unit: DeviceUid,
+        unit_public: &[u8; 32],
+        claimed: Option<&PairKey>,
+        requester: DeviceUid,
+        requester_public: &[u8; 32],
+        seq: u32,
+        code: &PairingCode,
+    ) -> Result<AuthFrame, ControlError> {
+        let pair_key = self.pair_key_with(unit, unit_public, claimed)?;
+        let fields = msg::GrantFields {
+            unit,
+            old_controller: self.shared.uid,
+            new_controller: requester,
+            new_controller_public: requester_public,
+            seq,
+        };
+        let grant = msg::grant(&fields, code.number(), &Self::nonce(), &pair_key);
+        Ok(AuthFrame {
+            to: requester,
+            seq,
+            payload: msg::move_reply(requester, true, &grant),
+        })
+    }
+
+    /// Builds the MOVE_REPLY that rejects `requester`'s request to move
+    /// `unit`.
+    pub fn auth_build_move_rejection(
+        &self,
+        requester: DeviceUid,
+        unit: DeviceUid,
+    ) -> Result<AuthFrame, ControlError> {
+        self.auth_engine()?;
+        Ok(AuthFrame {
+            to: requester,
+            seq: 0,
+            payload: msg::move_reply(requester, false, &msg::rejected_grant(unit)),
         })
     }
 

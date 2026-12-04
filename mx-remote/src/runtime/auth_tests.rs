@@ -1239,3 +1239,101 @@ fn an_unregistered_member_releases_its_keys() {
     );
     assert_eq!(join[0].len(), HEADER_LEN + 52);
 }
+
+/// The new controller asks the old one; the installer approves there; the
+/// grant reaches the new controller naming it, carrying the code the old
+/// controller shows locked for the unit alone, and goes on to the unit.
+#[test]
+fn a_move_is_approved_on_the_old_controller() {
+    let (ctrl, member, other, code) = moving();
+    let member_public = member.remote.auth_public_key().expect("auth");
+    let ctrl_public = ctrl.remote.auth_public_key().expect("auth");
+    ctrl.remote
+        .auth_set_key_controller(&KeyControllerState::new(
+            (1, [0xC0; 32]),
+            AuthMode::Signing,
+            vec![(ctrl.uid(), ctrl_public), (member.uid(), member_public)],
+        ))
+        .expect("auth");
+    ctrl.knows(&other);
+    other.knows(&ctrl);
+    ctrl.events.take();
+
+    let request = other
+        .remote
+        .auth_build_move_request(ctrl.uid(), member.uid())
+        .expect("auth");
+    let _ = other.remote.auth_send(&request);
+    ctrl.hear(&other);
+    let other_public = other.remote.auth_public_key().expect("auth");
+    assert_eq!(
+        ctrl.events.take(),
+        vec![AuthEvent::MoveRequest {
+            from: other.uid(),
+            unit: member.uid(),
+            public: other_public,
+        }]
+    );
+
+    let claimed = ctrl
+        .remote
+        .auth_claimed_pair_key(member.uid(), &member_public, &code)
+        .expect("pair key");
+    let move_code = ctrl.remote.auth_new_move_code();
+    let approval = ctrl
+        .remote
+        .auth_build_move_approval(
+            member.uid(),
+            &member_public,
+            Some(&claimed),
+            other.uid(),
+            &other_public,
+            5,
+            &move_code,
+        )
+        .expect("auth");
+    assert_eq!((approval.to, approval.seq), (other.uid(), 5));
+    let _ = ctrl.remote.auth_send(&approval);
+    other.hear(&ctrl);
+    let replies: Vec<_> = other
+        .events
+        .take()
+        .into_iter()
+        .filter(|e| !matches!(e, AuthEvent::Heard { .. }))
+        .collect();
+    let grant = match replies[..] {
+        [AuthEvent::MoveReply {
+            from,
+            unit,
+            grant: Some(ref grant),
+        }] if from == ctrl.uid() && unit == member.uid() => grant.clone(),
+        ref events => panic!("no approval: {events:?}"),
+    };
+    assert_eq!((grant.unit(), grant.seq()), (member.uid(), 5));
+    assert_eq!(
+        crate::auth::msg::grant_code(&grant.0, claimed.as_bytes()),
+        Some(move_code.number())
+    );
+
+    let forward = other.remote.auth_build_move_grant(&grant).expect("auth");
+    assert_eq!(forward.to, member.uid());
+    assert_eq!(forward.payload[20..], grant.0[..]);
+    let _ = other.remote.auth_send(&forward);
+    member.hear(&other);
+    assert!(member.tap.frames().is_empty(), "no PAKE responder here");
+
+    let rejection = ctrl
+        .remote
+        .auth_build_move_rejection(other.uid(), member.uid())
+        .expect("auth");
+    let _ = ctrl.remote.auth_send(&rejection);
+    other.hear(&ctrl);
+    assert_eq!(
+        other.events.take(),
+        vec![AuthEvent::MoveReply {
+            from: ctrl.uid(),
+            unit: member.uid(),
+            grant: None,
+        }]
+    );
+}

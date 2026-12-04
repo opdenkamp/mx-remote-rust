@@ -18,7 +18,7 @@
 //! nonce, then the 16-byte mac.
 
 use super::claim::PairFlags;
-use super::crypto::{lock, unlock, Key, Nonce24, Public, AEAD_MAC_LEN};
+use super::crypto::{grant_key, lock, unlock, Key, Nonce24, Public, AEAD_MAC_LEN};
 use crate::wire::{DeviceUid, HEADER_LEN, MAGIC, UID_LEN};
 
 /// The stamp every 0x5A frame carries, and the protocol version that announces
@@ -44,7 +44,13 @@ pub(crate) mod auth_op {
     pub(crate) const PAKE: u8 = 12;
     pub(crate) const PAKE_REPLY: u8 = 13;
     pub(crate) const CANCEL: u8 = 14;
+    pub(crate) const MOVE_REQUEST: u8 = 15;
+    pub(crate) const MOVE_REPLY: u8 = 16;
+    pub(crate) const MOVE_GRANT: u8 = 17;
 }
+
+/// Set in MOVE_REPLY's flags: the old controller approved the move.
+pub(crate) const MOVE_FLAG_APPROVED: u8 = 1;
 
 /// Set in KEY's flags: the key becomes current on receipt.
 pub(crate) const KEY_FLAG_ACTIVATE: u8 = 1;
@@ -68,6 +74,33 @@ const HANDOVER_LEN: usize = 120;
 const SUCCESSION_LEN: usize = 108;
 const PAKE_LEN: usize = 100;
 const PAKE_REPLY_LEN: usize = 116;
+const MOVE_REQUEST_LEN: usize = 68;
+/// MOVE_REPLY and MOVE_GRANT: the common part, then a grant.
+const MOVE_GRANT_LEN: usize = COMMON_LEN + GRANT_LEN;
+
+/// A move grant.
+///
+/// ```text
+/// 0 unit[16] | 16 old_controller[16] | 32 new_controller[16]
+/// 48 new_controller_public[32] | 80 u32 seq | 84 nonce[24] | 108 code[4]
+/// 112 mac[16]
+/// ```
+///
+/// The code is the u32 0..=999999 the new controller pairs by, locked under
+/// [`grant_key`] of the unit's pair key with the old controller, with
+/// `[0..84)` as associated data.
+pub(crate) const GRANT_LEN: usize = 128;
+const GRANT_SIGNED_LEN: usize = 84;
+const GRANT_NONCE_AT: usize = 84;
+const GRANT_CODE_AT: usize = 108;
+const GRANT_MAC_AT: usize = 112;
+
+/// The most a move grant's code is.
+#[cfg(test)]
+pub(crate) const GRANT_CODE_MAX: u32 = 999_999;
+
+/// A move grant as it goes on the wire.
+pub(crate) type Grant = [u8; GRANT_LEN];
 
 const KEY_NONCE_AT: usize = 64;
 const MEMBERS_NONCE_AT: usize = 32;
@@ -210,6 +243,29 @@ pub(crate) enum AuthMsg {
     Cancel {
         target: DeviceUid,
     },
+    /// ```text
+    /// 20 unit[16] | 36 requester_public[32]
+    /// ```
+    MoveRequest {
+        target: DeviceUid,
+        unit: DeviceUid,
+        public: Public,
+    },
+    /// ```text
+    /// 1 flags | 20 grant[128]
+    /// ```
+    MoveReply {
+        target: DeviceUid,
+        flags: u8,
+        grant: Box<Grant>,
+    },
+    /// ```text
+    /// 20 grant[128]
+    /// ```
+    MoveGrant {
+        target: DeviceUid,
+        grant: Box<Grant>,
+    },
 }
 
 impl AuthMsg {
@@ -346,6 +402,29 @@ impl AuthMsg {
                 exact(COMMON_LEN)?;
                 Self::Cancel { target }
             }
+            auth_op::MOVE_REQUEST => {
+                exact(MOVE_REQUEST_LEN)?;
+                Self::MoveRequest {
+                    target,
+                    unit: uid_at(p, 20),
+                    public: array(p, 36),
+                }
+            }
+            auth_op::MOVE_REPLY => {
+                exact(MOVE_GRANT_LEN)?;
+                Self::MoveReply {
+                    target,
+                    flags: p[1],
+                    grant: Box::new(array(p, COMMON_LEN)),
+                }
+            }
+            auth_op::MOVE_GRANT => {
+                exact(MOVE_GRANT_LEN)?;
+                Self::MoveGrant {
+                    target,
+                    grant: Box::new(array(p, COMMON_LEN)),
+                }
+            }
             _ => return None,
         })
     }
@@ -361,7 +440,10 @@ impl AuthMsg {
             | Self::ShowCode { target }
             | Self::Pake { target, .. }
             | Self::PakeReply { target, .. }
-            | Self::Cancel { target } => *target,
+            | Self::Cancel { target }
+            | Self::MoveRequest { target, .. }
+            | Self::MoveReply { target, .. }
+            | Self::MoveGrant { target, .. } => *target,
             Self::Join { .. } => DeviceUid::ZERO,
             Self::Key(k) => k.target,
             Self::Members(m) => m.target,
@@ -533,6 +615,95 @@ pub(crate) fn pake_reply(
     p.extend_from_slice(sid);
     p.extend_from_slice(tag);
     p
+}
+
+/// MOVE_REQUEST: the new controller asks the old one, `target`, to let
+/// `unit` move to it, whose key is `public`.
+pub(crate) fn move_request(target: DeviceUid, unit: DeviceUid, public: &Public) -> Vec<u8> {
+    let mut p = common(auth_op::MOVE_REQUEST, target, MOVE_REQUEST_LEN);
+    p.extend_from_slice(unit.as_bytes());
+    p.extend_from_slice(public);
+    p
+}
+
+/// MOVE_REPLY: the old controller's answer to the new one, `target`.
+pub(crate) fn move_reply(target: DeviceUid, approved: bool, grant: &Grant) -> Vec<u8> {
+    let mut p = common(auth_op::MOVE_REPLY, target, MOVE_GRANT_LEN);
+    p[1] = if approved { MOVE_FLAG_APPROVED } else { 0 };
+    p.extend_from_slice(grant);
+    p
+}
+
+/// MOVE_GRANT: the new controller passes the grant on to the unit, `target`.
+pub(crate) fn move_grant(target: DeviceUid, grant: &Grant) -> Vec<u8> {
+    let mut p = common(auth_op::MOVE_GRANT, target, MOVE_GRANT_LEN);
+    p.extend_from_slice(grant);
+    p
+}
+
+/// What a move grant names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct GrantFields<'a> {
+    pub(crate) unit: DeviceUid,
+    pub(crate) old_controller: DeviceUid,
+    pub(crate) new_controller: DeviceUid,
+    pub(crate) new_controller_public: &'a Public,
+    pub(crate) seq: u32,
+}
+
+/// Builds a move grant for `code`, locked under the old controller's pair
+/// key with the unit.
+pub(crate) fn grant(f: &GrantFields, code: u32, nonce: &Nonce24, pair_key: &Key) -> Grant {
+    let mut g = [0u8; GRANT_LEN];
+    g[0..16].copy_from_slice(f.unit.as_bytes());
+    g[16..32].copy_from_slice(f.old_controller.as_bytes());
+    g[32..48].copy_from_slice(f.new_controller.as_bytes());
+    g[48..80].copy_from_slice(f.new_controller_public);
+    g[80..84].copy_from_slice(&f.seq.to_le_bytes());
+    g[GRANT_NONCE_AT..GRANT_CODE_AT].copy_from_slice(nonce);
+    let mut code = code.to_le_bytes();
+    let (signed, _) = g.split_at(GRANT_SIGNED_LEN);
+    let mac = lock(&grant_key(pair_key), nonce, signed, &mut code);
+    g[GRANT_CODE_AT..GRANT_MAC_AT].copy_from_slice(&code);
+    g[GRANT_MAC_AT..].copy_from_slice(&mac);
+    g
+}
+
+/// A rejected move's grant: the unit, then zeros.
+pub(crate) fn rejected_grant(unit: DeviceUid) -> Grant {
+    let mut g = [0u8; GRANT_LEN];
+    g[0..16].copy_from_slice(unit.as_bytes());
+    g
+}
+
+/// The grant's fields, as anyone can read them.
+pub(crate) fn grant_fields(g: &Grant) -> GrantFields<'_> {
+    GrantFields {
+        unit: uid_at(g, 0),
+        old_controller: uid_at(g, 16),
+        new_controller: uid_at(g, 32),
+        new_controller_public: g[48..80].try_into().expect("32 bytes"),
+        seq: u32_at(g, 80),
+    }
+}
+
+/// The code a grant carries, as the unit reads it under its pair key with
+/// the old controller; `None` when the mac fails or the code is out of range.
+#[cfg(test)]
+pub(crate) fn grant_code(g: &Grant, pair_key: &Key) -> Option<u32> {
+    let nonce: Nonce24 = array(g, GRANT_NONCE_AT);
+    let mac: [u8; AEAD_MAC_LEN] = array(g, GRANT_MAC_AT);
+    let mut code: [u8; 4] = array(g, GRANT_CODE_AT);
+    if !unlock(
+        &grant_key(pair_key),
+        &nonce,
+        &g[..GRANT_SIGNED_LEN],
+        &mut code,
+        &mac,
+    ) {
+        return None;
+    }
+    Some(u32::from_le_bytes(code)).filter(|c| *c <= GRANT_CODE_MAX)
 }
 
 pub(crate) fn cancel(target: DeviceUid) -> Vec<u8> {

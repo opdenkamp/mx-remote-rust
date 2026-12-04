@@ -121,6 +121,40 @@ impl PairingCode {
     pub(crate) fn as_ascii(&self) -> &[u8; PAIRING_CODE_LEN] {
         &self.0
     }
+
+    /// The code for `n`, zero-padded to 6 digits; `None` above 999999.
+    pub(crate) fn from_number(n: u32) -> Option<Self> {
+        if n > 999_999 {
+            return None;
+        }
+        let mut digits = [0u8; PAIRING_CODE_LEN];
+        let mut rest = n;
+        for d in digits.iter_mut().rev() {
+            *d = b'0' + (rest % 10) as u8;
+            rest /= 10;
+        }
+        Some(Self(digits))
+    }
+
+    /// The code as a number, 0..=999999.
+    pub(crate) fn number(&self) -> u32 {
+        self.0.iter().fold(0, |n, d| n * 10 + u32::from(d - b'0'))
+    }
+
+    /// A code drawn uniformly from 000000..=999999 by the OS entropy source.
+    pub(crate) fn random() -> Self {
+        // The largest multiple of 10^6 a u32 holds: draws at or above it are
+        // redrawn, so every code is equally likely.
+        const LIMIT: u32 = u32::MAX - u32::MAX % 1_000_000;
+        loop {
+            let mut b = [0u8; 4];
+            super::engine::os_random(&mut b);
+            let n = u32::from_le_bytes(b);
+            if n < LIMIT {
+                return Self::from_number(n % 1_000_000).expect("below 10^6");
+            }
+        }
+    }
 }
 
 /// The code is a secret while it shows: its debug form hides it.
@@ -380,6 +414,21 @@ mod tests {
         assert_eq!(open.pairing(Some(code)), Pairing::Claimed(code));
         assert_eq!(old.pairing(None), Pairing::Unclaimed);
         assert_eq!(old.pairing(Some(code)), Pairing::Unclaimed);
+    }
+
+    #[test]
+    fn a_pairing_code_as_a_number() {
+        for (n, text) in [(0, "000000"), (42, "000042"), (999_999, "999999")] {
+            let code = PairingCode::from_number(n).expect("in range");
+            assert_eq!(code.to_string(), text);
+            assert_eq!(code.number(), n);
+            assert_eq!(text.parse::<PairingCode>(), Ok(code));
+        }
+        assert_eq!(PairingCode::from_number(1_000_000), None);
+        let drawn: std::collections::HashSet<_> =
+            (0..64).map(|_| PairingCode::random().number()).collect();
+        assert!(drawn.iter().all(|n| *n <= 999_999));
+        assert!(drawn.len() > 60, "{drawn:?}");
     }
 
     #[test]

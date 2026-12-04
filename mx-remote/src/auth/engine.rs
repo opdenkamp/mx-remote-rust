@@ -200,6 +200,56 @@ pub enum AuthEvent {
         /// The peer.
         peer: DeviceUid,
     },
+    /// Another controller asks this controller of the keys to let its keyed
+    /// peer `unit` move to it. A request carries no authority: anyone can
+    /// send one. The installer approves it
+    /// ([`Remote::auth_build_move_approval`](crate::Remote::auth_build_move_approval))
+    /// or rejects it
+    /// ([`Remote::auth_build_move_rejection`](crate::Remote::auth_build_move_rejection)).
+    MoveRequest {
+        /// The controller asking.
+        from: DeviceUid,
+        /// The unit it asks for.
+        unit: DeviceUid,
+        /// Its public key, which the grant names: the fingerprint the
+        /// installer approves.
+        public: [u8; 32],
+    },
+    /// The controller asked to let `unit` move
+    /// ([`Remote::auth_build_move_request`](crate::Remote::auth_build_move_request))
+    /// answered. Nothing authenticates it here: a forged approval gets no
+    /// further than a pairing that fails, and a forged rejection only stops
+    /// the move.
+    MoveReply {
+        /// The controller that answered.
+        from: DeviceUid,
+        /// The unit the answer is about.
+        unit: DeviceUid,
+        /// The grant when it approved, naming this client and its public key,
+        /// to pass on to the unit before every PAKE for it
+        /// ([`Remote::auth_build_move_grant`](crate::Remote::auth_build_move_grant));
+        /// `None` when it rejected.
+        grant: Option<MoveGrant>,
+    },
+}
+
+/// The old controller's approval of a unit's move, which only the unit can
+/// check: it carries the code the installer reads off the old controller,
+/// locked for the unit.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MoveGrant(pub(crate) Box<msg::Grant>);
+
+impl MoveGrant {
+    /// The unit it lets move.
+    pub fn unit(&self) -> DeviceUid {
+        msg::grant_fields(&self.0).unit
+    }
+
+    /// The old controller's key-management seq it carries: a later grant for
+    /// the same move carries a higher one.
+    pub fn seq(&self) -> u32 {
+        msg::grant_fields(&self.0).seq
+    }
 }
 
 /// A frame the engine wants sent: a 0x5A op, or a directed discover.
@@ -1456,12 +1506,53 @@ impl Engine {
                 };
                 self.take_pake_reply(sender, &reply, now);
             }
+            AuthMsg::MoveRequest { unit, public, .. }
+                if target == self.me && self.key_controller() && self.is_member(unit) =>
+            {
+                self.events.push(AuthEvent::MoveRequest {
+                    from: sender,
+                    unit,
+                    public,
+                });
+            }
+            AuthMsg::MoveReply { flags, grant, .. } if target == self.me => {
+                self.take_move_reply(sender, flags, grant);
+            }
             AuthMsg::KeyAck { .. }
             | AuthMsg::Response { .. }
+            | AuthMsg::MoveRequest { .. }
+            | AuthMsg::MoveReply { .. }
+            | AuthMsg::MoveGrant { .. }
             | AuthMsg::ShowCode { .. }
             | AuthMsg::Pake { .. }
             | AuthMsg::PakeReply { .. }
             | AuthMsg::Cancel { .. } => {}
+        }
+    }
+
+    /// A MOVE_REPLY to this client: an approval counts only when its grant
+    /// names the sender as the old controller and this client, with its
+    /// public key, as the new one.
+    fn take_move_reply(&mut self, sender: DeviceUid, flags: u8, grant: Box<msg::Grant>) {
+        let f = msg::grant_fields(&grant);
+        let unit = f.unit;
+        if flags & msg::MOVE_FLAG_APPROVED == 0 {
+            self.events.push(AuthEvent::MoveReply {
+                from: sender,
+                unit,
+                grant: None,
+            });
+            return;
+        }
+        let names_me = f.old_controller == sender
+            && f.new_controller == self.me
+            && self.public() == Some(f.new_controller_public);
+        if names_me {
+            self.events.push(AuthEvent::MoveReply {
+                from: sender,
+                unit,
+                grant: Some(MoveGrant(grant)),
+            });
         }
     }
 

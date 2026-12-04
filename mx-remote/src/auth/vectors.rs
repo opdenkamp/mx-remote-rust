@@ -696,3 +696,90 @@ fn join_show_code_and_the_flags_byte() {
         Some(AuthMsg::ShowCode { target: member() })
     );
 }
+
+/// MOVE_REQUEST, MOVE_REPLY, MOVE_GRANT and the grant they carry. No
+/// reference peer builds these yet, so they rest on the specification's
+/// layout alone.
+#[test]
+fn move_ops_and_the_grant() {
+    let new_public = [0x77; 32];
+    let new_controller = DeviceUid::from_array([0x60; 16]);
+
+    let request = msg::move_request(controller(), member(), &new_public);
+    assert_eq!(request.len(), 68);
+    assert_eq!(request[..4], [auth_op::MOVE_REQUEST, 0, 0, 0]);
+    assert_eq!(request[4..20], *controller().as_bytes());
+    assert_eq!(request[20..36], *member().as_bytes());
+    assert_eq!(request[36..], new_public);
+    assert_eq!(
+        AuthMsg::parse(&request),
+        Some(AuthMsg::MoveRequest {
+            target: controller(),
+            unit: member(),
+            public: new_public,
+        })
+    );
+
+    let fields = msg::GrantFields {
+        unit: member(),
+        old_controller: controller(),
+        new_controller,
+        new_controller_public: &new_public,
+        seq: 0x0102_0304,
+    };
+    let nonce: Nonce24 = run(0xA0);
+    let g = msg::grant(&fields, 123_456, &nonce, &pair_key());
+    assert_eq!(g[0..16], *member().as_bytes());
+    assert_eq!(g[16..32], *controller().as_bytes());
+    assert_eq!(g[32..48], *new_controller.as_bytes());
+    assert_eq!(g[48..80], new_public);
+    assert_eq!(g[80..84], [4, 3, 2, 1]);
+    assert_eq!(g[84..108], nonce);
+    assert_ne!(g[108..112], 123_456u32.to_le_bytes(), "the code is locked");
+    assert_eq!(msg::grant_fields(&g), fields);
+    assert_eq!(msg::grant_code(&g, &pair_key()), Some(123_456));
+    assert_eq!(msg::grant_code(&g, &[0x55; 32]), None, "another pair key");
+    for at in [0, 47, 80, 83, 84, 108, 127] {
+        let mut bad = g;
+        bad[at] ^= 1;
+        assert_eq!(msg::grant_code(&bad, &pair_key()), None, "byte {at}");
+    }
+    let too_big = msg::grant(&fields, msg::GRANT_CODE_MAX + 1, &nonce, &pair_key());
+    assert_eq!(msg::grant_code(&too_big, &pair_key()), None);
+
+    let reply = msg::move_reply(new_controller, true, &g);
+    assert_eq!(reply.len(), 148);
+    assert_eq!(reply[..4], [auth_op::MOVE_REPLY, 1, 0, 0]);
+    assert_eq!(reply[4..20], *new_controller.as_bytes());
+    assert_eq!(reply[20..], g);
+    assert_eq!(
+        AuthMsg::parse(&reply),
+        Some(AuthMsg::MoveReply {
+            target: new_controller,
+            flags: 1,
+            grant: Box::new(g),
+        })
+    );
+    let rejected = msg::move_reply(new_controller, false, &msg::rejected_grant(member()));
+    assert_eq!(rejected[1], 0);
+    assert_eq!(rejected[20..36], *member().as_bytes());
+    assert!(rejected[36..].iter().all(|b| *b == 0));
+
+    let forward = msg::move_grant(member(), &g);
+    assert_eq!(forward.len(), 148);
+    assert_eq!(forward[..4], [auth_op::MOVE_GRANT, 0, 0, 0]);
+    assert_eq!(forward[4..20], *member().as_bytes());
+    assert_eq!(forward[20..], g);
+    assert_eq!(
+        AuthMsg::parse(&forward),
+        Some(AuthMsg::MoveGrant {
+            target: member(),
+            grant: Box::new(g),
+        })
+    );
+
+    for bytes in [request, reply, forward] {
+        assert_eq!(AuthMsg::parse(&bytes[..bytes.len() - 1]), None);
+        assert_eq!(AuthMsg::parse(&[&bytes[..], &[0]].concat()), None);
+    }
+}
