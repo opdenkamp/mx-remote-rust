@@ -307,6 +307,9 @@ pub(crate) struct Engine {
     expect_pairing: Option<DeviceUid>,
     /// The controller whose PAIR this unit answered, while nothing is pinned.
     pair_asked_by: Option<DeviceUid>,
+    /// That controller is the mesh controller this unit follows or the one it
+    /// was told to pair with: only then does the no-code window apply.
+    pair_asked_by_mesh: bool,
     members_rx: Option<MembersBatch>,
     /// The controller a HANDOVER moved the pin away from, and its seq.
     handed_over_from: Option<(DeviceUid, u32)>,
@@ -433,6 +436,7 @@ impl Engine {
             started: now,
             expect_pairing: None,
             pair_asked_by: None,
+            pair_asked_by_mesh: false,
             members_rx: None,
             handed_over_from: None,
             last_verified: HashMap::new(),
@@ -1376,11 +1380,11 @@ impl Engine {
             AuthMsg::Pair { .. } => {
                 let asked = if self.rec.pin.is_none() {
                     let in_no_mesh = mesh_controller.is_zero() && sender != self.me;
-                    let asked = in_no_mesh
-                        || sender == mesh_controller
-                        || Some(sender) == self.expect_pairing;
+                    let by_mesh = sender == mesh_controller || Some(sender) == self.expect_pairing;
+                    let asked = in_no_mesh || by_mesh;
                     if asked {
                         self.pair_asked_by = Some(sender);
+                        self.pair_asked_by_mesh = by_mesh;
                     }
                     asked
                 } else {
@@ -1500,7 +1504,7 @@ impl Engine {
             }
             None if self.pair_asked_by == Some(sender) => {
                 let me = self.me;
-                let open = self.no_code_left(now).is_some();
+                let open = self.pair_asked_by_mesh && self.no_code_left(now).is_some();
                 let keys = self.key_pair();
                 match keys.member_pair_keys(sender, &k.controller_public, me) {
                     Some((claimed, _)) if !open => vec![claimed],

@@ -2377,3 +2377,44 @@ fn a_unit_in_no_mesh_answers_any_pair() {
         [(_, Some(AuthMsg::Pubkey { .. }), STRANGER)]
     ));
 }
+
+/// A controller a unit in no mesh answers only because it follows none
+/// pairs it with its claim code: its no-code window takes no stranger's KEY,
+/// but still the KEY of the controller it was told to pair with.
+#[test]
+fn a_unit_in_no_mesh_takes_a_strangers_key_only_with_its_code() {
+    let in_no_mesh = |m: &mut Member, data: &[u8]| {
+        if let Verdict::Pass {
+            frame, verified, ..
+        } = m.receive(data)
+        {
+            m.engine.on_auth(
+                &frame,
+                verified,
+                DeviceUid::ZERO,
+                JoinFrom::Ignored,
+                m.now,
+                &mut m.out,
+            );
+        }
+    };
+    let mut m = Member::new();
+    let code = m.code();
+    let public = m.public();
+    assert!(m.engine.allow_no_code(m.now));
+    in_no_mesh(&mut m, &auth(STRANGER, &msg::pair(ME)));
+    assert_eq!(m.sent().len(), 1, "a PUBKEY");
+    in_no_mesh(&mut m, &move_key(STRANGER, &public, None, 1));
+    assert_eq!((m.sent(), m.pinned_to()), (vec![], None), "unclaimed");
+    in_no_mesh(&mut m, &move_key(STRANGER, &public, Some(&code), 2));
+    assert_eq!(m.pinned_to(), Some(STRANGER));
+
+    let mut m = Member::new();
+    m.code();
+    let public = m.public();
+    m.engine.expect_pairing(Some(STRANGER));
+    assert!(m.engine.allow_no_code(m.now));
+    in_no_mesh(&mut m, &auth(STRANGER, &msg::pair(ME)));
+    in_no_mesh(&mut m, &move_key(STRANGER, &public, None, 1));
+    assert_eq!(m.pinned_to(), Some(STRANGER), "expected");
+}
