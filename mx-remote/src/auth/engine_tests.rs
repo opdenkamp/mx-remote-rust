@@ -2211,16 +2211,42 @@ fn unlocking_ends_a_pairing_lock() {
     assert_eq!(m.paired_by(NEW), Some(moving_flags()));
 }
 
-/// A verified KEY of its own controller clears the wrong codes counted.
+/// A KEY of its own controller leaves the wrong codes counted, so a rekey
+/// gives no fresh guesses.
 #[test]
-fn its_own_controllers_key_clears_the_count() {
+fn its_own_controllers_key_leaves_the_count() {
     let mut c = Controller::new();
     let mut m = Member::paired(&mut c, AuthMode::Signing);
-    m.paired_by(NEW);
-    m.auth(&move_key(NEW, &m.public(), None, 1));
-    assert_eq!(m.engine.record().pairing_attempts, 1);
-    let own = c.key(&m.public(), 1, &MESH_KEY, 1, KEY_FLAG_ACTIVATE);
+    for _ in 0..4 {
+        m.paired_by(NEW);
+        m.auth(&move_key(NEW, &m.public(), None, 1));
+    }
+    let own = c.key(&m.public(), 2, &MESH_KEY, 1, KEY_FLAG_ACTIVATE);
     m.auth(&own);
+    assert_eq!(m.sent().len(), 1, "taken");
+    assert_eq!(m.engine.record().pairing_attempts, 4);
+    for _ in 4..PAIRING_ATTEMPTS {
+        m.paired_by(NEW);
+        m.auth(&move_key(NEW, &m.public(), None, 1));
+    }
+    assert!(m.engine.record().pairing_locked);
+}
+
+/// Pinning its first controller clears the wrong codes counted.
+#[test]
+fn a_first_pin_clears_the_count() {
+    let mut rec = Member::new().engine.record().clone();
+    rec.pairing_attempts = PAIRING_ATTEMPTS - 1;
+    let store = Arc::new(MemStore(Mutex::new(Some(rec.encode()))));
+    let mut m = Member::new();
+    m.engine = Engine::new(store, ME, counting, m.now);
+    assert_eq!(m.engine.record().pairing_attempts, PAIRING_ATTEMPTS - 1);
+    m.auth(&auth(CTRL, &msg::pair(ME)));
+    m.sent();
+    let mut c = Controller::new();
+    c.code = m.engine.claim_code_held();
+    m.auth(&c.key(&m.public(), 1, &MESH_KEY, 1, KEY_FLAG_ACTIVATE));
+    assert_eq!(m.pinned_to(), Some(CTRL));
     assert_eq!(m.engine.record().pairing_attempts, 0);
 }
 
