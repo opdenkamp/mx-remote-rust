@@ -80,6 +80,9 @@ pub struct AuthJoin {
     pub flags: PairFlags,
     /// Its public key, which the PUBKEY that pairs it must carry.
     pub public: [u8; 32],
+    /// The controller whose keys it holds, with [`PairFlags::pinned`]: it is
+    /// moving from that controller's mesh.
+    pub other_mesh: Option<DeviceUid>,
     /// The fingerprint of `public`.
     pub fingerprint: String,
     /// When its last JOIN arrived.
@@ -205,7 +208,7 @@ impl Remote {
                 return Err(ControlError::InvalidRequest("already paired"));
             }
             let public = *e.key_pair().public();
-            msg::join(e.pair_flags(Instant::now()), &public)
+            msg::join(e.pair_flags(Instant::now()), &public, None)
         };
         self.shared.deliver_auth_events();
         self.shared.send_auth(&Addressee::Broadcast, &payload)?;
@@ -228,6 +231,7 @@ impl Remote {
                 uid,
                 flags: j.flags,
                 public: j.public,
+                other_mesh: j.other_mesh,
                 fingerprint: fingerprint(&j.public),
                 heard: j.heard,
             })

@@ -627,20 +627,66 @@ fn join_show_code_and_the_flags_byte() {
         screen: true,
         otp: true,
         upgrade: true,
+        pinned: false,
     };
-    let join = msg::join(flags, &public);
+    let join = msg::join(flags, &public, None);
     assert_eq!(join.len(), 52);
     assert_eq!(join[..4], [auth_op::JOIN, 0x1F, 0, 0]);
     assert_eq!(join[4..20], [0; 16]);
     assert_eq!(join[20..], public);
-    assert_eq!(AuthMsg::parse(&join), Some(AuthMsg::Join { flags, public }));
+    let plain = |flags| {
+        Some(AuthMsg::Join {
+            flags,
+            public,
+            other_mesh: None,
+        })
+    };
+    assert_eq!(AuthMsg::parse(&join), plain(flags));
     let mut targeted = join.clone();
     targeted[4] = 1;
     assert_eq!(AuthMsg::parse(&targeted), None, "a JOIN goes to every unit");
     assert_eq!(AuthMsg::parse(&join[..51]), None);
 
+    // A pinned JOIN names the controller whose keys the sender holds.
+    let pinned = msg::join(flags, &public, Some(controller()));
+    assert_eq!(pinned.len(), 68);
+    assert_eq!(pinned[..4], [auth_op::JOIN, 0x3F, 0, 0]);
+    assert_eq!(pinned[..52], [&join[..1], &[0x3F], &join[2..]].concat());
+    assert_eq!(pinned[52..], *controller().as_bytes());
+    assert_eq!(
+        AuthMsg::parse(&pinned),
+        Some(AuthMsg::Join {
+            flags: PairFlags {
+                pinned: true,
+                ..flags
+            },
+            public,
+            other_mesh: Some(controller()),
+        })
+    );
+    assert_eq!(
+        AuthMsg::parse(&pinned[..52]),
+        plain(flags),
+        "a plain JOIN with PINNED is taken unpinned"
+    );
+    let mut unpinned = pinned.clone();
+    unpinned[1] = 0x1F;
+    assert_eq!(AuthMsg::parse(&unpinned), None, "a uid needs PINNED");
+    assert_eq!(AuthMsg::parse(&pinned[..67]), None);
+    assert_eq!(AuthMsg::parse(&[&pinned[..], &[0]].concat()), None);
+
     let pubkey = msg::pubkey(controller(), PairFlags::from_wire(1), &public);
     assert_eq!(pubkey[..4], [auth_op::PUBKEY, 0x01, 0, 0]);
+    let pubkey = msg::pubkey(controller(), PairFlags::from_wire(0x3D), &public);
+    assert_eq!(pubkey[..4], [auth_op::PUBKEY, 0x3D, 0, 0]);
+    assert_eq!(
+        AuthMsg::parse(&pubkey),
+        Some(AuthMsg::Pubkey {
+            target: controller(),
+            flags: PairFlags::from_wire(0x3D),
+            public,
+        })
+    );
 
     let show = msg::show_code(member());
     assert_eq!(show.len(), 20);

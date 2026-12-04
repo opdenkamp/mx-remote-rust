@@ -896,12 +896,14 @@ fn a_mesh_controller_lists_join_requests() {
             AuthEvent::Join {
                 peer: member.uid(),
                 flags: joins[0].flags,
-                public
+                public,
+                other_mesh: None,
             },
             AuthEvent::JoinHeard {
                 peer: member.uid(),
                 flags: joins[0].flags,
-                public
+                public,
+                other_mesh: None,
             }
         ]
     );
@@ -922,6 +924,34 @@ fn a_mesh_controller_lists_join_requests() {
         ctrl.remote.auth_reject_join(uid_n(99)),
         Err(ControlError::InvalidRequest(_))
     ));
+}
+
+/// A pinned JOIN lists the unit with the controller whose keys it holds.
+#[test]
+fn a_pinned_join_names_the_other_mesh() {
+    let (ctrl, member, _) = admission();
+    ctrl.remote.set_mesh_controller(ctrl.uid());
+    let public = member.remote.auth_public_key().expect("auth");
+    let join = crate::auth::msg::join(crate::PairFlags::from_wire(0x0D), &public, Some(uid_n(42)));
+    let mut datagram = crate::auth::msg::plain_header(member.uid(), join.len()).to_vec();
+    datagram.extend_from_slice(&join);
+    ctrl.remote.shared.process_datagram(&datagram, FROM);
+
+    let joins = ctrl.remote.auth_joins();
+    assert_eq!(joins.len(), 1);
+    assert_eq!(joins[0].other_mesh, Some(uid_n(42)));
+    assert!(joins[0].flags.pinned);
+    let events = ctrl.events.take();
+    assert!(
+        matches!(
+            events[..],
+            [
+                AuthEvent::Join { other_mesh: Some(a), .. },
+                AuthEvent::JoinHeard { other_mesh: Some(b), .. },
+            ] if a == uid_n(42) && b == uid_n(42)
+        ),
+        "{events:?}"
+    );
 }
 
 /// A mesh controller hears a JOIN from its member but does not list it.

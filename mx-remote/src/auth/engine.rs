@@ -108,6 +108,9 @@ pub enum AuthEvent {
         flags: PairFlags,
         /// Its public key, which the PUBKEY that pairs it must carry.
         public: [u8; 32],
+        /// The controller whose keys it holds, with [`PairFlags::pinned`]:
+        /// it is moving from that controller's mesh.
+        other_mesh: Option<DeviceUid>,
     },
     /// This mesh controller heard a JOIN, from its member or any other unit,
     /// other than one whose request it rejected. Reported on every JOIN; a
@@ -120,6 +123,8 @@ pub enum AuthEvent {
         flags: PairFlags,
         /// The public key it carried.
         public: Public,
+        /// The controller whose keys it holds, with [`PairFlags::pinned`].
+        other_mesh: Option<DeviceUid>,
     },
     /// A HANDOVER named this client the controller of the keys: it is now
     /// pinned to itself. It continues the seq at `seq + 65536`, pairs with
@@ -229,6 +234,7 @@ impl core::fmt::Debug for PakeRun {
 pub(crate) struct Joining {
     pub(crate) flags: PairFlags,
     pub(crate) public: Public,
+    pub(crate) other_mesh: Option<DeviceUid>,
     pub(crate) heard: Instant,
     /// When the installer rejected it: its JOINs are ignored for an hour.
     pub(crate) rejected: Option<Instant>,
@@ -318,6 +324,14 @@ struct PakeReply {
     share: Public,
     sid: Sid,
     tag: PakeTag,
+}
+
+/// What one JOIN carried.
+#[derive(Clone, Copy)]
+struct Heard {
+    flags: PairFlags,
+    public: Public,
+    other_mesh: Option<DeviceUid>,
 }
 
 /// How a unit takes a JOIN, by its own role and the sender's.
@@ -558,6 +572,7 @@ impl Engine {
             screen: false,
             otp: false,
             upgrade: false,
+            pinned: false,
         }
     }
 
@@ -670,14 +685,7 @@ impl Engine {
         });
     }
 
-    fn hear_join(
-        &mut self,
-        sender: DeviceUid,
-        join_from: JoinFrom,
-        flags: PairFlags,
-        public: Public,
-        now: Instant,
-    ) {
+    fn hear_join(&mut self, sender: DeviceUid, join_from: JoinFrom, join: Heard, now: Instant) {
         if join_from == JoinFrom::Ignored || sender == self.me {
             return;
         }
@@ -685,16 +693,22 @@ impl Engine {
             return;
         }
         if join_from == JoinFrom::Stranger {
-            self.take_join(sender, flags, public, now);
+            self.take_join(sender, join, now);
         }
         self.events.push(AuthEvent::JoinHeard {
             peer: sender,
-            flags,
-            public,
+            flags: join.flags,
+            public: join.public,
+            other_mesh: join.other_mesh,
         });
     }
 
-    fn take_join(&mut self, sender: DeviceUid, flags: PairFlags, public: Public, now: Instant) {
+    fn take_join(&mut self, sender: DeviceUid, join: Heard, now: Instant) {
+        let Heard {
+            flags,
+            public,
+            other_mesh,
+        } = join;
         if sender == self.me || self.is_member(sender) {
             return;
         }
@@ -712,13 +726,15 @@ impl Engine {
                 self.joins.remove(&oldest);
             }
         }
-        let unchanged =
-            held.is_some_and(|j| j.listed_at(now) && j.public == public && j.flags == flags);
+        let unchanged = held.is_some_and(|j| {
+            j.listed_at(now) && j.public == public && j.flags == flags && j.other_mesh == other_mesh
+        });
         self.joins.insert(
             sender,
             Joining {
                 flags,
                 public,
+                other_mesh,
                 heard: now,
                 rejected: None,
             },
@@ -728,6 +744,7 @@ impl Engine {
                 peer: sender,
                 flags,
                 public,
+                other_mesh,
             });
         }
     }
@@ -1163,8 +1180,17 @@ impl Engine {
                     },
                 });
             }
-            AuthMsg::Join { flags, public } => {
-                self.hear_join(sender, join_from, flags, public, now);
+            AuthMsg::Join {
+                flags,
+                public,
+                other_mesh,
+            } => {
+                let join = Heard {
+                    flags,
+                    public,
+                    other_mesh,
+                };
+                self.hear_join(sender, join_from, join, now);
             }
             AuthMsg::PakeReply {
                 target,

@@ -58,6 +58,9 @@ const MEMBER_ENTRY_LEN: usize = UID_LEN + 32;
 const COMMON_LEN: usize = 20;
 const CHALLENGE_LEN: usize = 36;
 const PUBKEY_LEN: usize = 52;
+/// A JOIN with [`PairFlags::pinned`]: the plain one, then the uid of the
+/// controller whose keys the sender holds.
+const JOIN_PINNED_LEN: usize = 68;
 const KEY_LEN: usize = 136;
 const KEY_ACK_LEN: usize = 28;
 const MEMBERS_FIXED_LEN: usize = 72;
@@ -170,9 +173,14 @@ pub(crate) enum AuthMsg {
         target: DeviceUid,
     },
     Succession(LockedSuccession),
+    /// ```text
+    /// 20 public[32] | 52 other_mesh[16], with PINNED only
+    /// ```
     Join {
         flags: PairFlags,
         public: Public,
+        /// The controller whose keys the sender holds.
+        other_mesh: Option<DeviceUid>,
     },
     ShowCode {
         target: DeviceUid,
@@ -292,13 +300,22 @@ impl AuthMsg {
                 })
             }
             auth_op::JOIN => {
-                exact(PUBKEY_LEN)?;
                 if !target.is_zero() {
                     return None;
                 }
+                let mut flags = PairFlags::from_wire(p[1]);
+                let other_mesh = match p.len() {
+                    PUBKEY_LEN => {
+                        flags.pinned = false;
+                        None
+                    }
+                    JOIN_PINNED_LEN if flags.pinned => Some(DeviceUid::from_array(array(p, 52))),
+                    _ => return None,
+                };
                 Self::Join {
-                    flags: PairFlags::from_wire(p[1]),
+                    flags,
                     public: array(p, 20),
+                    other_mesh,
                 }
             }
             auth_op::SHOW_CODE => {
@@ -465,11 +482,24 @@ pub(crate) fn pubkey(target: DeviceUid, flags: PairFlags, public: &Public) -> Ve
     p
 }
 
-/// JOIN: sent to every unit, so its target is all zero.
-pub(crate) fn join(flags: PairFlags, public: &Public) -> Vec<u8> {
-    let mut p = common(auth_op::JOIN, DeviceUid::ZERO, PUBKEY_LEN);
+/// JOIN: sent to every unit, so its target is all zero. With `other_mesh`,
+/// the controller whose keys the sender holds, it is pinned.
+pub(crate) fn join(flags: PairFlags, public: &Public, other_mesh: Option<DeviceUid>) -> Vec<u8> {
+    let flags = PairFlags {
+        pinned: other_mesh.is_some(),
+        ..flags
+    };
+    let len = if flags.pinned {
+        JOIN_PINNED_LEN
+    } else {
+        PUBKEY_LEN
+    };
+    let mut p = common(auth_op::JOIN, DeviceUid::ZERO, len);
     p[1] = flags.to_wire();
     p.extend_from_slice(public);
+    if let Some(uid) = other_mesh {
+        p.extend_from_slice(uid.as_bytes());
+    }
     p
 }
 

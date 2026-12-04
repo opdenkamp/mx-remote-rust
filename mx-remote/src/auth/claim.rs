@@ -204,13 +204,16 @@ pub struct PairFlags {
     /// these flags.
     pub claim: bool,
     /// It also takes a KEY under the unclaimed pair key now: its no-code
-    /// window is open.
+    /// window is open. Firmware that moves units between meshes has no such
+    /// window and never sets it.
     pub open: bool,
-    /// It can show its claim code on an output, when sent SHOW_CODE.
+    /// It shows its codes on an output too.
     pub screen: bool,
-    /// It shows a pairing code instead, when sent SHOW_CODE, and pairs by
-    /// it through CPace ([`Remote::auth_build_pake`](crate::Remote::auth_build_pake)).
-    /// It still takes a KEY under the claimed pair key.
+    /// It shows a pairing code when sent SHOW_CODE, and pairs by it through
+    /// CPace ([`Remote::auth_build_pake`](crate::Remote::auth_build_pake)).
+    /// It still takes a KEY under the claimed pair key. Firmware that moves
+    /// units between meshes sets it on every unit; older firmware sets it
+    /// only with `screen`.
     pub otp: bool,
     /// It is answering a PAIR from the controller it was a member of before
     /// frame authentication. It takes one KEY under the unclaimed pair key
@@ -218,6 +221,9 @@ pub struct PairFlags {
     /// [`PairFlags::pairing`] ignores this flag: the controller that sent the
     /// PAIR chooses the unclaimed key itself.
     pub upgrade: bool,
+    /// It holds another mesh's keys: it takes a KEY only with a code,
+    /// whatever the other flags say.
+    pub pinned: bool,
 }
 
 const FLAG_CLAIM: u8 = 1;
@@ -225,6 +231,7 @@ const FLAG_OPEN: u8 = 2;
 const FLAG_SCREEN: u8 = 4;
 const FLAG_OTP: u8 = 8;
 const FLAG_UPGRADE: u8 = 0x10;
+const FLAG_PINNED: u8 = 0x20;
 
 impl PairFlags {
     pub(crate) fn from_wire(b: u8) -> Self {
@@ -234,6 +241,7 @@ impl PairFlags {
             screen: b & FLAG_SCREEN != 0,
             otp: b & FLAG_OTP != 0,
             upgrade: b & FLAG_UPGRADE != 0,
+            pinned: b & FLAG_PINNED != 0,
         }
     }
 
@@ -244,6 +252,7 @@ impl PairFlags {
             (self.screen, FLAG_SCREEN),
             (self.otp, FLAG_OTP),
             (self.upgrade, FLAG_UPGRADE),
+            (self.pinned, FLAG_PINNED),
         ]
         .into_iter()
         .filter(|(set, _)| *set)
@@ -251,10 +260,12 @@ impl PairFlags {
     }
 
     /// How the controller of the keys pairs a unit that sent these flags,
-    /// given the claim code the installer entered, if any.
+    /// given the claim code the installer entered, if any. A `pinned` unit
+    /// needs its code.
     pub fn pairing(self, code: Option<ClaimCode>) -> Pairing {
         match code {
-            Some(code) if self.claim => Pairing::Claimed(code),
+            Some(code) if self.claim || self.pinned => Pairing::Claimed(code),
+            None if self.pinned => Pairing::NeedsCode,
             None if self.claim && !self.open => Pairing::NeedsCode,
             _ => Pairing::Unclaimed,
         }
@@ -272,8 +283,8 @@ pub enum Pairing {
     /// its public key.
     Unclaimed,
     /// Not yet: the unit requires its claim code, or with
-    /// [`PairFlags::otp`] a pairing code, and none was entered. No KEY goes
-    /// out.
+    /// [`PairFlags::otp`] a pairing code, and none was entered. A
+    /// [`PairFlags::pinned`] unit always does. No KEY goes out.
     NeedsCode,
 }
 
@@ -331,7 +342,7 @@ mod tests {
 
     #[test]
     fn flags_round_trip_bit_by_bit() {
-        for b in 0..32u8 {
+        for b in 0..64u8 {
             assert_eq!(PairFlags::from_wire(b).to_wire(), b);
         }
         let f = PairFlags::from_wire(FLAG_OPEN);
@@ -369,5 +380,15 @@ mod tests {
         assert_eq!(open.pairing(Some(code)), Pairing::Claimed(code));
         assert_eq!(old.pairing(None), Pairing::Unclaimed);
         assert_eq!(old.pairing(Some(code)), Pairing::Unclaimed);
+    }
+
+    #[test]
+    fn a_pinned_unit_is_paired_only_with_its_code() {
+        let code = ClaimCode::from_bytes(CODE);
+        for b in [FLAG_PINNED, 0x3F] {
+            let pinned = PairFlags::from_wire(b);
+            assert_eq!(pinned.pairing(None), Pairing::NeedsCode, "{b:#x}");
+            assert_eq!(pinned.pairing(Some(code)), Pairing::Claimed(code), "{b:#x}");
+        }
     }
 }

@@ -1412,7 +1412,7 @@ fn pinning_closes_the_window() {
 }
 
 fn join(sender: DeviceUid, flags: PairFlags, public: &Public) -> Vec<u8> {
-    auth(sender, &msg::join(flags, public))
+    auth(sender, &msg::join(flags, public, None))
 }
 
 impl Member {
@@ -1463,11 +1463,13 @@ fn a_join_is_listed_for_two_minutes() {
                 peer: STRANGER,
                 flags,
                 public,
+                other_mesh: None,
             },
             AuthEvent::JoinHeard {
                 peer: STRANGER,
                 flags,
                 public,
+                other_mesh: None,
             },
         ]
     };
@@ -1480,7 +1482,8 @@ fn a_join_is_listed_for_two_minutes() {
         vec![AuthEvent::JoinHeard {
             peer: STRANGER,
             flags: claim_only(),
-            public
+            public,
+            other_mesh: None,
         }],
         "a repeat is heard, not a new request"
     );
@@ -1517,7 +1520,8 @@ fn a_join_from_a_keyed_peer_is_heard_not_listed() {
         vec![AuthEvent::JoinHeard {
             peer: OTHER,
             flags: claim_only(),
-            public: [0x77; 32]
+            public: [0x77; 32],
+            other_mesh: None,
         }]
     );
 
@@ -1530,6 +1534,42 @@ fn a_join_from_a_keyed_peer_is_heard_not_listed() {
     assert_eq!(m.joins(), vec![]);
 }
 
+/// A pinned JOIN is listed and reported with the controller whose keys the
+/// unit holds; another controller there is a changed request.
+#[test]
+fn a_pinned_join_names_the_other_mesh() {
+    let mut m = Member::new();
+    let public = [0x77; 32];
+    let pinned = PairFlags::from_wire(0x2D);
+    let pinned_join = |other| auth(STRANGER, &msg::join(pinned, &public, Some(other)));
+    m.auth_as_mesh_controller(&pinned_join(OTHER));
+    let mut listed = m.engine.joins(m.now);
+    assert_eq!(listed.len(), 1);
+    let (_, j) = listed.remove(0);
+    assert_eq!((j.flags, j.other_mesh), (pinned, Some(OTHER)));
+    let events = |other| {
+        vec![
+            AuthEvent::Join {
+                peer: STRANGER,
+                flags: pinned,
+                public,
+                other_mesh: Some(other),
+            },
+            AuthEvent::JoinHeard {
+                peer: STRANGER,
+                flags: pinned,
+                public,
+                other_mesh: Some(other),
+            },
+        ]
+    };
+    assert_eq!(m.engine.take_events(), events(OTHER));
+    m.auth_as_mesh_controller(&pinned_join(OTHER));
+    assert_eq!(m.engine.take_events().len(), 1, "heard, not changed");
+    m.auth_as_mesh_controller(&pinned_join(CTRL));
+    assert_eq!(m.engine.take_events(), events(CTRL));
+}
+
 /// A mesh member's JOIN is heard every time it is sent, and never listed.
 #[test]
 fn a_join_from_a_mesh_member_is_heard_every_time() {
@@ -1539,6 +1579,7 @@ fn a_join_from_a_mesh_member_is_heard_every_time() {
         peer: STRANGER,
         flags,
         public: [0x77; 32],
+        other_mesh: None,
     }];
     m.auth_joining(&join(STRANGER, flags, &[0x77; 32]), JoinFrom::Member);
     assert_eq!(m.engine.take_events(), heard);
