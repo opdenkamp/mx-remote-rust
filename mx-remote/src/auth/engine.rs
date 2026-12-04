@@ -1540,8 +1540,9 @@ impl Engine {
     }
 
     /// Takes a KEY. While nothing is pinned, the KEY must be locked under the
-    /// claimed pair key. A pinned unit takes its controller's under the pinned pair
-    /// key, and one of a controller it moves to under the claimed pair key.
+    /// claimed pair key. A pinned unit takes its controller's under the
+    /// pinned pair key, and one of a controller it moves to under the claimed
+    /// pair key.
     fn take_key(
         &mut self,
         sender: DeviceUid,

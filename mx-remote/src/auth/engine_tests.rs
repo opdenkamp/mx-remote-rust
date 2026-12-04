@@ -1346,7 +1346,8 @@ fn a_key_under_a_wrong_code_is_refused() {
     assert_eq!(m.sent(), vec![]);
 }
 
-/// Pinning keeps the code, to move. Forgetting the record makes a new key pair, and a new code.
+/// Pinning keeps the code, to move. Forgetting the record makes a new key
+/// pair, and a new code.
 #[test]
 fn a_pinned_unit_keeps_its_code() {
     let mut c = Controller::new();
