@@ -64,9 +64,6 @@ pub struct AuthStatus {
     /// This client's claim code, while it has a key pair and is not the
     /// controller of the keys ([`Remote::auth_claim_code`]).
     pub claim_code: Option<ClaimCode>,
-    /// What is left of the no-code window ([`Remote::auth_allow_no_code`]),
-    /// `None` while it is closed.
-    pub no_code_left: Option<Duration>,
     /// What is left of the lock on pairing with another controller
     /// ([`Remote::auth_unlock_pairing`]), `None` while pairing is open.
     pub pairing_lock_left: Option<Duration>,
@@ -174,7 +171,6 @@ impl Remote {
                 .collect(),
             verified_frames: e.verified_frames(),
             claim_code: e.claim_code_held(),
-            no_code_left: e.no_code_left(Instant::now()),
             pairing_lock_left: e.pairing_lock_left(Instant::now()),
         })
     }
@@ -188,18 +184,6 @@ impl Remote {
         let code = lock(auth).claim_code();
         self.shared.deliver_auth_events();
         Ok(code)
-    }
-
-    /// Opens the no-code window: for ten minutes, or until this client pins
-    /// a controller, it also takes a KEY under the unclaimed pair key, and
-    /// its PUBKEY and JOIN say so. Only the fingerprint then vouches for the
-    /// key it pairs under.
-    pub fn auth_allow_no_code(&self) -> Result<(), ControlError> {
-        if lock(self.auth_engine()?).allow_no_code(Instant::now()) {
-            Ok(())
-        } else {
-            Err(ControlError::InvalidRequest("already paired"))
-        }
     }
 
     /// Sends a JOIN to every unit: this client asks a mesh controller to

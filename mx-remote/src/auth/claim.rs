@@ -238,8 +238,8 @@ pub struct PairFlags {
     /// these flags.
     pub claim: bool,
     /// It also takes a KEY under the unclaimed pair key now: its no-code
-    /// window is open. Firmware that moves units between meshes has no such
-    /// window and never sets it.
+    /// window is open. Only firmware from before moving units between meshes
+    /// has such a window; later firmware and this crate never set it.
     pub open: bool,
     /// It shows its codes on an output too.
     pub screen: bool,

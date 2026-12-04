@@ -831,40 +831,9 @@ fn a_member_pairs_with_its_claim_code() {
     assert_eq!(status.controller.map(|c| c.uid), Some(successor.uid()));
     assert!(status.claim_code.is_some(), "kept, to move");
     assert!(matches!(
-        member.remote.auth_allow_no_code(),
-        Err(ControlError::InvalidRequest(_))
-    ));
-    assert!(matches!(
         member.remote.auth_send_join(),
         Err(ControlError::InvalidRequest(_))
     ));
-}
-
-/// Inside the member's no-code window, the controller pairs it without the
-/// code, under the unclaimed key.
-#[test]
-fn a_member_in_its_no_code_window_pairs_without_its_code() {
-    let (ctrl, member, mesh_key) = admission();
-    member.remote.auth_allow_no_code().expect("unpinned");
-    let left = member.remote.auth_status().and_then(|s| s.no_code_left);
-    assert!(
-        left.is_some_and(|l| l > Duration::from_secs(590)),
-        "{left:?}"
-    );
-    let (flags, public) = pubkey(&ctrl, &member);
-    assert!(flags.claim && flags.open);
-    assert_eq!(flags.pairing(None), crate::Pairing::Unclaimed);
-    assert!(keyed(
-        &ctrl,
-        &member,
-        &public,
-        &mesh_key,
-        flags.pairing(None)
-    ));
-    assert_eq!(
-        member.remote.auth_status().and_then(|s| s.no_code_left),
-        None
-    );
 }
 
 /// A unit sends JOIN; the mesh controller lists it until rejected, and sends

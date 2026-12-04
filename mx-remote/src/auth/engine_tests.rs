@@ -14,9 +14,9 @@ use super::cpace;
 use super::crypto::{pake_tag, EpochKeys, Key, KeyPair, Public};
 use super::engine::{
     pake_ci, AuthEvent, Engine, JoinFrom, MoveGrant, Outbound, Verdict, CONTROLLER_SILENT,
-    JOINS_MAX, JOIN_LISTED, JOIN_REJECTED, MOVE_LIFE, NO_CODE_WINDOW, PAIRING_ATTEMPTS,
-    PAIRING_LOCK, PAKE_RUNS_MAX, PAKE_RUN_LIFE, PINNED_JOIN_AFTER_REGISTER, PRESENCE_AFTER,
-    RELEASE_WITHIN, SUCCESSION_AFTER,
+    JOINS_MAX, JOIN_LISTED, JOIN_REJECTED, MOVE_LIFE, PAIRING_ATTEMPTS, PAIRING_LOCK,
+    PAKE_RUNS_MAX, PAKE_RUN_LIFE, PINNED_JOIN_AFTER_REGISTER, PRESENCE_AFTER, RELEASE_WITHIN,
+    SUCCESSION_AFTER,
 };
 use super::frame::{sign, Signed};
 use super::msg::{self, auth_op, AuthMsg, KeyFields, KEY_FLAG_ACTIVATE};
@@ -1313,45 +1313,18 @@ fn pubkey_flags(m: &mut Member) -> PairFlags {
     }
 }
 
-/// An unpinned unit takes a KEY under the claimed pair key, and under the
-/// unclaimed one only inside its no-code window, which its PUBKEY announces.
+/// An unpinned unit takes a KEY under the claimed pair key only, and its
+/// PUBKEY never offers the unclaimed one.
 #[test]
-fn the_unclaimed_key_is_taken_only_inside_the_no_code_window() {
+fn an_unpinned_unit_takes_only_the_claimed_key() {
     let mut c = Controller::new();
     let mut m = Member::new();
     assert_eq!(pubkey_flags(&mut m), claim_only());
     let public = m.public();
-    let unclaimed = c.key(&public, 1, &MESH_KEY, 1, KEY_FLAG_ACTIVATE);
-    m.auth(&unclaimed);
+    m.auth(&c.key(&public, 1, &MESH_KEY, 1, KEY_FLAG_ACTIVATE));
     assert!(m.engine.record().pin.is_none());
     assert_eq!(m.sent(), vec![]);
 
-    assert!(m.engine.allow_no_code(m.now));
-    assert_eq!(pubkey_flags(&mut m), claim_open());
-    m.later(NO_CODE_WINDOW);
-    assert_eq!(pubkey_flags(&mut m), claim_only(), "the window closes");
-    m.auth(&unclaimed);
-    assert!(m.engine.record().pin.is_none());
-
-    assert!(m.engine.allow_no_code(m.now));
-    m.later(NO_CODE_WINDOW - Duration::from_secs(1));
-    m.auth(&unclaimed);
-    assert_eq!(m.engine.record().pin.map(|p| p.uid), Some(CTRL));
-    assert_eq!(
-        m.engine.record().pin.map(|p| p.pair_key),
-        Some(c.pair_key(&public)),
-        "pinned under the unclaimed key it took"
-    );
-}
-
-/// The claimed key is taken with the window open as well as closed.
-#[test]
-fn the_claimed_key_is_taken_with_the_window_open() {
-    let mut c = Controller::new();
-    let mut m = Member::new();
-    assert!(m.engine.allow_no_code(m.now));
-    pubkey_flags(&mut m);
-    let public = m.public();
     c.code = m.engine.claim_code_held();
     m.auth(&c.key(&public, 1, &MESH_KEY, 1, KEY_FLAG_ACTIVATE));
     assert_eq!(
@@ -1373,10 +1346,9 @@ fn a_key_under_a_wrong_code_is_refused() {
     assert_eq!(m.sent(), vec![]);
 }
 
-/// Pinning closes the window and hides the code; neither comes back while
-/// pinned. Forgetting the record makes a new key pair, and a new code.
+/// Pinning keeps the code, to move. Forgetting the record makes a new key pair, and a new code.
 #[test]
-fn a_pinned_unit_keeps_its_code_but_has_no_window() {
+fn a_pinned_unit_keeps_its_code() {
     let mut c = Controller::new();
     let mut fresh = Member::new();
     assert_eq!(fresh.engine.claim_code_held(), None, "no key pair yet");
@@ -1388,8 +1360,6 @@ fn a_pinned_unit_keeps_its_code_but_has_no_window() {
     assert!(c.code.is_some());
     assert_eq!(m.engine.claim_code(), c.code, "kept, to move");
     assert_eq!(m.engine.claim_code_held(), c.code);
-    assert!(!m.engine.allow_no_code(m.now));
-    assert_eq!(m.engine.no_code_left(m.now), None);
 
     let mut rec = m.engine.record().clone();
     let pin = rec.pin.as_mut().expect("pinned");
@@ -1402,23 +1372,6 @@ fn a_pinned_unit_keeps_its_code_but_has_no_window() {
     m.engine.forget();
     let after = m.engine.claim_code();
     assert!(after.is_some() && after != before);
-}
-
-/// The window closes once the unit pins, even with time left.
-#[test]
-fn pinning_closes_the_window() {
-    let mut c = Controller::new();
-    let mut m = Member::new();
-    assert!(m.engine.allow_no_code(m.now));
-    assert_eq!(m.engine.no_code_left(m.now), Some(NO_CODE_WINDOW));
-    pubkey_flags(&mut m);
-    let public = m.public();
-    m.auth(&c.key(&public, 1, &MESH_KEY, 1, KEY_FLAG_ACTIVATE));
-    assert!(m.engine.record().pin.is_some());
-    assert_eq!(m.engine.no_code_left(m.now), None);
-    assert!(!m.engine.pair_flags(m.now).open);
-    m.engine.forget();
-    assert_eq!(m.engine.no_code_left(m.now), None, "nor reopens unpinned");
 }
 
 fn join(sender: DeviceUid, flags: PairFlags, public: &Public) -> Vec<u8> {
@@ -1948,7 +1901,7 @@ fn a_unit_ignores_pake_and_cancel() {
     m.auth(&auth(CTRL, &msg::cancel(ME)));
     assert_eq!(m.sent(), vec![]);
     assert_eq!(m.engine.take_events(), vec![]);
-    assert!(!m.engine.pair_flags(m.now).otp);
+    assert!(!m.engine.pair_flags().otp);
 }
 
 // ---- moving to another mesh ----------------------------------------------
@@ -2382,8 +2335,7 @@ fn a_unit_in_no_mesh_answers_any_pair() {
 }
 
 /// A controller a unit in no mesh answers only because it follows none
-/// pairs it with its claim code: its no-code window takes no stranger's KEY,
-/// but still the KEY of the controller it was told to pair with.
+/// pairs it with its claim code.
 #[test]
 fn a_unit_in_no_mesh_takes_a_strangers_key_only_with_its_code() {
     let in_no_mesh = |m: &mut Member, data: &[u8]| {
@@ -2404,22 +2356,12 @@ fn a_unit_in_no_mesh_takes_a_strangers_key_only_with_its_code() {
     let mut m = Member::new();
     let code = m.code();
     let public = m.public();
-    assert!(m.engine.allow_no_code(m.now));
     in_no_mesh(&mut m, &auth(STRANGER, &msg::pair(ME)));
     assert_eq!(m.sent().len(), 1, "a PUBKEY");
     in_no_mesh(&mut m, &move_key(STRANGER, &public, None, 1));
     assert_eq!((m.sent(), m.pinned_to()), (vec![], None), "unclaimed");
     in_no_mesh(&mut m, &move_key(STRANGER, &public, Some(&code), 2));
     assert_eq!(m.pinned_to(), Some(STRANGER));
-
-    let mut m = Member::new();
-    m.code();
-    let public = m.public();
-    m.engine.expect_pairing(Some(STRANGER));
-    assert!(m.engine.allow_no_code(m.now));
-    in_no_mesh(&mut m, &auth(STRANGER, &msg::pair(ME)));
-    in_no_mesh(&mut m, &move_key(STRANGER, &public, None, 1));
-    assert_eq!(m.pinned_to(), Some(STRANGER), "expected");
 }
 
 // ---- moving by approval ---------------------------------------------------

@@ -39,9 +39,6 @@ const STALE_EPOCH_EVERY: Duration = Duration::from_secs(60);
 
 const HOUR: Duration = Duration::from_secs(3600);
 
-/// How long a unit may allow a pairing without its claim code.
-pub(crate) const NO_CODE_WINDOW: Duration = Duration::from_secs(600);
-
 /// The join requests a mesh controller holds.
 pub(crate) const JOINS_MAX: usize = 16;
 
@@ -360,9 +357,6 @@ pub(crate) struct Engine {
     expect_pairing: Option<DeviceUid>,
     /// The controller whose PAIR this unit answered, while nothing is pinned.
     pair_asked_by: Option<DeviceUid>,
-    /// That controller is the mesh controller this unit follows or the one it
-    /// was told to pair with: only then does the no-code window apply.
-    pair_asked_by_mesh: bool,
     members_rx: Option<MembersBatch>,
     /// The controller a HANDOVER moved the pin away from, and its seq.
     handed_over_from: Option<(DeviceUid, u32)>,
@@ -375,8 +369,6 @@ pub(crate) struct Engine {
     /// Driver uids whose relayed frames this unit signs, and whose
     /// challenges it answers.
     signs_for: std::collections::HashSet<DeviceUid>,
-    /// Until when this unit also takes a KEY under the unclaimed pair key.
-    no_code_until: Option<Instant>,
     /// The controllers this pinned unit is moving to.
     moving: Vec<MoveSlot>,
     /// Until when pairing with another controller is locked.
@@ -489,7 +481,6 @@ impl Engine {
             started: now,
             expect_pairing: None,
             pair_asked_by: None,
-            pair_asked_by_mesh: false,
             members_rx: None,
             handed_over_from: None,
             last_verified: HashMap::new(),
@@ -499,7 +490,6 @@ impl Engine {
             events: Vec::new(),
             verified_frames: 0,
             signs_for: std::collections::HashSet::new(),
-            no_code_until: None,
             joins: HashMap::new(),
             pake_runs: HashMap::new(),
             moving: Vec::new(),
@@ -626,7 +616,6 @@ impl Engine {
         self.pair_asked_by = None;
         self.members_rx = None;
         self.handed_over_from = None;
-        self.no_code_until = None;
         self.pake_runs.clear();
         self.moving.clear();
         self.locked_until = None;
@@ -806,7 +795,7 @@ impl Engine {
     /// silent for ten minutes. `None` when none is due.
     pub(crate) fn join(&mut self, now: Instant) -> Option<Vec<u8>> {
         let public = *self.key_pair().public();
-        let flags = self.pair_flags(now);
+        let flags = self.pair_flags();
         let Some(pin) = self.rec.pin else {
             return Some(msg::join(flags, &public, None));
         };
@@ -819,29 +808,11 @@ impl Engine {
         (asked || self.controller_silent(now)).then(|| msg::join(flags, &public, Some(pin.uid)))
     }
 
-    /// Opens the no-code window: for ten minutes, or until this unit pins a
-    /// controller, it also takes a KEY under the unclaimed pair key. `false`
-    /// on a unit that has pinned one.
-    pub(crate) fn allow_no_code(&mut self, now: Instant) -> bool {
-        if self.rec.pin.is_some() {
-            return false;
-        }
-        self.no_code_until = Some(now + NO_CODE_WINDOW);
-        true
-    }
-
-    /// What is left of the no-code window, `None` while it is closed.
-    pub(crate) fn no_code_left(&self, now: Instant) -> Option<Duration> {
-        let until = self.no_code_until.filter(|_| self.rec.pin.is_none())?;
-        let left = until.saturating_duration_since(now);
-        (!left.is_zero()).then_some(left)
-    }
-
     /// The flags this unit's PUBKEY and JOIN carry.
-    pub(crate) fn pair_flags(&self, now: Instant) -> PairFlags {
+    pub(crate) fn pair_flags(&self) -> PairFlags {
         PairFlags {
             claim: true,
-            open: self.no_code_left(now).is_some(),
+            open: false,
             screen: false,
             otp: false,
             upgrade: false,
@@ -1433,11 +1404,11 @@ impl Engine {
             AuthMsg::Pair { .. } => {
                 let asked = if self.rec.pin.is_none() {
                     let in_no_mesh = mesh_controller.is_zero() && sender != self.me;
-                    let by_mesh = sender == mesh_controller || Some(sender) == self.expect_pairing;
-                    let asked = in_no_mesh || by_mesh;
+                    let asked = in_no_mesh
+                        || sender == mesh_controller
+                        || Some(sender) == self.expect_pairing;
                     if asked {
                         self.pair_asked_by = Some(sender);
-                        self.pair_asked_by_mesh = by_mesh;
                     }
                     asked
                 } else {
@@ -1452,7 +1423,7 @@ impl Engine {
                     out.push(Outbound {
                         from: None,
                         opcode: AUTH_OPCODE,
-                        payload: msg::pubkey(sender, self.pair_flags(now), &public),
+                        payload: msg::pubkey(sender, self.pair_flags(), &public),
                         to: sender,
                     });
                 }
@@ -1569,8 +1540,7 @@ impl Engine {
     }
 
     /// Takes a KEY. While nothing is pinned, the KEY must be locked under the
-    /// claimed pair key, or under the unclaimed one inside the no-code
-    /// window. A pinned unit takes its controller's under the pinned pair
+    /// claimed pair key. A pinned unit takes its controller's under the pinned pair
     /// key, and one of a controller it moves to under the claimed pair key.
     fn take_key(
         &mut self,
@@ -1598,11 +1568,9 @@ impl Engine {
             }
             None if self.pair_asked_by == Some(sender) => {
                 let me = self.me;
-                let open = self.pair_asked_by_mesh && self.no_code_left(now).is_some();
                 let keys = self.key_pair();
                 match keys.member_pair_keys(sender, &k.controller_public, me) {
-                    Some((claimed, _)) if !open => vec![claimed],
-                    Some((claimed, unclaimed)) => vec![claimed, unclaimed],
+                    Some((claimed, _)) => vec![claimed],
                     None => return,
                 }
             }
