@@ -202,7 +202,9 @@ pub enum AuthEvent {
     },
     /// Another controller asks this controller of the keys to let its keyed
     /// peer `unit` move to it. A request carries no authority: anyone can
-    /// send one. The installer approves it
+    /// send one. The member list does not say which keyed peers are
+    /// management applications: leave those out before listing a request.
+    /// The installer approves it
     /// ([`Remote::auth_build_move_approval`](crate::Remote::auth_build_move_approval))
     /// or rejects it
     /// ([`Remote::auth_build_move_rejection`](crate::Remote::auth_build_move_rejection)).
@@ -219,7 +221,8 @@ pub enum AuthEvent {
     /// ([`Remote::auth_build_move_request`](crate::Remote::auth_build_move_request))
     /// answered. Nothing authenticates it here: a forged approval gets no
     /// further than a pairing that fails, and a forged rejection only stops
-    /// the move.
+    /// the move. Act on it only for a move this client started, from the
+    /// controller it asked.
     MoveReply {
         /// The controller that answered.
         from: DeviceUid,

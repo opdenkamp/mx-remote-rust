@@ -803,13 +803,17 @@ impl Remote {
     /// `unit`, a keyed peer of this controller of the keys, to it. The grant
     /// names `requester` and `requester_public`, the key the installer
     /// approved by its fingerprint, and carries `code` locked under the pair
-    /// key with the unit, as [`Remote::auth_build_key`] takes `claimed`.
+    /// key the unit holds with this controller: `claimed` as for
+    /// [`Remote::auth_build_key`], which for a unit paired by a code is the
+    /// key [`AuthEvent::PakeAgreed`](crate::AuthEvent::PakeAgreed) gave. A
+    /// grant under any other key is one the unit drops.
     ///
     /// `seq` comes from the key-management counter, as a KEY's does, and is
     /// never also a KEY's: the unit takes key management only above it
-    /// afterwards. Answer the requester's repeated MOVE_REQUESTs with this
-    /// frame; after sending the unit a KEY, HANDOVER or SUCCESSION above
-    /// `seq`, build it again with a new seq and the same code.
+    /// afterwards. Every build draws a new nonce, so answer the requester's
+    /// repeated MOVE_REQUESTs by sending the frame already built, byte for
+    /// byte. Build it again, with a new seq and the same code, only after
+    /// sending the unit a KEY, HANDOVER or SUCCESSION above `seq`.
     #[allow(clippy::too_many_arguments)]
     pub fn auth_build_move_approval(
         &self,
