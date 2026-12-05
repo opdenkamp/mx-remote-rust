@@ -120,12 +120,17 @@ impl Unit {
 
     /// Knows `other` from a hello announcing the version that pairs.
     fn knows(&self, other: &Unit) {
+        self.knows_with(other, 0);
+    }
+
+    /// [`Unit::knows`], from a hello reporting the status bits `features`.
+    fn knows_with(&self, other: &Unit, features: u32) {
         let mut payload = Vec::new();
         payload.extend_from_slice(&AUTH_PROTOCOL.to_le_bytes());
         fixed_str(&mut payload, "Unit", 16);
         fixed_str(&mut payload, "P9SN12345678", 16);
         fixed_str(&mut payload, "1.0", 16);
-        payload.extend_from_slice(&0u32.to_le_bytes());
+        payload.extend_from_slice(&features.to_le_bytes());
         let mut f = b"P8".to_vec();
         f.extend_from_slice(&1u16.to_le_bytes());
         f.extend_from_slice(other.uid().as_bytes());
@@ -699,6 +704,71 @@ fn admission() -> (Unit, Unit, [u8; 32]) {
         .expect("auth");
     ctrl.events.take();
     (ctrl, member, mesh_key)
+}
+
+/// A KEY heard on both endpoints reaches the member's engine once: the
+/// copy is dropped before it is handled, so it is acked once.
+#[test]
+fn a_key_heard_on_both_endpoints_is_acked_once() {
+    let (ctrl, member, mesh_key) = admission();
+    let code = member
+        .remote
+        .auth_claim_code()
+        .expect("auth")
+        .expect("code");
+    let (_, public) = pubkey(&ctrl, &member);
+    let claimed = ctrl
+        .remote
+        .auth_claimed_pair_key(member.uid(), &public, &code)
+        .expect("pair key");
+    let key = ctrl
+        .remote
+        .auth_build_key(
+            member.uid(),
+            &public,
+            Some(&claimed),
+            1,
+            &mesh_key,
+            AuthMode::Signing,
+            true,
+            1,
+        )
+        .expect("key");
+    let _ = ctrl.remote.auth_send(&key);
+    let frames = ctrl.tap.frames();
+    ctrl.tap.clear();
+    for path in [crate::wire::Path::Multicast, crate::wire::Path::Broadcast] {
+        for f in &frames {
+            member
+                .remote
+                .shared
+                .process_datagram_on(f, FROM, Some(path));
+        }
+    }
+    let acks = auth_ops(&member.tap.frames())
+        .into_iter()
+        .filter(|op| *op == (auth_op::KEY_ACK, true))
+        .count();
+    assert_eq!(acks, 1);
+}
+
+/// A 0x5A frame to a unit whose hello reports a multicast fault goes by both
+/// endpoints, as every frame for one unit alone does.
+#[test]
+fn an_auth_frame_to_a_multicast_fault_goes_both_ways() {
+    let (ctrl, member, _) = admission();
+    let sent_on = |ctrl: &Unit| {
+        let request = ctrl
+            .remote
+            .auth_build_move_request(member.uid(), uid_n(31))
+            .expect("request");
+        let _ = ctrl.remote.auth_send(&request);
+        *lock(&ctrl.remote.shared.tx).sent_on.last().expect("sent")
+    };
+    assert_eq!(sent_on(&ctrl), crate::wire::Endpoints::Broadcast);
+    let fault = crate::wire::DeviceFeature::STATUS_MCAST_FAULT.bits();
+    ctrl.knows_with(&member, fault);
+    assert_eq!(sent_on(&ctrl), crate::wire::Endpoints::Both);
 }
 
 /// The PUBKEY `member` answers the controller's PAIR with.
