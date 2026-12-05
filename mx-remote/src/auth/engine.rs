@@ -1082,7 +1082,14 @@ impl Engine {
             .replay
             .precheck(sender, session, counter, signed.tag(), now)
         {
-            Precheck::Copy => self.verified(sender, signed.strip(&keys), now),
+            Precheck::Copy => {
+                // The same counter and tag are no proof of the same frame:
+                // only the tag, checked, binds the bytes it came with.
+                if !signed.verify(&keys) {
+                    return Verdict::Drop;
+                }
+                self.verified(sender, signed.strip(&keys), now)
+            }
             Precheck::Replay => Verdict::Drop,
             Precheck::Verify => {
                 if !signed.verify(&keys) {

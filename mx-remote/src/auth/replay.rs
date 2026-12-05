@@ -16,8 +16,8 @@ use super::crypto::FRAME_TAG_LEN;
 use super::msg::ChallengeNonce;
 use crate::wire::DeviceUid;
 
-/// How long the other endpoint's copy of a verified frame passes on the
-/// strength of the first copy's tag.
+/// How long the other endpoint's copy of a verified frame passes, its tag
+/// checked again, rather than being dropped as a replay.
 pub(crate) const COPY_WINDOW: Duration = Duration::from_millis(100);
 
 /// How long an unanswered CHALLENGE stands before another goes out.
@@ -98,8 +98,8 @@ impl Sender {
 /// has been checked.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Precheck {
-    /// The other endpoint's copy of a frame just verified: pass it on without
-    /// checking the tag again.
+    /// The other endpoint's copy of a frame just verified: check its tag, and
+    /// pass it on rather than drop it as a replay.
     Copy,
     /// Already taken, or too far below the highest: drop it unchecked.
     Replay,

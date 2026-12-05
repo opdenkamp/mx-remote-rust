@@ -1020,6 +1020,21 @@ fn the_other_endpoints_copy_passes() {
     assert_eq!(m.receive(&frame), Verdict::Drop);
 }
 
+/// A frame with a verified frame's counter and tag but other bytes is no copy
+/// of it: its tag is checked, and it is dropped.
+#[test]
+fn a_forged_copy_is_dropped() {
+    let mut c = Controller::new();
+    let mut m = Member::paired(&mut c, AuthMode::Signing);
+    m.learn_from(&mut c, CTRL);
+    let frame = c.signed(&mesh_operation(CTRL, 1, OTHER), &MESH_KEY);
+    assert_eq!(passed(&m.receive(&frame)), Some((true, true)));
+    let mut forged = frame.clone();
+    forged[crate::wire::HEADER_LEN + 4] ^= 1;
+    assert_eq!(m.receive(&forged), Verdict::Drop);
+    assert_eq!(passed(&m.receive(&frame)), Some((true, true)), "the copy");
+}
+
 #[test]
 fn a_signed_frame_stamped_2_is_dropped() {
     let mut c = Controller::new();
