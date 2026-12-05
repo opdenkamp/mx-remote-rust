@@ -233,7 +233,7 @@ impl Remote {
         self.shared.command(move |state| {
             let d = device_of(state, holder)?;
             Ok(Command::new(
-                Addressee::direct(d, d.heard_path(Instant::now())),
+                Addressee::direct(d, d.direct_endpoints(Instant::now())),
                 op::MESH_CONFIG,
                 build_port_metadata_request(port),
             )

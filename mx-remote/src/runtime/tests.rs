@@ -1546,21 +1546,22 @@ fn the_hello_reaches_broadcast_at_least_every_30_seconds() {
     assert_eq!(on(&remote), Endpoints::Both, "a peer needing broadcast");
 }
 
-/// A ping goes by the one endpoint its device is heard by.
+/// A ping goes by the one endpoint its device is heard by, and by both
+/// while the device reports a multicast fault.
 #[test]
 fn a_ping_goes_by_the_endpoint_its_device_is_heard_by() {
     let (remote, _) = client(249);
     let peer = uid_n(250);
     // A peer on protocol 0x2A, the first that takes a ping.
-    let heard = |serial: &str, path: Path| {
-        let hello =
-            crate::testing::hello_payload(0x2A, "Peer", serial, "1.0.0", DeviceFeature::MESH);
+    let heard_with = |serial: &str, path: Path, features: DeviceFeature| {
+        let hello = crate::testing::hello_payload(0x2A, "Peer", serial, "1.0.0", features);
         remote.shared.process_datagram_on(
             &datagram(peer, op::SYS_HELLO, protocol_for(op::SYS_HELLO), &hello),
             FROM,
             Some(path),
         );
     };
+    let heard = |serial: &str, path: Path| heard_with(serial, path, DeviceFeature::MESH);
     heard("PG0001", Path::Broadcast);
     heard("PG0002", Path::Broadcast);
     let on = |remote: &Remote| {
@@ -1577,6 +1578,11 @@ fn a_ping_goes_by_the_endpoint_its_device_is_heard_by() {
     );
     heard("PG0003", Path::Multicast);
     assert_eq!(on(&remote), Endpoints::Multicast, "heard by multicast");
+    let fault = DeviceFeature::MESH | DeviceFeature::STATUS_MCAST_FAULT;
+    heard_with("PG0004", Path::Multicast, fault);
+    assert_eq!(on(&remote), Endpoints::Both, "a multicast fault");
+    heard("PG0005", Path::Multicast);
+    assert_eq!(on(&remote), Endpoints::Multicast, "the fault cleared");
 }
 
 /// A client that comes to hear a peer only by broadcast announces its

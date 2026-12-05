@@ -207,7 +207,7 @@ impl Shared {
         self.read(|state| {
             state
                 .device(unit)
-                .map(|d| Addressee::direct(d, d.heard_path(now)))
+                .map(|d| Addressee::direct(d, d.direct_endpoints(now)))
         })
     }
 

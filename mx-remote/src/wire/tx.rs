@@ -133,9 +133,10 @@ pub(crate) enum Addressee {
         serial: String,
         /// The version the device reports.
         protocol: u16,
-        /// The path the device is heard by, for a frame that goes by that
-        /// endpoint alone; `None` for one that goes as any other does.
-        heard_by: Option<Path>,
+        /// The endpoints a frame for this device alone goes by
+        /// ([`Device::direct_endpoints`](crate::state::Device::direct_endpoints));
+        /// `None` for one that goes as any other does.
+        direct: Option<Endpoints>,
     },
     /// No single recipient: discovery, hello, the monitoring pulse and the
     /// signal-status request that asks every bay on the network to report.
@@ -149,18 +150,18 @@ impl Addressee {
             uid: target.uid(),
             serial: target.serial().to_owned(),
             protocol: target.supported_protocol(),
-            heard_by: None,
+            direct: None,
         }
     }
 
-    /// Addresses a frame to a device by the one endpoint it is heard by, as a
-    /// unit sends a frame meant for one unit alone (`MX_TX_DIRECT`).
-    pub(crate) fn direct(target: &dyn ProtocolTarget, heard_by: Path) -> Self {
+    /// Addresses a frame to a device by `endpoints`, as a unit sends a frame
+    /// meant for one unit alone (`MX_TX_DIRECT`).
+    pub(crate) fn direct(target: &dyn ProtocolTarget, endpoints: Endpoints) -> Self {
         Self::Device {
             uid: target.uid(),
             serial: target.serial().to_owned(),
             protocol: target.supported_protocol(),
-            heard_by: Some(heard_by),
+            direct: Some(endpoints),
         }
     }
 }
@@ -179,7 +180,7 @@ pub(crate) enum Endpoints {
 /// The endpoints a frame goes by, as a unit picks them.
 ///
 /// A frame for every unit at once goes to both (`MX_TX_ALL`), and one for a
-/// device by the endpoint it is heard by (`MX_TX_DIRECT`). Any other goes to
+/// device by the endpoints its address names (`MX_TX_DIRECT`). Any other goes to
 /// the group, and to the broadcast endpoint as well while `broadcast_needed`
 /// says some peer needs it (`MX_TX_ACTIVE`).
 pub(crate) fn endpoints_for(
@@ -190,13 +191,9 @@ pub(crate) fn endpoints_for(
 ) -> Endpoints {
     match to {
         Addressee::Device {
-            heard_by: Some(Path::Broadcast),
+            direct: Some(endpoints),
             ..
-        } => Endpoints::Broadcast,
-        Addressee::Device {
-            heard_by: Some(Path::Multicast),
-            ..
-        } => Endpoints::Multicast,
+        } => *endpoints,
         _ if broadcast_needed || for_every_unit(opcode, payload) => Endpoints::Both,
         _ => Endpoints::Multicast,
     }
@@ -420,7 +417,7 @@ impl Tx {
             let direct_to = match to {
                 Addressee::Device {
                     uid,
-                    heard_by: Some(_),
+                    direct: Some(_),
                     ..
                 } => Some(*uid),
                 _ => None,
@@ -591,15 +588,22 @@ mod tests {
         }
     }
 
-    /// A frame for one device alone goes by the one endpoint it is heard by,
+    /// A frame for one device alone goes by the endpoints its address names,
     /// whatever other peers need.
     #[test]
-    fn a_direct_frame_goes_by_the_devices_own_endpoint() {
+    fn a_direct_frame_goes_by_the_devices_own_endpoints() {
         for needed in [false, true] {
-            let by =
-                |path| endpoints_for(&Addressee::direct(&Unit, path), op::SYS_PING, &[], needed);
-            assert_eq!(by(Path::Broadcast), Endpoints::Broadcast);
-            assert_eq!(by(Path::Multicast), Endpoints::Multicast);
+            let by = |endpoints| {
+                endpoints_for(
+                    &Addressee::direct(&Unit, endpoints),
+                    op::SYS_PING,
+                    &[],
+                    needed,
+                )
+            };
+            for endpoints in [Endpoints::Broadcast, Endpoints::Multicast, Endpoints::Both] {
+                assert_eq!(by(endpoints), endpoints);
+            }
         }
     }
 }

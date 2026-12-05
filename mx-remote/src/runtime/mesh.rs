@@ -172,7 +172,7 @@ impl Remote {
                 ));
             }
             Ok(Command::new(
-                Addressee::direct(d, d.heard_path(now)),
+                Addressee::direct(d, d.direct_endpoints(now)),
                 op::MESH_REPLACE,
                 build_mesh_replace_target(replace_kind::REQUEST, unit, MeshReplaceResult::REPLACED),
             )
@@ -210,7 +210,7 @@ impl Remote {
         let frames = build_mesh_replace_units(units, offline_controller);
         self.shared.commands(move |state| {
             let d = device_of(state, to)?;
-            let addressee = Addressee::direct(d, d.heard_path(Instant::now()));
+            let addressee = Addressee::direct(d, d.direct_endpoints(Instant::now()));
             Ok(frames
                 .into_iter()
                 .map(|p| Command::new(addressee.clone(), op::MESH_REPLACE, p))
@@ -228,7 +228,7 @@ impl Remote {
         self.shared.command(move |state| {
             let d = device_of(state, to)?;
             Ok(Command::new(
-                Addressee::direct(d, d.heard_path(Instant::now())),
+                Addressee::direct(d, d.direct_endpoints(Instant::now())),
                 op::MESH_REPLACE,
                 build_mesh_replace_target(replace_kind::RESULT, unit, result),
             ))
@@ -266,7 +266,7 @@ impl Remote {
         self.shared.command(move |state| {
             let d = device_of(state, holder)?;
             Ok(Command::new(
-                Addressee::direct(d, d.heard_path(Instant::now())),
+                Addressee::direct(d, d.direct_endpoints(Instant::now())),
                 op::MESH_CONFIG,
                 build_mesh_config_request(subject),
             ))
@@ -314,7 +314,7 @@ impl Remote {
             } else {
                 MESH_CONFIG_FLAG_COPY
             };
-            let addressee = Addressee::direct(d, d.heard_path(Instant::now()));
+            let addressee = Addressee::direct(d, d.direct_endpoints(Instant::now()));
             Ok(
                 build_mesh_config_pages(config_kind::DUMP, flags, subject, &encoded)
                     .into_iter()
@@ -348,7 +348,7 @@ impl Remote {
                 }
                 Some(_) => {}
             }
-            let addressee = Addressee::direct(d, d.heard_path(Instant::now()));
+            let addressee = Addressee::direct(d, d.direct_endpoints(Instant::now()));
             Ok(
                 build_mesh_config_pages(config_kind::SET, 0, member, &encoded)
                     .into_iter()
@@ -384,7 +384,7 @@ impl Remote {
         self.shared.command(move |state| {
             let d = device_of(state, member)?;
             Ok(Command::new(
-                Addressee::direct(d, d.heard_path(Instant::now())),
+                Addressee::direct(d, d.direct_endpoints(Instant::now())),
                 op::MESH_CONFIG,
                 build_mesh_setup(member, completed),
             ))
@@ -408,7 +408,7 @@ impl Remote {
         self.shared.command(move |state| {
             let d = device_of(state, holder)?;
             Ok(Command::new(
-                Addressee::direct(d, d.heard_path(Instant::now())),
+                Addressee::direct(d, d.direct_endpoints(Instant::now())),
                 op::MESH_CONFIG,
                 build_mesh_bays_request(subject),
             ))
@@ -446,7 +446,7 @@ impl Remote {
             } else {
                 MESH_CONFIG_FLAG_COPY
             };
-            let addressee = Addressee::direct(d, d.heard_path(Instant::now()));
+            let addressee = Addressee::direct(d, d.direct_endpoints(Instant::now()));
             Ok(build_mesh_bays_pages(flags, subject, &encoded)
                 .into_iter()
                 .map(|p| Command::new(addressee.clone(), op::MESH_CONFIG, p))

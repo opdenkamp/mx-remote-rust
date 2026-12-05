@@ -844,7 +844,7 @@ impl Remote {
         self.shared.command(move |state| {
             let (device, b) = acted_on(state, bay)?;
             Ok(Command::new(
-                Addressee::direct(device, device.heard_path(Instant::now())),
+                Addressee::direct(device, device.direct_endpoints(Instant::now())),
                 op::RC_TX_ACTION,
                 build_rc_action(device.uid, b.port, action),
             ))
@@ -885,7 +885,7 @@ impl Remote {
                 (device, b)
             };
             Ok(Command::new(
-                Addressee::direct(device, device.heard_path(Instant::now())),
+                Addressee::direct(device, device.direct_endpoints(Instant::now())),
                 op::RC_TX_KEY,
                 build_rc_key(device.uid, b.port, key),
             ))
@@ -912,7 +912,7 @@ impl Remote {
             let (device, b) = acted_on(state, bay)?;
             let bay = b.uid();
             Ok(Command::new(
-                Addressee::direct(device, device.heard_path(Instant::now())),
+                Addressee::direct(device, device.direct_endpoints(Instant::now())),
                 op::RC_TX_ACTION,
                 build_rc_action(device.uid, bay.port, action),
             )
@@ -1423,7 +1423,7 @@ impl Remote {
         self.shared.command(move |state| {
             let d = device_of(state, device)?;
             Ok(Command::new(
-                Addressee::direct(d, d.heard_path(Instant::now())),
+                Addressee::direct(d, d.direct_endpoints(Instant::now())),
                 op::SYS_PING,
                 build_target_only(d.uid),
             ))
@@ -1858,7 +1858,7 @@ impl Remote {
                 ));
             }
             Ok(Command::new(
-                Addressee::direct(d, d.heard_path(Instant::now())),
+                Addressee::direct(d, d.direct_endpoints(Instant::now())),
                 op::V2IP_OSD_SYNC,
                 build_osd_message(kind, d.uid, flags, logo, priority, text),
             ))
@@ -3100,7 +3100,7 @@ impl Remote {
                 ));
             }
             Ok(Command::new(
-                Addressee::direct(d, d.heard_path(Instant::now())),
+                Addressee::direct(d, d.direct_endpoints(Instant::now())),
                 op::V2IP_TESTCARD,
                 build_v2ip_testcard(d.uid, kind, parts, &testcard),
             ))

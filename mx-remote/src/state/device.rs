@@ -18,7 +18,8 @@ use crate::types::{
     SCALING_FLAG_MODE_VALID,
 };
 use crate::wire::{
-    BayConfig, BayFeatures, BayUid, DeviceFeature, DeviceUid, FirmwareType, Path, V2ipFpgaFeature,
+    BayConfig, BayFeatures, BayUid, DeviceFeature, DeviceUid, Endpoints, FirmwareType, Path,
+    V2ipFpgaFeature,
 };
 
 use super::bay::Bay;
@@ -431,13 +432,16 @@ impl Device {
             .is_some_and(|t| now.saturating_duration_since(t) < PATH_WINDOW)
     }
 
-    /// The path this device is heard by, as a unit picks the one endpoint for
-    /// a frame meant for it alone: broadcast while it is broadcast-only.
-    pub(crate) fn heard_path(&self, now: Instant) -> Path {
-        if self.broadcast_only(now) {
-            Path::Broadcast
+    /// The endpoints a frame meant for this device alone goes by, as a unit
+    /// picks them: both while its hello reports a multicast fault, otherwise
+    /// broadcast while it is broadcast-only and multicast once heard by it.
+    pub(crate) fn direct_endpoints(&self, now: Instant) -> Endpoints {
+        if self.hello.features.has(DeviceFeature::STATUS_MCAST_FAULT) {
+            Endpoints::Both
+        } else if self.broadcast_only(now) {
+            Endpoints::Broadcast
         } else {
-            Path::Multicast
+            Endpoints::Multicast
         }
     }
 
