@@ -70,12 +70,14 @@ pub(crate) const PAIRING_LOCK: Duration = Duration::from_secs(600);
 /// follows no mesh controller.
 pub(crate) const RELEASE_WITHIN: Duration = Duration::from_secs(30);
 
-/// How long the pinned controller must be silent before this unit asks to
-/// join with PINNED, and takes that controller's PAIR as of one it moves to.
+/// How long the pinned controller must be silent before it counts as gone:
+/// this unit then asks to join with PINNED, and takes that controller's PAIR
+/// as of one it moves to.
 pub(crate) const CONTROLLER_SILENT: Duration = Duration::from_secs(600);
 
-/// How long a unit asks to join with PINNED after it dropped a plain
-/// REGISTER from outside its mesh.
+/// How long a unit asks to join with PINNED after it dropped a REGISTER of
+/// itself: a plain one from outside its mesh, or one of its own controller
+/// under an epoch it does not hold.
 pub(crate) const PINNED_JOIN_AFTER_REGISTER: Duration = Duration::from_secs(120);
 
 /// The shortest 0x3B payload that is a mesh operation.
@@ -376,8 +378,12 @@ pub(crate) struct Engine {
     /// Until when a verified UNREGISTER releases the keys, once this unit
     /// follows no mesh controller.
     release_until: Option<Instant>,
-    /// When a plain REGISTER from outside the mesh was dropped.
+    /// When a REGISTER of this unit was dropped: a plain one from outside the
+    /// mesh, or its own controller's under an epoch it does not hold.
     register_dropped: Option<Instant>,
+    /// The pinned controller registered this unit under an epoch it does not
+    /// hold: it dropped this unit, and counts as gone until heard.
+    dropped: bool,
     /// The join requests this unit took as a mesh controller.
     joins: HashMap<DeviceUid, Joining>,
     /// The CPace runs this unit started as the controller of the keys.
@@ -496,6 +502,7 @@ impl Engine {
             locked_until: None,
             release_until: None,
             register_dropped: None,
+            dropped: false,
         };
         e.session = e.fresh_session();
         e.locked_until = rec.pairing_locked.then(|| now + PAIRING_LOCK);
@@ -514,8 +521,11 @@ impl Engine {
         }
     }
 
-    /// Makes `rec` the state, deriving the keys it implies.
+    /// Makes `rec` the state, deriving the keys it implies. A controller that
+    /// dropped this unit no longer counts as gone: the record pins another,
+    /// none, or the same one by a KEY.
     fn adopt(&mut self, rec: Record) {
+        self.dropped = false;
         self.keys = rec.secret.map(KeyPair::from_secret);
         self.current = rec.current.map(|e| EpochKeys::derive(&e.key));
         self.next = rec.next.map(|e| EpochKeys::derive(&e.key));
@@ -693,13 +703,21 @@ impl Engine {
         self.persist();
     }
 
-    fn controller_silent(&self, now: Instant) -> bool {
+    fn hear_pinned(&mut self, now: Instant) {
+        self.pinned_heard = Some(now);
+        self.dropped = false;
+    }
+
+    /// Whether the pinned controller counts as gone: silent for
+    /// [`CONTROLLER_SILENT`], or it dropped this unit and has not been heard
+    /// since.
+    fn controller_gone(&self, now: Instant) -> bool {
         let heard = self.pinned_heard.unwrap_or(self.started);
-        now.saturating_duration_since(heard) >= CONTROLLER_SILENT
+        self.dropped || now.saturating_duration_since(heard) >= CONTROLLER_SILENT
     }
 
     /// Whether this pinned unit answers `sender`'s PAIR as of a controller it
-    /// moves to: one other than its own, or its own once silent.
+    /// moves to: one other than its own, or its own once gone.
     fn moves_to(&mut self, sender: DeviceUid, now: Instant) -> bool {
         let Some(pin) = self.rec.pin else {
             return false;
@@ -707,7 +725,7 @@ impl Engine {
         if pin.uid == self.me || sender == self.me {
             return false;
         }
-        if sender == pin.uid && !self.controller_silent(now) {
+        if sender == pin.uid && !self.controller_gone(now) {
             return false;
         }
         !self.pairing_locked(now)
@@ -790,9 +808,9 @@ impl Engine {
     }
 
     /// The JOIN this unit sends now: plain while it has pinned no
-    /// controller; with PINNED for two minutes after it dropped a plain
-    /// REGISTER from outside its mesh, or while its controller has been
-    /// silent for ten minutes. `None` when none is due.
+    /// controller; with PINNED for two minutes after it dropped a REGISTER
+    /// of itself, and while its controller counts as gone. `None` when none
+    /// is due.
     pub(crate) fn join(&mut self, now: Instant) -> Option<Vec<u8>> {
         let public = *self.key_pair().public();
         let flags = self.pair_flags();
@@ -805,7 +823,7 @@ impl Engine {
         let asked = self
             .register_dropped
             .is_some_and(|t| now.saturating_duration_since(t) < PINNED_JOIN_AFTER_REGISTER);
-        (asked || self.controller_silent(now)).then(|| msg::join(flags, &public, Some(pin.uid)))
+        (asked || self.controller_gone(now)).then(|| msg::join(flags, &public, Some(pin.uid)))
     }
 
     /// The flags this unit's PUBKEY and JOIN carry.
@@ -1008,7 +1026,7 @@ impl Engine {
             public: *public,
             pair_key,
         });
-        self.pinned_heard = Some(now);
+        self.hear_pinned(now);
         self.persist();
         true
     }
@@ -1051,10 +1069,11 @@ impl Engine {
             if self.is_member(sender) {
                 self.report_stale(sender, signed.key_id(), now);
             }
-            return match signed.strip_unsealed() {
-                Some(frame) => self.plain(frame, now),
-                None => Verdict::Drop,
+            let Some(frame) = signed.strip_unsealed() else {
+                return Verdict::Drop;
             };
+            self.note_dropped(sender, &frame, now);
+            return self.plain(frame, now);
         };
         let (session, counter) = (signed.session(), signed.counter());
         match self
@@ -1156,7 +1175,7 @@ impl Engine {
         self.verified_frames += 1;
         self.last_verified.insert(sender, now);
         if self.rec.pin.is_some_and(|p| p.uid == sender) {
-            self.pinned_heard = Some(now);
+            self.hear_pinned(now);
         }
     }
 
@@ -1189,7 +1208,7 @@ impl Engine {
         };
         let sender = sender_of(&frame);
         if self.rec.pin.is_some_and(|p| p.uid == sender) && self.rec.mode == AuthMode::Off {
-            self.pinned_heard = Some(now);
+            self.hear_pinned(now);
         }
         let verdict = if self.current.is_none() || self.rec.mode == AuthMode::Off {
             pass(true)
@@ -1297,6 +1316,19 @@ impl Engine {
     }
 
     /// A plain REGISTER of this unit.
+    /// Notes a REGISTER of this pinned unit from its own controller under an
+    /// epoch it does not hold: that controller dropped it.
+    fn note_dropped(&mut self, sender: DeviceUid, frame: &[u8], now: Instant) {
+        let own = self
+            .rec
+            .pin
+            .is_some_and(|p| p.uid == sender && p.uid != self.me);
+        if own && self.registers_me(frame) {
+            self.dropped = true;
+            self.register_dropped = Some(now);
+        }
+    }
+
     fn registers_me(&self, frame: &[u8]) -> bool {
         let p = &frame[HEADER_LEN.min(frame.len())..];
         u16_at(frame, 20) == Some(OP_MESH_OPERATION)
@@ -1560,7 +1592,7 @@ impl Engine {
                     && pin.public == k.controller_public
                     && k.unlock(header, &pin.pair_key).is_some() =>
             {
-                self.pinned_heard = Some(now);
+                self.hear_pinned(now);
                 vec![pin.pair_key]
             }
             Some(_) => {
@@ -1675,7 +1707,7 @@ impl Engine {
         self.pair_asked_by = None;
         self.members_rx = None;
         self.handed_over_from = None;
-        self.pinned_heard = Some(now);
+        self.hear_pinned(now);
         self.moving.clear();
         self.release_until = None;
         self.register_dropped = None;
@@ -1815,7 +1847,7 @@ impl Engine {
             pair_key,
         });
         self.rec.last_key_seq = s.seq;
-        self.pinned_heard = Some(now);
+        self.hear_pinned(now);
         self.persist();
         self.ack(sender, self.epoch(), s.seq, out);
     }

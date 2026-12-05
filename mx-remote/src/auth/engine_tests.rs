@@ -2308,6 +2308,66 @@ fn a_pinned_join_is_due_after_a_register_or_silence() {
     assert_eq!(pinned_to(m.engine.join(m.now)), None);
 }
 
+/// A REGISTER of this unit from its own controller under an epoch it does not
+/// hold means that controller dropped it: it counts as gone at once, until
+/// it is heard again. A plain one, or one of another unit, does not.
+#[test]
+fn its_own_controller_registering_it_under_another_epoch_is_gone() {
+    let pinned = |m: &mut Member| {
+        let join = m.engine.join(m.now).map(|j| AuthMsg::parse(&j));
+        match join {
+            None => false,
+            Some(Some(AuthMsg::Join { other_mesh, .. })) => other_mesh == Some(CTRL),
+            other => panic!("not a JOIN: {other:?}"),
+        }
+    };
+    let mut c = Controller::new();
+    let mut m = Member::paired(&mut c, AuthMode::Signing);
+    m.learn_from(&mut c, CTRL);
+    let foreign = [0x77; 32];
+    m.receive(&mesh_operation(CTRL, 0, ME));
+    m.receive(&c.signed(&mesh_operation(CTRL, 0, OTHER), &foreign));
+    m.receive(&c.signed(&mesh_operation(NEW, 0, ME), &foreign));
+    m.later(PINNED_JOIN_AFTER_REGISTER);
+    assert!(!pinned(&mut m));
+    assert_eq!(m.paired_by(CTRL), None);
+
+    m.receive(&c.signed(&mesh_operation(CTRL, 0, ME), &foreign));
+    assert!(pinned(&mut m));
+    m.later(PINNED_JOIN_AFTER_REGISTER);
+    assert!(pinned(&mut m), "for as long as it lasts");
+    assert_eq!(m.paired_by(CTRL), Some(moving_flags()));
+
+    assert_eq!(
+        passed(&m.receive(&c.signed(&ping(CTRL), &MESH_KEY))),
+        Some((true, true))
+    );
+    assert!(!pinned(&mut m), "heard");
+    assert_eq!(m.paired_by(CTRL), None);
+
+    // Heard at once, it still asks to join for the two minutes.
+    m.receive(&c.signed(&mesh_operation(CTRL, 0, ME), &foreign));
+    m.receive(&c.signed(&ping(CTRL), &MESH_KEY));
+    assert!(pinned(&mut m));
+    assert_eq!(m.paired_by(CTRL), None);
+    m.later(PINNED_JOIN_AFTER_REGISTER);
+    assert!(!pinned(&mut m));
+
+    // Forgetting the record ends it too: pinned again, the unit has heard
+    // nothing of its controller yet, and does not count it as gone.
+    m.receive(&c.signed(&mesh_operation(CTRL, 0, ME), &foreign));
+    assert!(pinned(&mut m));
+    m.engine.forget();
+    m.auth(&auth(CTRL, &msg::pair(ME)));
+    m.sent();
+    c.code = m.engine.claim_code_held();
+    let public = m.public();
+    m.auth(&c.key(&public, 1, &MESH_KEY, 1, KEY_FLAG_ACTIVATE));
+    m.sent();
+    assert_eq!(m.pinned_to(), Some(CTRL));
+    assert!(!pinned(&mut m), "pinned anew");
+}
+
 /// A unit that pinned nothing answers the PAIR of any controller while it
 /// follows no mesh controller.
 #[test]
