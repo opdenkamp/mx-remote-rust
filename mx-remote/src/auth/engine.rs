@@ -382,7 +382,8 @@ pub(crate) struct Engine {
     /// mesh, or its own controller's under an epoch it does not hold.
     register_dropped: Option<Instant>,
     /// The pinned controller registered this unit under an epoch it does not
-    /// hold: it dropped this unit, and counts as gone until heard.
+    /// hold: it dropped this unit, and counts as gone until heard. Nothing
+    /// verifies that REGISTER, so this is a hint and never proof.
     dropped: bool,
     /// The join requests this unit took as a mesh controller.
     joins: HashMap<DeviceUid, Joining>,
@@ -703,6 +704,7 @@ impl Engine {
         self.persist();
     }
 
+    /// Notes a frame of the pinned controller that counts as hearing it.
     fn hear_pinned(&mut self, now: Instant) {
         self.pinned_heard = Some(now);
         self.dropped = false;
