@@ -180,9 +180,9 @@ pub(crate) enum Endpoints {
 /// The endpoints a frame goes by, as a unit picks them.
 ///
 /// A frame for every unit at once goes to both (`MX_TX_ALL`), and one for a
-/// device by the endpoints its address names (`MX_TX_DIRECT`). Any other goes to
-/// the group, and to the broadcast endpoint as well while `broadcast_needed`
-/// says some peer needs it (`MX_TX_ACTIVE`).
+/// device by the endpoints its address names (`MX_TX_DIRECT`). Any other
+/// goes to the group, and to the broadcast endpoint as well while
+/// `broadcast_needed` says some peer needs it (`MX_TX_ACTIVE`).
 pub(crate) fn endpoints_for(
     to: &Addressee,
     opcode: Opcode,
