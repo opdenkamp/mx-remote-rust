@@ -1315,7 +1315,6 @@ impl Engine {
         }
     }
 
-    /// A plain REGISTER of this unit.
     /// Notes a REGISTER of this pinned unit from its own controller under an
     /// epoch it does not hold: that controller dropped it.
     fn note_dropped(&mut self, sender: DeviceUid, frame: &[u8], now: Instant) {
@@ -1329,6 +1328,7 @@ impl Engine {
         }
     }
 
+    /// A REGISTER of this unit.
     fn registers_me(&self, frame: &[u8]) -> bool {
         let p = &frame[HEADER_LEN.min(frame.len())..];
         u16_at(frame, 20) == Some(OP_MESH_OPERATION)
