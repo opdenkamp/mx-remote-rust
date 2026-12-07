@@ -89,6 +89,8 @@ const PAIR: &str =
 const KEY_ACK: &str = "50383780303132333435363738393a3b3c3d3e3f5a001c0004000000101112131415161718191a1b1c1d1e1f0100000007000000bf00693a88776655020000006ebe0c76a888a0f1bd245b0094067fdb";
 const KEY: &str = "50383700101112131415161718191a1b1c1d1e1f5a00880003000000303132333435363738393a3b3c3d3e3f392d174a38b3b1beafaf1fe824870841c5fa531bc6eafdb6402c124664488c1c0100000007000000010100000102030405060708090a0b0c0d0e0f101112131415161718412e2501f15ea8240d27760145012c33e30e57990b1c585abb4c17014cd65d96caae91834e59d79c207ed670baf25a00";
 const MEMBERS: &str = "50383700101112131415161718191a1b1c1d1e1f5a00a80005000000303132333435363738393a3b3c3d3e3f0001020008000000000000004142434445464748494a4b4c4d4e4f50515253545556575848c929ae25a95e1497dd7976bba7b383da91ca124d04f0bf2d16268a3962f2f682b23a644cf3ef47f03afc0a809ae5a4267ec70f6ea6da10bd25350c29a50a78f0d0387b83a7f2e34c328e7d3e64363a8acfd91ab4d057f09c2c51a6daf096fa6ddb70076568279141032dbb92a73550";
+/// CARRY as the firmware locks it.
+const CARRY: &str = "50383700a0a1a2a3a4a5a6a7a8a9aaabacadaeaf5a00a80012000000b0b1b2b3b4b5b6b7b8b9babbbcbdbebf000102000100000000000000404142434445464748494a4b4c4d4e4f505152535455565714f8c7b31425bfd1473d4d756351ab5df2dbcfa7773c35fd0258972e65694dff6688701d21e7f26787cb8e3776a7a48e4bbaaf3bbb50624b6e25d22fcf6f928bdaaa7af19036c34f0d8a3a7450f41260665694b8bca8f2e0c83a9d0f59f8adbaad7a706be73cdbc0211e6445a2010a4b";
 const HANDOVER: &str = "50383700101112131415161718191a1b1c1d1e1f5a00780006000000303132333435363738393a3b3c3d3e3f707172737475767778797a7b7c7d7e7f493e82fc74464a59268817623d2053c5eb8e2cc4a988b4fee179ec6b010d531d0900000000000000000000006162636465666768696a6b6c6d6e6f7071727374757677783753d33f2346cbf31c176ad6a5ba406f";
 const SUCCESSION: &str = "50383700101112131415161718191a1b1c1d1e1f5a006c0009000000303132333435363738393a3b3c3d3e3f392d174a38b3b1beafaf1fe824870841c5fa531bc6eafdb6402c124664488c1c0a0000000000000000000000000000008182838485868788898a8b8c8d8e8f909192939495969798745968a41e5e94093f62ac427bcc6120";
 
@@ -372,40 +374,42 @@ fn members_locks_and_unlocks() {
     assert_eq!(m.unlock(&built[..24], &pair_key()), Some(entries.to_vec()));
 }
 
-/// CARRY is MEMBERS with another op: under the same key and nonce, only
-/// the op, which the mac binds, and the mac differ.
+/// The firmware's CARRY: one page of two units, from `a0..` to `b0..`.
 #[test]
-fn carry_is_members_under_another_op() {
+fn carry_locks_and_unlocks() {
+    let (sender, target) = (
+        DeviceUid::from_array(run(0xA0)),
+        DeviceUid::from_array(run(0xB0)),
+    );
     let entries = [
-        (controller(), *controller_keys().public()),
-        (member(), *member_keys().public()),
+        (DeviceUid::from_array(run(0xC0)), run(0x60)),
+        (DeviceUid::from_array(run(0xD0)), run(0x80)),
     ];
+    let pair_key: Key = run(0x00);
     let built = auth_frame(
-        controller(),
+        sender,
         &msg::paged(
             auth_op::CARRY,
-            controller(),
-            member(),
+            sender,
+            target,
             0,
             1,
-            8,
+            1,
             &entries,
-            &run(0x41),
-            &pair_key(),
+            &run(0x40),
+            &pair_key,
         ),
     );
-    let members = unhex(MEMBERS);
-    let mac_at = members.len() - 16;
-    assert_eq!(built.len(), members.len());
-    assert_eq!(built[24], auth_op::CARRY);
-    assert_eq!(built[..24], members[..24]);
-    assert_eq!(built[25..mac_at], members[25..mac_at]);
-    assert_ne!(built[mac_at..], members[mac_at..]);
+    assert_eq!(built, unhex(CARRY));
 
     let Some(AuthMsg::Carry(c)) = AuthMsg::parse(&built[24..]) else {
         panic!("not CARRY");
     };
-    assert_eq!(c.unlock(&built[..24], &pair_key()), Some(entries.to_vec()));
+    assert_eq!(
+        (c.target, c.page, c.pages, c.count, c.seq),
+        (target, 0, 1, 2, 1)
+    );
+    assert_eq!(c.unlock(&built[..24], &pair_key), Some(entries.to_vec()));
 }
 
 #[test]
