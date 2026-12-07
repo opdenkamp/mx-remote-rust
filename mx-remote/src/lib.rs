@@ -90,12 +90,14 @@ mod wire;
 
 #[cfg(feature = "auth")]
 pub use auth::{
-    auth_key_id, AuthEvent, AuthMode, AuthStore, ClaimCode, FileAuthStore, InvalidClaimCode,
-    InvalidPairingCode, MoveGrant, PairFlags, PairKey, Pairing, PairingCode,
+    auth_key_id, AuthEvent, AuthMode, AuthStore, CarryFrame, ClaimCode, FileAuthStore,
+    InvalidClaimCode, InvalidPairingCode, MoveGrant, PairFlags, PairKey, Pairing, PairingCode,
 };
 pub use event::{Event, EventHandler};
 #[cfg(feature = "auth")]
-pub use runtime::{AuthFrame, AuthJoin, AuthPeer, AuthResend, AuthStatus, KeyControllerState};
+pub use runtime::{
+    AuthFrame, AuthJoin, AuthPeer, AuthResend, AuthStatus, CarryPage, KeyControllerState,
+};
 pub use runtime::{BayInfo, Config, ControlError, DeviceInfo, DeviceTreeEntry, Remote};
 #[cfg(feature = "proxy")]
 pub use runtime::{ProxyConfig, ProxyJoinStatus, ProxyResult};

@@ -47,6 +47,7 @@ pub(crate) mod auth_op {
     pub(crate) const MOVE_REQUEST: u8 = 15;
     pub(crate) const MOVE_REPLY: u8 = 16;
     pub(crate) const MOVE_GRANT: u8 = 17;
+    pub(crate) const CARRY: u8 = 18;
 }
 
 /// Set in MOVE_REPLY's flags: the old controller approved the move.
@@ -57,6 +58,9 @@ pub(crate) const KEY_FLAG_ACTIVATE: u8 = 1;
 
 /// The most keyed peers one MEMBERS page carries.
 pub(crate) const MEMBERS_PER_PAGE: usize = 28;
+
+/// The most pages one CARRY batch has.
+pub(crate) const CARRY_PAGES_MAX: u8 = 4;
 
 /// One MEMBERS entry: a keyed peer's uid and public key.
 const MEMBER_ENTRY_LEN: usize = UID_LEN + 32;
@@ -201,6 +205,9 @@ pub(crate) enum AuthMsg {
         seq: u32,
     },
     Members(LockedMembers),
+    /// A controller moving to this one with its units lists them: the
+    /// layout and lock of MEMBERS, page `page` carrying seq `page + 1`.
+    Carry(LockedMembers),
     Handover(LockedHandover),
     Pair {
         target: DeviceUid,
@@ -320,18 +327,8 @@ impl AuthMsg {
                     seq: u32_at(p, 24),
                 }
             }
-            auth_op::MEMBERS => {
-                let count = usize::from(*p.get(22)?) | usize::from(*p.get(23)?) << 8;
-                exact(MEMBERS_FIXED_LEN + MEMBER_ENTRY_LEN * count)?;
-                Self::Members(LockedMembers {
-                    target,
-                    page: p[20],
-                    pages: p[21],
-                    count: u16_at(p, 22),
-                    seq: u32_at(p, 24),
-                    payload: p.to_vec(),
-                })
-            }
+            auth_op::MEMBERS => Self::Members(LockedMembers::parse(p)?),
+            auth_op::CARRY => Self::Carry(LockedMembers::parse(p)?),
             auth_op::HANDOVER => {
                 exact(HANDOVER_LEN)?;
                 Self::Handover(LockedHandover {
@@ -446,7 +443,7 @@ impl AuthMsg {
             | Self::MoveGrant { target, .. } => *target,
             Self::Join { .. } => DeviceUid::ZERO,
             Self::Key(k) => k.target,
-            Self::Members(m) => m.target,
+            Self::Members(m) | Self::Carry(m) => m.target,
             Self::Handover(h) => h.target,
             Self::Succession(s) => s.target,
         }
@@ -499,6 +496,18 @@ pub(crate) struct LockedMembers {
 }
 
 impl LockedMembers {
+    fn parse(p: &[u8]) -> Option<Self> {
+        let count = usize::from(*p.get(22)?) | usize::from(*p.get(23)?) << 8;
+        (p.len() == MEMBERS_FIXED_LEN + MEMBER_ENTRY_LEN * count).then(|| Self {
+            target: uid_at(p, 4),
+            page: p[20],
+            pages: p[21],
+            count: u16_at(p, 22),
+            seq: u32_at(p, 24),
+            payload: p.to_vec(),
+        })
+    }
+
     /// The page's entries, or `None` when the mac does not verify.
     pub(crate) fn unlock(&self, header: &[u8], pair_key: &Key) -> Option<Vec<(DeviceUid, Public)>> {
         let text = unlock_tail(header, &self.payload, MEMBERS_NONCE_AT, pair_key)?;
@@ -764,8 +773,34 @@ pub(crate) fn members(
     nonce: &Nonce24,
     pair_key: &Key,
 ) -> Vec<u8> {
+    paged(
+        auth_op::MEMBERS,
+        sender,
+        target,
+        page,
+        pages,
+        seq,
+        entries,
+        nonce,
+        pair_key,
+    )
+}
+
+/// Builds one page of op `op`, MEMBERS or CARRY, which share a layout.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn paged(
+    op: u8,
+    sender: DeviceUid,
+    target: DeviceUid,
+    page: u8,
+    pages: u8,
+    seq: u32,
+    entries: &[(DeviceUid, Public)],
+    nonce: &Nonce24,
+    pair_key: &Key,
+) -> Vec<u8> {
     let len = MEMBERS_FIXED_LEN + MEMBER_ENTRY_LEN * entries.len();
-    let mut p = common(auth_op::MEMBERS, target, len);
+    let mut p = common(op, target, len);
     p.push(page);
     p.push(pages);
     p.extend_from_slice(&(entries.len() as u16).to_le_bytes());

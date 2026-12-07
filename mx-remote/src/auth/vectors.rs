@@ -372,6 +372,42 @@ fn members_locks_and_unlocks() {
     assert_eq!(m.unlock(&built[..24], &pair_key()), Some(entries.to_vec()));
 }
 
+/// CARRY is MEMBERS with another op: under the same key and nonce, only
+/// the op, which the mac binds, and the mac differ.
+#[test]
+fn carry_is_members_under_another_op() {
+    let entries = [
+        (controller(), *controller_keys().public()),
+        (member(), *member_keys().public()),
+    ];
+    let built = auth_frame(
+        controller(),
+        &msg::paged(
+            auth_op::CARRY,
+            controller(),
+            member(),
+            0,
+            1,
+            8,
+            &entries,
+            &run(0x41),
+            &pair_key(),
+        ),
+    );
+    let members = unhex(MEMBERS);
+    let mac_at = members.len() - 16;
+    assert_eq!(built.len(), members.len());
+    assert_eq!(built[24], auth_op::CARRY);
+    assert_eq!(built[..24], members[..24]);
+    assert_eq!(built[25..mac_at], members[25..mac_at]);
+    assert_ne!(built[mac_at..], members[mac_at..]);
+
+    let Some(AuthMsg::Carry(c)) = AuthMsg::parse(&built[24..]) else {
+        panic!("not CARRY");
+    };
+    assert_eq!(c.unlock(&built[..24], &pair_key()), Some(entries.to_vec()));
+}
+
 #[test]
 fn handover_and_succession_lock() {
     let new_controller = DeviceUid::from_array(run(0x70));

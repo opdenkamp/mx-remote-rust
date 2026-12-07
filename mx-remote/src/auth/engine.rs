@@ -16,7 +16,8 @@ use super::cpace;
 use super::crypto::{ct_eq, pake_tag, EpochKeys, KeyPair, Public};
 use super::frame::{sign, Signed, STAMP_MASK};
 use super::msg::{
-    self, auth_op, AuthMsg, ChallengeNonce, PakeTag, Sid, AUTH_OPCODE, MEMBERS_PER_PAGE,
+    self, auth_op, AuthMsg, ChallengeNonce, PakeTag, Sid, AUTH_OPCODE, CARRY_PAGES_MAX,
+    MEMBERS_PER_PAGE,
 };
 use super::replay::{Precheck, Replay, ResponseLimit, Unknown};
 use super::store::{AuthMode, AuthStore, Epoch, Pin, Record};
@@ -233,6 +234,19 @@ pub enum AuthEvent {
         /// `None` when it rejected.
         grant: Option<MoveGrant>,
     },
+    /// A controller of the keys this client paired, and gave its KEY, lists
+    /// the units it brings along: one CARRY page, sent until acked. Nothing
+    /// is checked but its shape: open it under the pair key with the sender
+    /// ([`Remote::auth_open_carry`](crate::Remote::auth_open_carry)), then
+    /// ack its seq
+    /// ([`Remote::auth_build_key_ack`](crate::Remote::auth_build_key_ack)),
+    /// every copy alike.
+    Carry {
+        /// The controller moving to this one.
+        from: DeviceUid,
+        /// The page, still locked.
+        frame: CarryFrame,
+    },
 }
 
 /// The old controller's approval of a unit's move, which only the unit can
@@ -251,6 +265,26 @@ impl MoveGrant {
     /// the same move carries a higher one.
     pub fn seq(&self) -> u32 {
         msg::grant_fields(&self.0).seq
+    }
+}
+
+/// One CARRY page as received, still locked
+/// ([`AuthEvent::Carry`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CarryFrame {
+    pub(crate) header: [u8; HEADER_LEN],
+    pub(crate) page: Box<msg::LockedMembers>,
+}
+
+impl CarryFrame {
+    /// The page's seq, which its KEY_ACK names: the page number plus one.
+    pub fn seq(&self) -> u32 {
+        self.page.seq
+    }
+
+    /// The controller that sent it.
+    pub(crate) fn sender(&self) -> DeviceUid {
+        sender_of(&self.header)
     }
 }
 
@@ -450,6 +484,21 @@ pub(crate) fn pake_ci(controller: DeviceUid, unit: DeviceUid) -> [u8; 32] {
     ci[..16].copy_from_slice(controller.as_bytes());
     ci[16..].copy_from_slice(unit.as_bytes());
     ci
+}
+
+/// A CARRY page within its batch: at most four pages, each carrying seq
+/// `page + 1`, and a page's share of the list.
+fn carry_shaped(p: &msg::LockedMembers) -> bool {
+    p.page < p.pages
+        && p.pages <= CARRY_PAGES_MAX
+        && p.seq == u32::from(p.page) + 1
+        && usize::from(p.count) <= MEMBERS_PER_PAGE
+}
+
+fn header_of(frame: &[u8]) -> [u8; HEADER_LEN] {
+    let mut h = [0u8; HEADER_LEN];
+    h.copy_from_slice(&frame[..HEADER_LEN]);
+    h
 }
 
 fn sender_of(frame: &[u8]) -> DeviceUid {
@@ -1533,11 +1582,21 @@ impl Engine {
             AuthMsg::MoveReply { flags, grant, .. } if target == self.me => {
                 self.take_move_reply(sender, flags, grant);
             }
+            AuthMsg::Carry(page) if target == self.me && carry_shaped(&page) => {
+                self.events.push(AuthEvent::Carry {
+                    from: sender,
+                    frame: CarryFrame {
+                        header: header_of(header),
+                        page: Box::new(page),
+                    },
+                });
+            }
             AuthMsg::KeyAck { .. }
             | AuthMsg::Response { .. }
             | AuthMsg::MoveRequest { .. }
             | AuthMsg::MoveReply { .. }
             | AuthMsg::MoveGrant { .. }
+            | AuthMsg::Carry(_)
             | AuthMsg::ShowCode { .. }
             | AuthMsg::Pake { .. }
             | AuthMsg::PakeReply { .. }

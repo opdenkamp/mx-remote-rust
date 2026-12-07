@@ -8,7 +8,7 @@ use std::io;
 use std::sync::{Arc, Mutex};
 
 use crate::auth::frame::Signed;
-use crate::auth::msg::{auth_op, AUTH_OPCODE, AUTH_PROTOCOL};
+use crate::auth::msg::{self, auth_op, AUTH_OPCODE, AUTH_PROTOCOL};
 use crate::testing::{fixed_str, uid_n};
 use crate::wire::{op, DeviceUid, HEADER_LEN};
 use crate::{AuthEvent, AuthMode, AuthStore, KeyControllerState};
@@ -1375,4 +1375,88 @@ fn a_move_is_approved_on_the_old_controller() {
             grant: None,
         }]
     );
+}
+
+/// One CARRY page from `from` to `to`, locked under `pair_key`.
+fn carry(
+    from: &Unit,
+    to: &Unit,
+    (page, pages, seq): (u8, u8, u32),
+    entries: &[(DeviceUid, [u8; 32])],
+    pair_key: &[u8; 32],
+) -> AuthFrame {
+    AuthFrame {
+        to: to.uid(),
+        seq,
+        payload: msg::paged(
+            auth_op::CARRY,
+            from.uid(),
+            to.uid(),
+            page,
+            pages,
+            seq,
+            entries,
+            &[0x5C; 24],
+            pair_key,
+        ),
+    }
+}
+
+/// A controller moving here with its units lists them in CARRY pages: each
+/// well-formed page is reported locked, opens under the pair key the
+/// controller was paired with, and is acked under this client's epoch.
+#[test]
+fn a_carried_list_opens_under_the_movers_pair_key() {
+    let (ctrl, mover, _) = admission();
+    mover.knows(&ctrl);
+    let code = mover.remote.auth_claim_code().expect("auth").expect("code");
+    let (_, public) = pubkey(&ctrl, &mover);
+    let claimed = ctrl
+        .remote
+        .auth_claimed_pair_key(mover.uid(), &public, &code)
+        .expect("pair key");
+    let units: Vec<_> = (40..42).map(|n| (uid_n(n), [n; 32])).collect();
+
+    let sent = |frame: &AuthFrame| {
+        let _ = mover.remote.auth_send(frame);
+        ctrl.hear(&mover);
+        ctrl.events.take()
+    };
+    let page = carry(&mover, &ctrl, (1, 2, 2), &units, claimed.as_bytes());
+    let frame = match &sent(&page)[..] {
+        [AuthEvent::Carry { from, frame }] if *from == mover.uid() => frame.clone(),
+        other => panic!("no CARRY: {other:?}"),
+    };
+    assert_eq!(frame.seq(), 2);
+    let opened = ctrl
+        .remote
+        .auth_open_carry(&frame, &public, Some(&claimed))
+        .expect("opens");
+    assert_eq!(
+        (opened.page, opened.pages, opened.seq, opened.entries),
+        (1, 2, 2, units.clone())
+    );
+    assert!(ctrl.remote.auth_open_carry(&frame, &public, None).is_err());
+
+    let ack = ctrl
+        .remote
+        .auth_build_key_ack(mover.uid(), opened.seq)
+        .expect("auth");
+    assert_eq!(ack.payload, msg::key_ack(mover.uid(), 1, 2));
+
+    for misshaped in [(0, 2, 2), (2, 2, 3), (4, 5, 5), (0, 0, 1)] {
+        let page = carry(&mover, &ctrl, misshaped, &units, claimed.as_bytes());
+        assert_eq!(sent(&page), vec![], "{misshaped:?}");
+    }
+    let full: Vec<_> = (0..29).map(|n| (uid_n(100 + n), [n; 32])).collect();
+    let page = carry(&mover, &ctrl, (0, 1, 1), &full, claimed.as_bytes()).payload;
+    let mut frame = msg::plain_header(mover.uid(), page.len()).to_vec();
+    frame.extend_from_slice(&page);
+    ctrl.remote.shared.process_datagram(&frame, FROM);
+    assert_eq!(ctrl.events.take(), vec![]);
+    for target in [uid_n(50), DeviceUid::ZERO] {
+        let mut page = carry(&mover, &ctrl, (0, 1, 1), &units, claimed.as_bytes());
+        page.payload[4..20].copy_from_slice(target.as_bytes());
+        assert_eq!(sent(&page), vec![], "{target:?}");
+    }
 }

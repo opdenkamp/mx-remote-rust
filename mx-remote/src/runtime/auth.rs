@@ -10,7 +10,9 @@ use crate::auth::crypto::{fingerprint, Key, Nonce24};
 use crate::auth::engine::Outbound;
 use crate::auth::msg;
 use crate::auth::store::{Epoch, Pin};
-use crate::auth::{lock, AuthMode, ClaimCode, MoveGrant, PairFlags, PairKey, PairingCode};
+use crate::auth::{
+    lock, AuthMode, CarryFrame, ClaimCode, MoveGrant, PairFlags, PairKey, PairingCode,
+};
 use crate::wire::{op, Addressee, DeviceUid};
 
 /// A keyed peer: a unit that holds the mesh keys.
@@ -368,6 +370,22 @@ pub struct AuthFrame {
     pub seq: u32,
     /// The 0x5A payload.
     pub payload: Vec<u8>,
+}
+
+/// One CARRY page, opened
+/// ([`Remote::auth_open_carry`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct CarryPage {
+    /// Its number, from 0.
+    pub page: u8,
+    /// The pages of the batch.
+    pub pages: u8,
+    /// Its seq, which the KEY_ACK for it names: `page + 1`.
+    pub seq: u32,
+    /// Its share of the units the controller brings along, with their
+    /// public keys.
+    pub entries: Vec<(DeviceUid, [u8; 32])>,
 }
 
 /// When an unacked key-management frame goes again: every 2 s four times,
@@ -837,6 +855,43 @@ impl Remote {
             to: requester,
             seq: 0,
             payload: msg::move_reply(requester, false, &msg::rejected_grant(unit)),
+        })
+    }
+
+    /// Opens a CARRY page ([`AuthEvent::Carry`](crate::AuthEvent::Carry))
+    /// under the pair key with its sender, whose public key is
+    /// `from_public`, as [`Remote::auth_build_key`] takes `claimed`: the key
+    /// its KEY went under.
+    pub fn auth_open_carry(
+        &self,
+        frame: &CarryFrame,
+        from_public: &[u8; 32],
+        claimed: Option<&PairKey>,
+    ) -> Result<CarryPage, ControlError> {
+        let pair_key = self.pair_key_with(frame.sender(), from_public, claimed)?;
+        let entries =
+            frame
+                .page
+                .unlock(&frame.header, &pair_key)
+                .ok_or(ControlError::InvalidRequest(
+                    "the CARRY does not open under this pair key",
+                ))?;
+        Ok(CarryPage {
+            page: frame.page.page,
+            pages: frame.page.pages,
+            seq: frame.page.seq,
+            entries,
+        })
+    }
+
+    /// Builds the KEY_ACK of `seq` for `to`, naming this client's current
+    /// epoch: the answer to a CARRY page, sent for every copy.
+    pub fn auth_build_key_ack(&self, to: DeviceUid, seq: u32) -> Result<AuthFrame, ControlError> {
+        let epoch = lock(self.auth_engine()?).epoch();
+        Ok(AuthFrame {
+            to,
+            seq,
+            payload: msg::key_ack(to, epoch, seq),
         })
     }
 
