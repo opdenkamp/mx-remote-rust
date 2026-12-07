@@ -1306,23 +1306,16 @@ impl Engine {
     fn plain_from_member(&mut self, frame: &[u8], sender: DeviceUid, now: Instant) -> Verdict {
         let opcode = u16_at(frame, 20).unwrap_or(u16::MAX);
         let quiet = self.quiet_since(sender, now) >= PRESENCE_AFTER;
-        if opcode != OP_HELLO && quiet {
+        // Every 0x5A op but RESPONSE and KEY_ACK goes unsigned by design: a
+        // lock under the pair key, or the op's own checks, authenticate it.
+        let plain_by_design = opcode == AUTH_OPCODE
+            && frame
+                .get(HEADER_LEN)
+                .is_some_and(|op| !matches!(*op, auth_op::RESPONSE | auth_op::KEY_ACK));
+        if !plain_by_design && opcode != OP_HELLO && quiet {
             self.count_plain(sender, now);
         }
-        let key_management = opcode == AUTH_OPCODE
-            && matches!(
-                frame.get(HEADER_LEN).copied(),
-                Some(
-                    auth_op::CHALLENGE
-                        | auth_op::PUBKEY
-                        | auth_op::KEY
-                        | auth_op::MEMBERS
-                        | auth_op::HANDOVER
-                        | auth_op::PAIR
-                        | auth_op::SUCCESSION
-                )
-            );
-        if key_management || (opcode == OP_HELLO && quiet) {
+        if plain_by_design || (opcode == OP_HELLO && quiet) {
             Verdict::Pass {
                 frame: Vec::new(),
                 verified: false,

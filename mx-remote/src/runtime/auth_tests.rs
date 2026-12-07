@@ -1460,3 +1460,28 @@ fn a_carried_list_opens_under_the_movers_pair_key() {
         assert_eq!(sent(&page), vec![], "{target:?}");
     }
 }
+
+/// The controller that carries its units is a keyed peer by then, as this
+/// client just paired it; CARRY goes unsigned by design, so it is reported
+/// all the same.
+#[test]
+fn a_carry_from_a_keyed_peer_is_reported() {
+    let (ctrl, mover, _) = admission();
+    let ctrl_public = ctrl.remote.auth_public_key().expect("auth");
+    let mover_public = mover.remote.auth_public_key().expect("auth");
+    ctrl.remote
+        .auth_set_key_controller(&KeyControllerState::new(
+            (1, [0xC0; 32]),
+            AuthMode::Enforced,
+            vec![(ctrl.uid(), ctrl_public), (mover.uid(), mover_public)],
+        ))
+        .expect("auth");
+    ctrl.events.take();
+    let page = carry(&mover, &ctrl, (0, 1, 1), &[], &[0x11; 32]);
+    let _ = mover.remote.auth_send(&page);
+    ctrl.hear(&mover);
+    assert!(matches!(
+        ctrl.events.take()[..],
+        [AuthEvent::Carry { from, .. }] if from == mover.uid()
+    ));
+}

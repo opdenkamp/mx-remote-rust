@@ -620,15 +620,9 @@ fn a_plain_frame_from_a_keyed_member() {
     let mut m = Member::paired(&mut c, AuthMode::Signing);
     assert_eq!(m.receive(&ping(OTHER)), Verdict::Drop);
     assert_eq!(m.receive(&hello(OTHER)), Verdict::Drop);
-    for op in [
-        auth_op::CHALLENGE,
-        auth_op::PUBKEY,
-        auth_op::KEY,
-        auth_op::MEMBERS,
-        auth_op::HANDOVER,
-        auth_op::PAIR,
-        auth_op::SUCCESSION,
-    ] {
+    let by_design =
+        (0..=auth_op::CARRY).filter(|op| ![auth_op::RESPONSE, auth_op::KEY_ACK].contains(op));
+    for op in by_design.clone() {
         let f = auth(OTHER, &[op, 0, 0, 0]);
         assert_eq!(passed(&m.receive(&f)), Some((false, false)), "op {op}");
     }
@@ -642,6 +636,10 @@ fn a_plain_frame_from_a_keyed_member() {
 
     m.later(PRESENCE_AFTER);
     assert_eq!(passed(&m.receive(&hello(OTHER))), Some((false, false)));
+    for op in by_design {
+        let f = auth(OTHER, &[op, 0, 0, 0]);
+        assert_eq!(passed(&m.receive(&f)), Some((false, false)), "op {op}");
+    }
     assert_eq!(m.receive(&ping(OTHER)), Verdict::Drop);
     assert_eq!(m.engine.plain_frames(OTHER, m.now), (1, 0));
 }
