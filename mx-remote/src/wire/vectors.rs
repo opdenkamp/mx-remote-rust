@@ -235,6 +235,25 @@ fn edid_profile_frame() {
     );
 }
 
+/// The firmware's vectors for `mxr_unit_command` (`ALIGN(4)`, 20 bytes) then
+/// `mxr_unit_link` (`PACKED`, 36 bytes): the bay's mode and number, then the
+/// linked serial and bay name, each NUL-padded to 17 bytes.
+#[test]
+fn unit_link_payload() {
+    let link = build_unit_link(SOURCE_UID, false, 8, "P8SN1271208", "Output 1");
+    assert_eq!(
+        hex_of(&link),
+        "101112131415161718191a1b1c1d1e1f0500000000085038534e313237313230380000000000\
+         004f75747075742031000000000000000000"
+    );
+    let unlink = build_unit_link(SOURCE_UID, true, 0, "", "");
+    assert_eq!(
+        hex_of(&unlink),
+        "101112131415161718191a1b1c1d1e1f05000000010000000000000000000000000000000000\
+         000000000000000000000000000000000000"
+    );
+}
+
 #[test]
 fn reboot_frame() {
     let payload = build_target_only(TEST_UID);

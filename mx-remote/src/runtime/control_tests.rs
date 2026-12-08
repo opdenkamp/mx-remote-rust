@@ -3627,8 +3627,8 @@ fn a_bay_link_names_both_ends() {
     assert_eq!(&p[22..56], &[0; 34], "empty names clear the link");
 }
 
-/// A link goes only to a unit that takes one, about a bay it has, and names
-/// only what the unit's bay report can carry back.
+/// A link goes only to a device that takes one, about a bay it has, and names
+/// only what the bay report can carry back.
 #[test]
 fn a_bay_link_the_unit_could_not_take_is_refused() {
     let f = Fixture::new();
@@ -3678,10 +3678,6 @@ fn a_bay_link_the_unit_could_not_take_is_refused() {
         Err(ControlError::Unsupported(_))
     ));
     assert!(matches!(
-        f.remote.link_bay(BayUid::new(matrix, 1), to),
-        Err(ControlError::Unsupported(_))
-    ));
-    assert!(matches!(
         f.remote.link_bay(BayUid::new(unit, 9), BayUid::new(old, 2)),
         Err(ControlError::UnknownBay(_))
     ));
@@ -3696,6 +3692,11 @@ fn a_bay_link_the_unit_could_not_take_is_refused() {
         ));
     }
     assert!(f.tap.frames().is_empty(), "a refused link was sent");
+
+    f.remote
+        .link_bay(BayUid::new(matrix, 1), to)
+        .expect("a member that is not a OneIP unit takes a link");
+    assert_eq!(f.tap.frames().len(), 1);
 }
 
 /// The power save level goes out as the settings block's last byte, and AES67

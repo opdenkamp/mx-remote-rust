@@ -360,8 +360,9 @@ fn unit_command_of(
     ))
 }
 
-/// A [`UnitCommandKind::LINK`] for the bay behind `uid`, once its device is
-/// a OneIP unit that takes one.
+/// A [`UnitCommandKind::LINK`] for the bay behind `uid`, once its device
+/// announces a protocol that takes one. Any mesh member does from there, a
+/// OneIP unit or not.
 fn unit_link_of(
     state: &State,
     uid: BayUid,
@@ -369,11 +370,8 @@ fn unit_link_of(
     linked_bay: &str,
 ) -> Result<Command, ControlError> {
     let (d, bay) = bay_of(state, uid)?;
-    if !d.is_v2ip() {
-        return Err(ControlError::Unsupported("the device is not a OneIP unit"));
-    }
     if d.hello.supported_protocol < UNIT_LINK_PROTOCOL {
-        return Err(ControlError::Unsupported("the unit predates bay links"));
+        return Err(ControlError::Unsupported("the device predates bay links"));
     }
     let output = if bay.is_output() {
         true
@@ -2097,16 +2095,17 @@ impl Remote {
         })
     }
 
-    /// Links a OneIP unit's bay to a bay of another device, as an installer
-    /// does when one is wired to the other, such as an output to an
-    /// amplifier zone.
+    /// Links a device's bay to a bay of another device, as an installer does
+    /// when one is wired to the other, such as an output to an amplifier
+    /// zone. Any mesh member from protocol 0x38 takes it, a OneIP unit or
+    /// not; an older one ignores it, so it is refused.
     ///
-    /// Refused for a unit below protocol 0x38, which ignores the command; for
-    /// a bay that is neither an input nor an output; and for a linked device
-    /// without a serial, or whose serial or bay name exceeds the 15
-    /// characters its unit reports. Nothing acknowledges it: the unit reports
+    /// Also refused for a bay that is neither an input nor an output, and for
+    /// a linked device without a serial, or whose serial or bay name exceeds
+    /// the 15 characters the bay report carries. The device takes the command
+    /// only from its mesh controller or a management application, which this
+    /// client announces itself as. Nothing acknowledges it: the device reports
     /// its bay at once when the link changed, and [`Event::BayLinked`] follows.
-    /// Otherwise as [`Remote::upgrade_unit_fpga`].
     pub fn link_bay(&self, bay: BayUid, to: BayUid) -> Result<(), ControlError> {
         self.shared.command(move |state| {
             let (_, far) = bay_of(state, to)?;
@@ -2123,7 +2122,7 @@ impl Remote {
         })
     }
 
-    /// Clears the link of a OneIP unit's bay. As [`Remote::link_bay`].
+    /// Clears the link of a device's bay. As [`Remote::link_bay`].
     pub fn unlink_bay(&self, bay: BayUid) -> Result<(), ControlError> {
         self.shared
             .command(move |state| unit_link_of(state, bay, "", ""))
