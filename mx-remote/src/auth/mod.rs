@@ -19,6 +19,7 @@ pub(crate) mod store;
 
 pub use claim::{
     ClaimCode, InvalidClaimCode, InvalidPairingCode, PairFlags, PairKey, Pairing, PairingCode,
+    PasswordSalt,
 };
 pub(crate) use engine::JoinFrom;
 pub use engine::{AuthEvent, CarryFrame, MoveGrant};

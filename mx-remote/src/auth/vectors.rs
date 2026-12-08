@@ -523,6 +523,138 @@ const PAKE_REPLY: &str = "0d0d0000101112131415161718191a1b1c1d1e1f\
                           7c16f3318c9480448b135a53b76f7ec944e7fd3510b0e88f9130b0028c980548\
                           a0a1a2a3a4a5a6a7a8a9aaabacadaeaf4198ca19860bdac62a30d6dc85c95dff";
 
+// A password run from the firmware: controller run(0x10), its secret
+// run(0x80) and scalar run(0x40); unit run(0x20), its secret run(0xA0) and
+// scalar run(0x60); sid run(0x30); the unit's flags CLAIM | SCREEN | OTP |
+// PASSWORD; the password "correct horse battery staple", salt run(0x00) and
+// 4096 iterations.
+const PASSWORD_PRS: &str = "c4120a097ae5a3c78f702c4c8a719bc2fc0ede03832cf915ca8d96da09a68f66";
+const PASSWORD_CI: &str = "101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f\
+                           000102030405060708090a0b0c0d0e0f00100000";
+const PASSWORD_UNIT_PUBLIC: &str =
+    "605a725d2a4adfeeb1a29e17edd621c1b7593ee8cdbc44ac6c4ab6e2f805d23c";
+const PASSWORD_G: &str = "e29d2292fe819034c8be84b7f43b7a1976d33b8b0854b3e91fbe34c6949c3e72";
+const PASSWORD_YA: &str = "f1002709f0b255c7488c966aedd901696f8e78242d32d2223e58b36a44f1594e";
+const PASSWORD_YB: &str = "6d0923ea0e36a399d1c535052112037213fd6131a16a5d0199d1d2aeea75d176";
+const PASSWORD_K: &str = "e0ca85942cfd5ea8ad27c595feab13b6696a2dea2a4bc21edf8a553acc63391c";
+const PASSWORD_ISK: &str = "b5ff20e0f2bbfcfd9f5f3d9c65a3d92ec0d3b4a846e3dd5463e1d7aeaef5d5b2\
+                            18aaea43abaca44573c0ec4d92982bedbb042d40d9eba1ff87ff0136d556e76a";
+const PASSWORD_TB: &str = "427527e65e33aab95271aa9cc50a5500";
+const PASSWORD_PAIR_KEY: &str = "56dd0e4c694b597f70f2718f90b4b7a287fefb6958646d767f99969e058a44b2";
+
+/// PBKDF2-HMAC-SHA256 with a 32-byte output: a single block.
+fn pbkdf2(password: &[u8], salt: &[u8], iterations: u32) -> [u8; 32] {
+    use hmac::{Hmac, Mac};
+    let prf = |parts: &[&[u8]]| -> [u8; 32] {
+        let mut mac = Hmac::<sha2::Sha256>::new_from_slice(password).expect("any key length");
+        for part in parts {
+            mac.update(part);
+        }
+        mac.finalize().into_bytes().into()
+    };
+    let mut u = prf(&[salt, &1u32.to_be_bytes()]);
+    let mut out = u;
+    for _ in 1..iterations {
+        u = prf(&[&u]);
+        out.iter_mut().zip(u).for_each(|(o, b)| *o ^= b);
+    }
+    out
+}
+
+/// The firmware's password run: the login verifier, the channel identifier
+/// and every CPace value match, and the engine agrees the same pair key.
+#[test]
+fn a_password_run_agrees_the_pair_key() {
+    use super::claim::{PairFlags, PairKey, PasswordSalt};
+    use super::cpace;
+    use super::crypto::pake_tag;
+    use super::engine::{pake_ci_password, AuthEvent, Engine, JoinFrom};
+    use std::cell::Cell;
+
+    thread_local! {
+        static CALL: Cell<usize> = const { Cell::new(0) };
+    }
+    /// The controller's secret, then the sid, then its scalar; a session
+    /// number is filled with ones.
+    fn scripted(buf: &mut [u8]) {
+        if buf.len() == 4 {
+            buf.fill(1);
+            return;
+        }
+        let start: u8 = CALL.with(|c| {
+            let n = c.get();
+            c.set(n + 1);
+            [0x80, 0x30, 0x40][n]
+        });
+        for (i, b) in buf.iter_mut().enumerate() {
+            *b = start.wrapping_add(i as u8);
+        }
+    }
+
+    let unit_uid = DeviceUid::from_array(run(0x20));
+    let unit = KeyPair::from_secret(run(0xA0));
+    assert_eq!(unit.public().to_vec(), unhex(PASSWORD_UNIT_PUBLIC));
+    let prs = pbkdf2(b"correct horse battery staple", &run::<16>(0x00), 4096);
+    assert_eq!(prs.to_vec(), unhex(PASSWORD_PRS));
+    let salt = PasswordSalt::new(run(0x00), 4096).expect("in bounds");
+    let ci = pake_ci_password(controller(), unit_uid, &salt);
+    assert_eq!(ci.to_vec(), unhex_spaced(PASSWORD_CI));
+
+    let now = std::time::Instant::now();
+    let mut e = Engine::new(std::sync::Arc::new(NoStore), controller(), scripted, now);
+    let pake = e
+        .start_pake_password(unit_uid, unit.public(), &prs, &salt, now)
+        .expect("a run");
+    e.take_events();
+    assert_eq!(pake[..2], [auth_op::PAKE, msg::PAKE_FLAG_PASSWORD]);
+    let Some(AuthMsg::Pake {
+        sid,
+        public,
+        share: ya,
+        ..
+    }) = AuthMsg::parse(&pake)
+    else {
+        panic!("a PAKE");
+    };
+    assert_eq!(sid, run(0x30));
+    assert_eq!(public, *KeyPair::from_secret(run(0x80)).public());
+    assert_eq!(ya.to_vec(), unhex(PASSWORD_YA));
+
+    let g = cpace::calculate_generator(&prs, &ci, &sid);
+    assert_eq!(g.to_vec(), unhex(PASSWORD_G));
+    let yb = cpace::scalar_mult(&run(0x60), &g);
+    assert_eq!(yb.to_vec(), unhex(PASSWORD_YB));
+    let k = cpace::secret_point(&run(0x60), &ya).expect("not low order");
+    assert_eq!(k.to_vec(), unhex(PASSWORD_K));
+    let flags = PairFlags::from_wire(0x4D);
+    let ad_b = [&unit.public()[..], &[flags.to_wire()]].concat();
+    let isk = cpace::isk(&sid, &k, &ya, &public, &yb, &ad_b);
+    assert_eq!(isk.to_vec(), unhex_spaced(PASSWORD_ISK));
+    let tag = pake_tag(&isk);
+    assert_eq!(tag.to_vec(), unhex(PASSWORD_TB));
+    let unit_key = unit.pake_pair_key(&public, &isk).expect("pair key");
+    assert_eq!(unit_key.to_vec(), unhex(PASSWORD_PAIR_KEY));
+
+    let reply = msg::pake_reply(controller(), 0x4D, unit.public(), &yb, &sid, &tag);
+    let mut out = Vec::new();
+    e.on_auth(
+        &auth_frame(unit_uid, &reply),
+        false,
+        controller(),
+        JoinFrom::Ignored,
+        now,
+        &mut out,
+    );
+    assert_eq!(
+        e.take_events(),
+        vec![AuthEvent::PakeAgreed {
+            from: unit_uid,
+            flags,
+            key: PairKey::from_bytes(unit_key),
+        }]
+    );
+}
+
 fn unhex_spaced(s: &str) -> Vec<u8> {
     unhex(&s.split_whitespace().collect::<String>())
 }
@@ -655,6 +787,32 @@ fn a_pake_run_agrees_the_pair_key() {
     }
 }
 
+/// SALT and the PASSWORD flag, on the specification's layout alone.
+#[test]
+fn salt_and_the_password_flag() {
+    use super::claim::PairFlags;
+    let salt: [u8; 16] = run(0x90);
+    let p = msg::salt(controller(), &salt, 0x0001_2345);
+    assert_eq!(p.len(), 40);
+    assert_eq!(p[..4], [auth_op::SALT, 0, 0, 0]);
+    assert_eq!(p[4..20], *controller().as_bytes());
+    assert_eq!(p[20..36], salt);
+    assert_eq!(p[36..], [0x45, 0x23, 0x01, 0x00]);
+    assert_eq!(
+        AuthMsg::parse(&p),
+        Some(AuthMsg::Salt {
+            target: controller(),
+            salt,
+            iterations: 0x0001_2345,
+        })
+    );
+    assert_eq!(AuthMsg::parse(&p[..39]), None);
+
+    let password = PairFlags::from_wire(0x40);
+    assert!(password.password && !password.claim);
+    assert_eq!(password.to_wire(), 0x40);
+}
+
 /// JOIN and SHOW_CODE, and the flags byte PUBKEY and JOIN carry. No reference
 /// peer builds these, so they rest on the specification's layout alone.
 #[test]
@@ -668,6 +826,7 @@ fn join_show_code_and_the_flags_byte() {
         otp: true,
         upgrade: true,
         pinned: false,
+        password: false,
     };
     let join = msg::join(flags, &public, None);
     assert_eq!(join.len(), 52);

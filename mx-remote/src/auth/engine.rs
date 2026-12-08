@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use super::claim::{ClaimCode, PairFlags, PairKey, PairingCode};
+use super::claim::{ClaimCode, PairFlags, PairKey, PairingCode, PasswordSalt};
 use super::cpace;
 use super::crypto::{ct_eq, pake_tag, EpochKeys, KeyPair, Public};
 use super::frame::{sign, Signed, STAMP_MASK};
@@ -42,6 +42,9 @@ const HOUR: Duration = Duration::from_secs(3600);
 
 /// The join requests a mesh controller holds.
 pub(crate) const JOINS_MAX: usize = 16;
+
+/// The units whose [`PasswordSalt`] a mesh controller holds.
+pub(crate) const SALTS_MAX: usize = 32;
 
 /// How long a join request is listed after its last JOIN.
 pub(crate) const JOIN_LISTED: Duration = Duration::from_secs(120);
@@ -169,9 +172,11 @@ pub enum AuthEvent {
         key_id: u32,
     },
     /// A unit answered this client's PAKE
-    /// ([`Remote::auth_build_pake`](crate::Remote::auth_build_pake)) with the
-    /// code the installer typed: `key` is the pair key with it, to store and
-    /// pass as `claimed` to every KEY, MEMBERS and HANDOVER for it.
+    /// ([`Remote::auth_build_pake`](crate::Remote::auth_build_pake),
+    /// [`Remote::auth_build_pake_password`](crate::Remote::auth_build_pake_password))
+    /// with the code or password the installer typed: `key` is the pair key
+    /// with it, to store and pass as `claimed` to every KEY, MEMBERS and
+    /// HANDOVER for it.
     PakeAgreed {
         /// The unit pairing.
         from: DeviceUid,
@@ -180,9 +185,11 @@ pub enum AuthEvent {
         /// The pair key with it.
         key: PairKey,
     },
-    /// A unit answered this client's PAKE under another code than the one
-    /// the installer typed, or its share was a low-order point. The run is
-    /// over: the installer may type the code again, which starts a new run.
+    /// A unit answered this client's PAKE under another code or password
+    /// than the one the installer typed, or its share was a low-order point.
+    /// The run is over: the installer may type it again, which starts a new
+    /// run. Wrong codes and wrong passwords count towards one lock on the
+    /// unit.
     WrongCode {
         /// The unit pairing.
         from: DeviceUid,
@@ -246,6 +253,18 @@ pub enum AuthEvent {
         from: DeviceUid,
         /// The page, still locked.
         frame: CarryFrame,
+    },
+    /// A unit with [`PairFlags::password`] told how it derives its login
+    /// verifier: after its PUBKEY to this client, or after a JOIN this mesh
+    /// controller lists, when it changed. Nothing authenticates it: a wrong
+    /// salt only makes the password run fail.
+    /// [`Remote::auth_password_salt`](crate::Remote::auth_password_salt)
+    /// keeps the latest.
+    PasswordSalt {
+        /// The unit.
+        from: DeviceUid,
+        /// Its salt and iteration count.
+        salt: PasswordSalt,
     },
 }
 
@@ -423,6 +442,8 @@ pub(crate) struct Engine {
     joins: HashMap<DeviceUid, Joining>,
     /// The CPace runs this unit started as the controller of the keys.
     pake_runs: HashMap<DeviceUid, PakeRun>,
+    /// The latest SALT of each unit, and when it arrived.
+    salts: HashMap<DeviceUid, (PasswordSalt, Instant)>,
 }
 
 impl core::fmt::Debug for Engine {
@@ -483,6 +504,20 @@ pub(crate) fn pake_ci(controller: DeviceUid, unit: DeviceUid) -> [u8; 32] {
     let mut ci = [0u8; 32];
     ci[..16].copy_from_slice(controller.as_bytes());
     ci[16..].copy_from_slice(unit.as_bytes());
+    ci
+}
+
+/// CPace's channel identifier for a password run: [`pake_ci`], then the
+/// unit's salt and iteration count.
+pub(crate) fn pake_ci_password(
+    controller: DeviceUid,
+    unit: DeviceUid,
+    salt: &PasswordSalt,
+) -> [u8; 52] {
+    let mut ci = [0u8; 52];
+    ci[..32].copy_from_slice(&pake_ci(controller, unit));
+    ci[32..48].copy_from_slice(salt.salt());
+    ci[48..].copy_from_slice(&salt.iterations().to_le_bytes());
     ci
 }
 
@@ -547,6 +582,7 @@ impl Engine {
             verified_frames: 0,
             signs_for: std::collections::HashSet::new(),
             joins: HashMap::new(),
+            salts: HashMap::new(),
             pake_runs: HashMap::new(),
             moving: Vec::new(),
             locked_until: None,
@@ -886,6 +922,7 @@ impl Engine {
             otp: false,
             upgrade: false,
             pinned: self.rec.pin.is_some(),
+            password: false,
         }
     }
 
@@ -925,6 +962,34 @@ impl Engine {
         code: &PairingCode,
         now: Instant,
     ) -> Option<Vec<u8>> {
+        let ci = pake_ci(self.me, member);
+        self.start_run(member, member_public, code.as_ascii(), &ci, 0, now)
+    }
+
+    /// [`Engine::start_pake`] under the unit's login verifier `verifier`,
+    /// which it derives with `salt`.
+    pub(crate) fn start_pake_password(
+        &mut self,
+        member: DeviceUid,
+        member_public: &Public,
+        verifier: &[u8; 32],
+        salt: &PasswordSalt,
+        now: Instant,
+    ) -> Option<Vec<u8>> {
+        let ci = pake_ci_password(self.me, member, salt);
+        let flags = msg::PAKE_FLAG_PASSWORD;
+        self.start_run(member, member_public, verifier, &ci, flags, now)
+    }
+
+    fn start_run(
+        &mut self,
+        member: DeviceUid,
+        member_public: &Public,
+        prs: &[u8],
+        ci: &[u8],
+        flags: u8,
+        now: Instant,
+    ) -> Option<Vec<u8>> {
         let keys = self.key_pair();
         if !keys.pairs_with(member_public) {
             return None;
@@ -934,7 +999,7 @@ impl Engine {
         (self.random)(&mut sid);
         let mut scalar = [0u8; 32];
         (self.random)(&mut scalar);
-        let g = cpace::calculate_generator(code.as_ascii(), &pake_ci(self.me, member), &sid);
+        let g = cpace::calculate_generator(prs, ci, &sid);
         let share = cpace::scalar_mult(&scalar, &g);
         self.pake_runs.remove(&member);
         if self.pake_runs.len() >= PAKE_RUNS_MAX {
@@ -957,7 +1022,7 @@ impl Engine {
                 started: now,
             },
         );
-        Some(msg::pake(member, &sid, &public, &share))
+        Some(msg::pake(member, flags, &sid, &public, &share))
     }
 
     /// Takes a PAKE_REPLY to a run this unit holds with `sender`. A reply for
@@ -996,6 +1061,36 @@ impl Engine {
             },
             None => AuthEvent::WrongCode { from: sender },
         });
+    }
+
+    /// Keeps a unit's SALT: one to this client answers its PAIR, one to
+    /// every unit follows a JOIN, kept only from a unit whose request this
+    /// mesh controller holds.
+    fn take_salt(&mut self, sender: DeviceUid, to_me: bool, salt: PasswordSalt, now: Instant) {
+        if !to_me && !self.joins.contains_key(&sender) {
+            return;
+        }
+        let changed = self.salts.get(&sender).map(|(s, _)| *s) != Some(salt);
+        if !self.salts.contains_key(&sender) && self.salts.len() >= SALTS_MAX {
+            let oldest = self
+                .salts
+                .iter()
+                .min_by_key(|(_, (_, heard))| *heard)
+                .map(|(u, _)| *u);
+            if let Some(oldest) = oldest {
+                self.salts.remove(&oldest);
+            }
+        }
+        self.salts.insert(sender, (salt, now));
+        if to_me || changed {
+            self.events
+                .push(AuthEvent::PasswordSalt { from: sender, salt });
+        }
+    }
+
+    /// The latest SALT `peer` sent.
+    pub(crate) fn password_salt(&self, peer: DeviceUid) -> Option<PasswordSalt> {
+        self.salts.get(&peer).map(|(s, _)| *s)
     }
 
     fn hear_join(&mut self, sender: DeviceUid, join_from: JoinFrom, join: Heard, now: Instant) {
@@ -1574,6 +1669,13 @@ impl Engine {
             }
             AuthMsg::MoveReply { flags, grant, .. } if target == self.me => {
                 self.take_move_reply(sender, flags, grant);
+            }
+            AuthMsg::Salt {
+                salt, iterations, ..
+            } => {
+                if let Some(salt) = PasswordSalt::new(salt, iterations) {
+                    self.take_salt(sender, target == self.me, salt, now);
+                }
             }
             AuthMsg::Carry(page) if target == self.me && carry_shaped(&page) => {
                 self.events.push(AuthEvent::Carry {

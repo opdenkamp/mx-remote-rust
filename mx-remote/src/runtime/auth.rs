@@ -11,7 +11,7 @@ use crate::auth::engine::Outbound;
 use crate::auth::msg;
 use crate::auth::store::{Epoch, Pin};
 use crate::auth::{
-    lock, AuthMode, CarryFrame, ClaimCode, MoveGrant, PairFlags, PairKey, PairingCode,
+    lock, AuthMode, CarryFrame, ClaimCode, MoveGrant, PairFlags, PairKey, PairingCode, PasswordSalt,
 };
 use crate::wire::{op, Addressee, DeviceUid};
 
@@ -89,6 +89,9 @@ pub struct AuthJoin {
     pub fingerprint: String,
     /// When its last JOIN arrived.
     pub heard: Instant,
+    /// How it derives its login verifier, with [`PairFlags::password`]: what
+    /// its latest SALT carried.
+    pub salt: Option<PasswordSalt>,
 }
 
 impl Shared {
@@ -212,8 +215,8 @@ impl Remote {
             return Vec::new();
         };
         let state = super::lock(&self.shared.state);
-        let joins = lock(auth).joins(Instant::now());
-        joins
+        let e = lock(auth);
+        e.joins(Instant::now())
             .into_iter()
             .filter(|(uid, _)| !state.is_member(*uid))
             .map(|(uid, j)| AuthJoin {
@@ -223,6 +226,7 @@ impl Remote {
                 other_mesh: j.other_mesh,
                 fingerprint: fingerprint(&j.public),
                 heard: j.heard,
+                salt: e.password_salt(uid),
             })
             .collect()
     }
@@ -622,6 +626,43 @@ impl Remote {
                 "a low-order public key refuses pairing",
             ))?,
         })
+    }
+
+    /// Starts pairing `member` by its login password, as
+    /// [`Remote::auth_build_pake`] does by a pairing code. Send it only to a
+    /// unit whose latest PUBKEY or JOIN carried [`PairFlags::password`].
+    /// `verifier` is its login verifier, derived from the password the
+    /// installer typed with `salt`, the unit's
+    /// ([`AuthEvent::PasswordSalt`](crate::AuthEvent::PasswordSalt),
+    /// [`Remote::auth_password_salt`]). The answer arrives as
+    /// [`AuthEvent::PakeAgreed`](crate::AuthEvent::PakeAgreed) or
+    /// [`AuthEvent::WrongCode`](crate::AuthEvent::WrongCode).
+    pub fn auth_build_pake_password(
+        &self,
+        member: DeviceUid,
+        member_public: &[u8; 32],
+        verifier: &[u8; 32],
+        salt: &PasswordSalt,
+    ) -> Result<AuthFrame, ControlError> {
+        let auth = self.auth_engine()?;
+        let payload =
+            lock(auth).start_pake_password(member, member_public, verifier, salt, Instant::now());
+        self.shared.deliver_auth_events();
+        Ok(AuthFrame {
+            to: member,
+            seq: 0,
+            payload: payload.ok_or(ControlError::InvalidRequest(
+                "a low-order public key refuses pairing",
+            ))?,
+        })
+    }
+
+    /// The latest salt and iteration count `peer` sent
+    /// ([`AuthEvent::PasswordSalt`](crate::AuthEvent::PasswordSalt)).
+    pub fn auth_password_salt(&self, peer: DeviceUid) -> Option<PasswordSalt> {
+        let auth = self.shared.auth.as_ref()?;
+        let salt = lock(auth).password_salt(peer);
+        salt
     }
 
     /// Builds a KEY for `member`, locked under the pair key with it: `claimed`

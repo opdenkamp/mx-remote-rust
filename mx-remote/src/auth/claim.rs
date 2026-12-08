@@ -258,6 +258,11 @@ pub struct PairFlags {
     /// It holds another mesh's keys: it takes a KEY only with a code,
     /// whatever the other flags say.
     pub pinned: bool,
+    /// It pairs by CPace under its login password too
+    /// ([`Remote::auth_build_pake_password`](crate::Remote::auth_build_pake_password)),
+    /// default password included. It sends its [`PasswordSalt`] after every
+    /// PUBKEY and JOIN.
+    pub password: bool,
 }
 
 const FLAG_CLAIM: u8 = 1;
@@ -266,6 +271,7 @@ const FLAG_SCREEN: u8 = 4;
 const FLAG_OTP: u8 = 8;
 const FLAG_UPGRADE: u8 = 0x10;
 const FLAG_PINNED: u8 = 0x20;
+const FLAG_PASSWORD: u8 = 0x40;
 
 impl PairFlags {
     pub(crate) fn from_wire(b: u8) -> Self {
@@ -276,6 +282,7 @@ impl PairFlags {
             otp: b & FLAG_OTP != 0,
             upgrade: b & FLAG_UPGRADE != 0,
             pinned: b & FLAG_PINNED != 0,
+            password: b & FLAG_PASSWORD != 0,
         }
     }
 
@@ -287,6 +294,7 @@ impl PairFlags {
             (self.otp, FLAG_OTP),
             (self.upgrade, FLAG_UPGRADE),
             (self.pinned, FLAG_PINNED),
+            (self.password, FLAG_PASSWORD),
         ]
         .into_iter()
         .filter(|(set, _)| *set)
@@ -303,6 +311,43 @@ impl PairFlags {
             None if self.claim && !self.open => Pairing::NeedsCode,
             _ => Pairing::Unclaimed,
         }
+    }
+}
+
+/// How a unit derives its login verifier from its password:
+/// PBKDF2-HMAC-SHA256 over the password's UTF-8 with this salt and iteration
+/// count, 32 bytes long. That verifier is what a password run
+/// ([`Remote::auth_build_pake_password`](crate::Remote::auth_build_pake_password))
+/// takes, and as secret as the password.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct PasswordSalt {
+    salt: [u8; 16],
+    iterations: u32,
+}
+
+impl PasswordSalt {
+    /// The fewest iterations taken.
+    pub const ITERATIONS_MIN: u32 = 4096;
+    /// The most iterations taken: a unit cannot make its controller spend
+    /// more.
+    pub const ITERATIONS_MAX: u32 = 65536;
+
+    /// `None` for an iteration count outside
+    /// [`ITERATIONS_MIN`](Self::ITERATIONS_MIN)..=[`ITERATIONS_MAX`](Self::ITERATIONS_MAX).
+    pub fn new(salt: [u8; 16], iterations: u32) -> Option<Self> {
+        (Self::ITERATIONS_MIN..=Self::ITERATIONS_MAX)
+            .contains(&iterations)
+            .then_some(Self { salt, iterations })
+    }
+
+    /// The salt.
+    pub const fn salt(&self) -> &[u8; 16] {
+        &self.salt
+    }
+
+    /// The iteration count.
+    pub const fn iterations(&self) -> u32 {
+        self.iterations
     }
 }
 

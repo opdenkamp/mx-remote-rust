@@ -1910,7 +1910,7 @@ fn a_unit_ignores_pake_and_cancel() {
     let ctrl = KeyPair::from_secret([0x51; 32]);
     m.auth(&auth(
         CTRL,
-        &msg::pake(ME, &[1; 16], ctrl.public(), &[9; 32]),
+        &msg::pake(ME, 0, &[1; 16], ctrl.public(), &[9; 32]),
     ));
     m.auth(&auth(CTRL, &msg::cancel(ME)));
     assert_eq!(m.sent(), vec![]);

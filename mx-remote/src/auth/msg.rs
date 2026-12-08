@@ -48,10 +48,14 @@ pub(crate) mod auth_op {
     pub(crate) const MOVE_REPLY: u8 = 16;
     pub(crate) const MOVE_GRANT: u8 = 17;
     pub(crate) const CARRY: u8 = 18;
+    pub(crate) const SALT: u8 = 19;
 }
 
 /// Set in MOVE_REPLY's flags: the old controller approved the move.
 pub(crate) const MOVE_FLAG_APPROVED: u8 = 1;
+
+/// Set in PAKE's flags: the run is under the unit's login verifier.
+pub(crate) const PAKE_FLAG_PASSWORD: u8 = 1;
 
 /// Set in KEY's flags: the key becomes current on receipt.
 pub(crate) const KEY_FLAG_ACTIVATE: u8 = 1;
@@ -79,6 +83,7 @@ const SUCCESSION_LEN: usize = 108;
 const PAKE_LEN: usize = 100;
 const PAKE_REPLY_LEN: usize = 116;
 const MOVE_REQUEST_LEN: usize = 68;
+const SALT_LEN: usize = 40;
 /// MOVE_REPLY and MOVE_GRANT: the common part, then a grant.
 const MOVE_GRANT_LEN: usize = COMMON_LEN + GRANT_LEN;
 
@@ -273,6 +278,14 @@ pub(crate) enum AuthMsg {
         target: DeviceUid,
         grant: Box<Grant>,
     },
+    /// ```text
+    /// 20 salt[16] | 36 u32 iterations
+    /// ```
+    Salt {
+        target: DeviceUid,
+        salt: [u8; 16],
+        iterations: u32,
+    },
 }
 
 impl AuthMsg {
@@ -422,6 +435,14 @@ impl AuthMsg {
                     grant: Box::new(array(p, COMMON_LEN)),
                 }
             }
+            auth_op::SALT => {
+                exact(SALT_LEN)?;
+                Self::Salt {
+                    target,
+                    salt: array(p, 20),
+                    iterations: u32_at(p, 36),
+                }
+            }
             _ => return None,
         })
     }
@@ -440,7 +461,8 @@ impl AuthMsg {
             | Self::Cancel { target }
             | Self::MoveRequest { target, .. }
             | Self::MoveReply { target, .. }
-            | Self::MoveGrant { target, .. } => *target,
+            | Self::MoveGrant { target, .. }
+            | Self::Salt { target, .. } => *target,
             Self::Join { .. } => DeviceUid::ZERO,
             Self::Key(k) => k.target,
             Self::Members(m) | Self::Carry(m) => m.target,
@@ -599,11 +621,27 @@ pub(crate) fn show_code(target: DeviceUid) -> Vec<u8> {
 }
 
 /// PAKE: the controller's half of a CPace run with `target`.
-pub(crate) fn pake(target: DeviceUid, sid: &Sid, public: &Public, share: &Public) -> Vec<u8> {
+pub(crate) fn pake(
+    target: DeviceUid,
+    flags: u8,
+    sid: &Sid,
+    public: &Public,
+    share: &Public,
+) -> Vec<u8> {
     let mut p = common(auth_op::PAKE, target, PAKE_LEN);
+    p[1] = flags;
     p.extend_from_slice(sid);
     p.extend_from_slice(public);
     p.extend_from_slice(share);
+    p
+}
+
+/// SALT: how a unit derives its login verifier, to `target` or every unit.
+#[cfg(test)]
+pub(crate) fn salt(target: DeviceUid, salt: &[u8; 16], iterations: u32) -> Vec<u8> {
+    let mut p = common(auth_op::SALT, target, SALT_LEN);
+    p.extend_from_slice(salt);
+    p.extend_from_slice(&iterations.to_le_bytes());
     p
 }
 

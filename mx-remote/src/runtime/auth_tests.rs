@@ -125,6 +125,11 @@ impl Unit {
 
     /// [`Unit::knows`], from a hello reporting the status bits `features`.
     fn knows_with(&self, other: &Unit, features: u32) {
+        self.knows_uid(other.uid(), features);
+    }
+
+    /// [`Unit::knows_with`], for a unit only its uid stands for.
+    fn knows_uid(&self, other: DeviceUid, features: u32) {
         let mut payload = Vec::new();
         payload.extend_from_slice(&AUTH_PROTOCOL.to_le_bytes());
         fixed_str(&mut payload, "Unit", 16);
@@ -133,7 +138,7 @@ impl Unit {
         payload.extend_from_slice(&features.to_le_bytes());
         let mut f = b"P8".to_vec();
         f.extend_from_slice(&1u16.to_le_bytes());
-        f.extend_from_slice(other.uid().as_bytes());
+        f.extend_from_slice(other.as_bytes());
         f.extend_from_slice(&op::SYS_HELLO.0.to_le_bytes());
         f.extend_from_slice(&(payload.len() as u16).to_le_bytes());
         f.extend_from_slice(&payload);
@@ -1038,6 +1043,20 @@ fn otp_answer(
     pake: &[u8],
     shown: &[u8],
 ) -> (Vec<u8>, [u8; 32]) {
+    let ci = crate::auth::engine::pake_ci(ctrl.uid(), unit_uid);
+    pake_answer(ctrl, unit_uid, unit, pake, (shown, &ci), 0x0D)
+}
+
+/// A unit's answer to `pake` under the run's PRS and CI, `run`, with its
+/// `flags`, as the datagram it sends, and the pair key it agreed.
+fn pake_answer(
+    ctrl: &Unit,
+    unit_uid: DeviceUid,
+    unit: &crate::auth::crypto::KeyPair,
+    pake: &[u8],
+    (prs, ci): (&[u8], &[u8]),
+    flags: u8,
+) -> (Vec<u8>, [u8; 32]) {
     use crate::auth::cpace;
     use crate::auth::msg::{self, AuthMsg};
     let Some(AuthMsg::Pake {
@@ -1046,10 +1065,9 @@ fn otp_answer(
     else {
         panic!("a PAKE");
     };
-    let flags = crate::PairFlags::from_wire(0x0D);
+    let flags = crate::PairFlags::from_wire(flags);
     let scalar = [0x62; 32];
-    let ci = crate::auth::engine::pake_ci(ctrl.uid(), unit_uid);
-    let g = cpace::calculate_generator(shown, &ci, &sid);
+    let g = cpace::calculate_generator(prs, ci, &sid);
     let yb = cpace::scalar_mult(&scalar, &g);
     let k = cpace::secret_point(&scalar, &share).expect("not low order");
     let mut ad_b = unit.public().to_vec();
@@ -1484,4 +1502,128 @@ fn a_carry_from_a_keyed_peer_is_reported() {
         ctrl.events.take()[..],
         [AuthEvent::Carry { from, .. }] if from == mover.uid()
     ));
+}
+
+/// A unit's SALT, `to` this client or to every unit, as the datagram it
+/// sends.
+fn salt_from(unit: DeviceUid, to: DeviceUid, salt: [u8; 16], iterations: u32) -> Vec<u8> {
+    let p = msg::salt(to, &salt, iterations);
+    let mut datagram = msg::plain_header(unit, p.len()).to_vec();
+    datagram.extend_from_slice(&p);
+    datagram
+}
+
+/// A unit's SALT is kept: one to this client always, one to every unit only
+/// after a JOIN this mesh controller lists, and neither with an iteration
+/// count outside the bounds.
+#[test]
+fn a_units_salt_is_kept_from_its_pubkey_or_join() {
+    let (ctrl, member, _) = admission();
+    ctrl.remote.set_mesh_controller(ctrl.uid());
+    let unit = member.uid();
+    let salt = crate::PasswordSalt::new([0x5A; 16], 10_000).expect("in bounds");
+    let heard = |datagram: &[u8]| {
+        ctrl.remote.shared.process_datagram(datagram, FROM);
+        ctrl.events.take()
+    };
+    let event = |salt| vec![AuthEvent::PasswordSalt { from: unit, salt }];
+
+    for iterations in [4095, 65537] {
+        assert_eq!(
+            heard(&salt_from(unit, ctrl.uid(), [0x5A; 16], iterations)),
+            vec![]
+        );
+    }
+    assert_eq!(
+        heard(&salt_from(unit, DeviceUid::ZERO, [0x5A; 16], 10_000)),
+        vec![]
+    );
+    assert_eq!(ctrl.remote.auth_password_salt(unit), None);
+    for _ in 0..2 {
+        assert_eq!(
+            heard(&salt_from(unit, ctrl.uid(), [0x5A; 16], 10_000)),
+            event(salt)
+        );
+    }
+    assert_eq!(ctrl.remote.auth_password_salt(unit), Some(salt));
+
+    let joining = Unit::new(31);
+    ctrl.knows(&joining);
+    let _ = joining.remote.auth_send_join();
+    ctrl.hear(&joining);
+    ctrl.events.take();
+    for iterations in [4096, 65536] {
+        let next = crate::PasswordSalt::new([0x5B; 16], iterations).expect("in bounds");
+        assert_eq!(
+            heard(&salt_from(
+                joining.uid(),
+                DeviceUid::ZERO,
+                [0x5B; 16],
+                iterations
+            )),
+            vec![AuthEvent::PasswordSalt {
+                from: joining.uid(),
+                salt: next
+            }],
+            "{iterations}"
+        );
+    }
+    let again = salt_from(joining.uid(), DeviceUid::ZERO, [0x5B; 16], 65536);
+    assert_eq!(heard(&again), vec![], "an unchanged SALT after a JOIN");
+    let listed = ctrl.remote.auth_joins();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].salt.map(|s| s.iterations()), Some(65536));
+
+    // The oldest goes once SALTS_MAX units are held.
+    for n in 0..crate::auth::engine::SALTS_MAX as u8 {
+        ctrl.knows_uid(uid_n(100 + n), 0);
+        heard(&salt_from(uid_n(100 + n), ctrl.uid(), [n; 16], 10_000));
+    }
+    assert_eq!(ctrl.remote.auth_password_salt(unit), None);
+    assert!(ctrl.remote.auth_password_salt(uid_n(100)).is_some());
+}
+
+/// The installer types the unit's login password: the controller's PAKE
+/// under the verifier agrees the pair key. A wrong password, or an answer
+/// as a code run, is a wrong code.
+#[test]
+fn a_unit_pairs_by_its_password() {
+    let (ctrl, member, _) = admission();
+    let unit = crate::auth::crypto::KeyPair::from_secret([0x61; 32]);
+    let salt = crate::PasswordSalt::new([0x5A; 16], 10_000).expect("in bounds");
+    let verifier = [0x77; 32];
+    let run = |answer: &[u8], ci: &[u8]| {
+        let pake = ctrl
+            .remote
+            .auth_build_pake_password(member.uid(), unit.public(), &verifier, &salt)
+            .expect("a run");
+        assert_eq!(pake.payload[..2], [auth_op::PAKE, 1]);
+        let (reply, key) = pake_answer(
+            &ctrl,
+            member.uid(),
+            &unit,
+            &pake.payload,
+            (answer, ci),
+            0x49,
+        );
+        ctrl.remote.shared.process_datagram(&reply, FROM);
+        (ctrl.events.take(), key)
+    };
+    let ci = crate::auth::engine::pake_ci_password(ctrl.uid(), member.uid(), &salt);
+    let (events, unit_key) = run(&verifier, &ci);
+    match &events[..] {
+        [AuthEvent::PakeAgreed { from, key, flags }] => {
+            assert_eq!(*from, member.uid());
+            assert!(flags.password && flags.claim && flags.otp);
+            assert_eq!(key.as_bytes(), &unit_key);
+        }
+        other => panic!("no agreement: {other:?}"),
+    }
+    let wrong = vec![AuthEvent::WrongCode { from: member.uid() }];
+    assert_eq!(run(&[0x78; 32], &ci).0, wrong);
+    let code_ci = crate::auth::engine::pake_ci(ctrl.uid(), member.uid());
+    assert_eq!(run(&verifier, &code_ci).0, wrong);
+    let other = crate::PasswordSalt::new([0x5A; 16], 10_001).expect("in bounds");
+    let other_ci = crate::auth::engine::pake_ci_password(ctrl.uid(), member.uid(), &other);
+    assert_eq!(run(&verifier, &other_ci).0, wrong);
 }
