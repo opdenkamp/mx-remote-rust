@@ -202,6 +202,17 @@ pub struct DeviceTreeEntry {
     pub depth: usize,
 }
 
+/// The far end a bay's link record names: a device's serial and the name of
+/// one of its bays, such as `Output 1`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct BayLinkRecord {
+    /// The serial of the linked device.
+    pub serial: String,
+    /// The name of the linked bay on that device.
+    pub bay: String,
+}
+
 /// What a bay is, and what is connected to it.
 ///
 /// A status this bay has never reported is `None`, which is not the same as
@@ -308,6 +319,12 @@ pub struct BayInfo {
     /// elsewhere that belongs to this one, such as the amplifier zone carrying
     /// a OneIP output's volume. [`BayInfo::volume`] is already read through it.
     pub linked_bay: Option<BayUid>,
+    /// The far end this bay's own link record names, as its device reported
+    /// it, or `None` when the record names none.
+    ///
+    /// Unlike [`linked_bay`](BayInfo::linked_bay) it is there whether or not
+    /// the far device is known, so a link to a device outside the mesh shows.
+    pub link: Option<BayLinkRecord>,
     /// The unit a OneIP bay stands for, or the zero uid.
     pub v2ip_uid: DeviceUid,
     /// What the source on an input is showing, as its unit last reported.
@@ -359,6 +376,10 @@ impl BayInfo {
             amp_settings: d.amp_settings,
             filtered: d.filtered.clone(),
             linked_bay: state.linked_bay(d.uid()),
+            link: state.link_record(d.uid()).map(|link| BayLinkRecord {
+                serial: link.linked_serial.clone(),
+                bay: link.linked_bay.clone(),
+            }),
             v2ip_uid: bay.v2ip_uid,
             content: d.content.clone(),
         }

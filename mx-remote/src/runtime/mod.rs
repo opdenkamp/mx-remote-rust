@@ -55,7 +55,7 @@ pub use auth::{
     AuthFrame, AuthJoin, AuthPeer, AuthResend, AuthStatus, CarryPage, KeyControllerState,
 };
 pub use control::ControlError;
-pub use info::{BayInfo, DeviceInfo, DeviceTreeEntry};
+pub use info::{BayInfo, BayLinkRecord, DeviceInfo, DeviceTreeEntry};
 use osd::OsdSender;
 #[cfg(feature = "proxy")]
 pub use proxy::{ProxyConfig, ProxyJoinStatus, ProxyResult};

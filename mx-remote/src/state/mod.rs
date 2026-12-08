@@ -363,11 +363,16 @@ impl State {
     /// what media the link carries, because that is read from both ends'
     /// features, but the far bay is addressable as soon as it is known.
     pub(crate) fn linked_bay(&self, uid: BayUid) -> Option<BayUid> {
-        let link = self.links.get(self.link_key(uid)?)?;
-        if !link.is_configured() {
-            return None;
-        }
+        let link = self.link_record(uid)?;
         self.bay_by_serial_and_name(&link.linked_serial, &link.linked_bay)
+    }
+
+    /// This bay's own link record, when it names a far end, whether or not
+    /// that end has been discovered.
+    pub(crate) fn link_record(&self, uid: BayUid) -> Option<&BayLink> {
+        self.links
+            .get(self.link_key(uid)?)
+            .filter(|link| link.is_configured())
     }
 
     /// The bay carrying the volume for `uid`, which is `uid` itself unless the

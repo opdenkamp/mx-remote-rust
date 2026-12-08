@@ -99,7 +99,9 @@ pub use event::{Event, EventHandler};
 pub use runtime::{
     AuthFrame, AuthJoin, AuthPeer, AuthResend, AuthStatus, CarryPage, KeyControllerState,
 };
-pub use runtime::{BayInfo, Config, ControlError, DeviceInfo, DeviceTreeEntry, Remote};
+pub use runtime::{
+    BayInfo, BayLinkRecord, Config, ControlError, DeviceInfo, DeviceTreeEntry, Remote,
+};
 #[cfg(feature = "proxy")]
 pub use runtime::{ProxyConfig, ProxyJoinStatus, ProxyResult};
 pub use rx::{lookup_svd, Svd};

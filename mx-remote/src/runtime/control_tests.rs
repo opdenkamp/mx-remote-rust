@@ -2209,6 +2209,30 @@ fn linked_to_amplifier() -> (Fixture, BayUid, BayUid) {
     (f, BayUid::new(oneip, 1), BayUid::new(amp, 1))
 }
 
+/// A link record shows on its bay as reported, also when it names a device
+/// outside the mesh, until a record naming no far end clears it.
+#[test]
+fn a_link_to_an_unknown_device_shows_its_record() {
+    let (f, output, _) = linked_to_amplifier();
+    let link = |f: &Fixture| f.remote.bay(output).expect("the output vanished").link;
+    let mut record = vec![0u8; 38];
+    record[0] = 1;
+    record[2..13].copy_from_slice(b"P8SN1271208");
+    record[18..26].copy_from_slice(b"Output 1");
+    f.feed(output.device, op::SYS_LINKS, &record);
+
+    let info = f.remote.bay(output).expect("the output vanished");
+    assert_eq!(info.linked_bay, None, "no device has that serial");
+    let shown = link(&f).expect("an unresolved link was hidden");
+    assert_eq!(shown.serial, "P8SN1271208");
+    assert_eq!(shown.bay, "Output 1");
+
+    record[2..34].fill(0);
+    record[18..26].copy_from_slice(b"Output 1");
+    f.feed(output.device, op::SYS_LINKS, &record);
+    assert_eq!(link(&f), None, "a record without a serial names no far end");
+}
+
 #[test]
 fn a_linked_output_reads_the_volume_of_the_zone_it_is_wired_to() {
     let (f, output, zone) = linked_to_amplifier();
@@ -2222,6 +2246,11 @@ fn a_linked_output_reads_the_volume_of_the_zone_it_is_wired_to() {
         info.linked_bay,
         Some(zone),
         "the output does not name the zone it is linked to"
+    );
+    let link = info.link.expect("the output's link record");
+    assert_eq!(
+        (link.serial.as_str(), link.bay.as_str()),
+        ("AMP00001", "Zone 1")
     );
     assert_eq!(
         info.volume.map(|v| v.volume()),
