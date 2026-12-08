@@ -3615,6 +3615,13 @@ fn a_unit_command_is_reported_with_its_network() {
     assert_eq!(n.gateway, Ipv4Addr::new(10, 1, 2, 254));
     assert_eq!(n.dns1, Ipv4Addr::new(8, 8, 4, 4));
     assert_eq!(n.dns2, Ipv4Addr::new(9, 9, 9, 10));
+
+    h.events.clear();
+    p[16] = UnitCommandKind::LINK.to_wire();
+    h.feed_proto(op::SYS_UNIT_COMMAND, 0x2C, &p);
+    let c = asked(&h).expect("no link was reported");
+    assert_eq!(c.command, UnitCommandKind::LINK);
+    assert_eq!(c.network, None, "a link's names read as addresses");
 }
 
 /// What a unit offers at each power save level follows its status message,

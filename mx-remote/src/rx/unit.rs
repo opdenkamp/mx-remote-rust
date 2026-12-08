@@ -79,6 +79,7 @@ pub(super) fn unit_command(state: &mut State, rx: &Rx<'_>, ev: &mut Vec<Event>) 
         flags: UnitCommandFlag::from_bits(p[UID_LEN + 1]),
         network: p
             .get(UNIT_COMMAND_SIZE..UNIT_COMMAND_SIZE + UNIT_NET_CONFIG_SIZE)
+            .filter(|_| p[UID_LEN] == UnitCommandKind::NET_CONFIG.to_wire())
             .map(net_config),
     };
     // A unit takes a command for itself only from management, and this
