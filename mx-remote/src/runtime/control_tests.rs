@@ -3557,6 +3557,147 @@ fn a_unit_command_the_unit_would_not_take_is_refused() {
     assert!(f.tap.frames().is_empty(), "a refused command was sent");
 }
 
+/// A link names the unit's bay by direction and number, and the linked bay by
+/// its device's serial and its name, each NUL-padded to 17 bytes. Every value
+/// differs from its neighbours', so a field moved or swapped shows.
+#[test]
+fn a_bay_link_names_both_ends() {
+    let f = Fixture::new();
+    let unit = uid_n(233);
+    let amp = uid_n(234);
+    f.everything(unit, 0x38, "LK0001");
+    let mut bays = bay_config_rec(
+        3,
+        1,
+        2,
+        "Output 3",
+        "Kitchen",
+        BayStatus::NONE,
+        BayFeatures::HDMI_OUT | BayFeatures::V2IP_SINK_LOCAL,
+    );
+    bays.extend_from_slice(&bay_config_rec(
+        4,
+        0,
+        5,
+        "Input 6",
+        "Bluray",
+        BayStatus::NONE,
+        BayFeatures::HDMI_IN | BayFeatures::V2IP_SOURCE_LOCAL,
+    ));
+    f.feed(unit, op::SYS_BAY_CONFIG, &bays);
+    f.everything(amp, 0x2C, "AMP0123456789AB");
+    f.connect();
+
+    let sent = |f: &Fixture| {
+        let frame = f.tap.frames().pop().expect("nothing reached the gate");
+        assert_eq!(&frame[20..22], &op::SYS_UNIT_COMMAND.0.to_le_bytes());
+        assert_eq!(&frame[2..4], &0x2Cu16.to_le_bytes(), "the stamp");
+        frame[HEADER_LEN..].to_vec()
+    };
+    let padded = |s: &str| {
+        let mut field = s.as_bytes().to_vec();
+        field.resize(17, 0);
+        field
+    };
+
+    f.tap.clear();
+    f.remote
+        .link_bay(BayUid::new(unit, 3), BayUid::new(amp, 2))
+        .expect("sent");
+    let p = sent(&f);
+    assert_eq!(p.len(), 56);
+    assert_eq!(&p[..16], unit.as_bytes(), "the unit");
+    assert_eq!(&p[16..22], &[5, 0, 0, 0, 1, 2], "link, an output, bay 2");
+    assert_eq!(&p[22..39], &padded("AMP0123456789AB")[..]);
+    assert_eq!(&p[39..56], &padded("Output 1")[..]);
+
+    f.tap.clear();
+    f.remote
+        .link_bay(BayUid::new(unit, 4), BayUid::new(amp, 1))
+        .expect("sent");
+    let p = sent(&f);
+    assert_eq!(&p[20..22], &[0, 5], "an input, bay 5");
+    assert_eq!(&p[39..56], &padded("Input 1")[..]);
+
+    f.tap.clear();
+    f.remote.unlink_bay(BayUid::new(unit, 3)).expect("sent");
+    let p = sent(&f);
+    assert_eq!(p.len(), 56);
+    assert_eq!(&p[16..22], &[5, 0, 0, 0, 1, 2]);
+    assert_eq!(&p[22..56], &[0; 34], "empty names clear the link");
+}
+
+/// A link goes only to a unit that takes one, about a bay it has, and names
+/// only what the unit's bay report can carry back.
+#[test]
+fn a_bay_link_the_unit_could_not_take_is_refused() {
+    let f = Fixture::new();
+    let old = uid_n(235);
+    let unit = uid_n(236);
+    let long = uid_n(237);
+    let blank = uid_n(238);
+    f.everything(old, 0x37, "LK0002");
+    f.everything(unit, 0x38, "LK0003");
+    f.everything(long, 0x38, "LONG0123456789AB");
+    f.everything(blank, 0x38, "");
+    let matrix = uid_n(239);
+    f.feed(
+        matrix,
+        op::SYS_HELLO,
+        &hello_payload(
+            0x38,
+            "Matrix",
+            "MX0001",
+            "4.8.0",
+            DeviceFeature::VIDEO_ROUTING,
+        ),
+    );
+    f.feed(
+        matrix,
+        op::SYS_BAY_CONFIG,
+        &bay_config_rec(
+            1,
+            1,
+            0,
+            "Output 1",
+            "TV",
+            BayStatus::NONE,
+            BayFeatures::HDMI_OUT,
+        ),
+    );
+    f.connect();
+    f.tap.clear();
+
+    let to = BayUid::new(unit, 2);
+    assert!(matches!(
+        f.remote.link_bay(BayUid::new(old, 2), to),
+        Err(ControlError::Unsupported(_))
+    ));
+    assert!(matches!(
+        f.remote.unlink_bay(BayUid::new(old, 2)),
+        Err(ControlError::Unsupported(_))
+    ));
+    assert!(matches!(
+        f.remote.link_bay(BayUid::new(matrix, 1), to),
+        Err(ControlError::Unsupported(_))
+    ));
+    assert!(matches!(
+        f.remote.link_bay(BayUid::new(unit, 9), BayUid::new(old, 2)),
+        Err(ControlError::UnknownBay(_))
+    ));
+    assert!(matches!(
+        f.remote.link_bay(BayUid::new(old, 2), BayUid::new(unit, 9)),
+        Err(ControlError::UnknownBay(_))
+    ));
+    for far in [long, blank] {
+        assert!(matches!(
+            f.remote.link_bay(BayUid::new(unit, 2), BayUid::new(far, 2)),
+            Err(ControlError::InvalidRequest(_))
+        ));
+    }
+    assert!(f.tap.frames().is_empty(), "a refused link was sent");
+}
+
 /// The power save level goes out as the settings block's last byte, and AES67
 /// is switched like any on/off setting.
 #[test]

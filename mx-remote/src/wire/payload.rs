@@ -241,6 +241,33 @@ pub(crate) fn build_unit_command(
     p
 }
 
+/// Bytes of each name a unit link carries, NUL-terminated.
+pub(crate) const UNIT_LINK_NAME_LEN: usize = 17;
+
+/// Builds the `SYS_UNIT_COMMAND` (0x50) payload of a
+/// [`UnitCommandKind::LINK`]: the 20-byte command, then the bay's mode
+/// (0 input, 1 output) at 20, its bay number at 21, and the linked device's
+/// serial at 22 and its bay's name at 39, each NUL-padded to 17 bytes, 56 in
+/// all. Empty names clear the link.
+pub(crate) fn build_unit_link(
+    target: DeviceUid,
+    output: bool,
+    bay: u8,
+    linked_serial: &str,
+    linked_bay: &str,
+) -> Vec<u8> {
+    let mut p = build_unit_command(target, UnitCommandKind::LINK, UnitCommandFlag::NONE, None);
+    p.push(u8::from(output));
+    p.push(bay);
+    for name in [linked_serial, linked_bay] {
+        let mut field = [0u8; UNIT_LINK_NAME_LEN];
+        let n = name.len().min(UNIT_LINK_NAME_LEN - 1);
+        field[..n].copy_from_slice(&name.as_bytes()[..n]);
+        p.extend_from_slice(&field);
+    }
+    p
+}
+
 /// Width of `mxr_unit_status`: 108 bytes of fields that `ALIGN(8)` rounds up.
 pub(crate) const UNIT_STATUS_LEN: usize = 112;
 

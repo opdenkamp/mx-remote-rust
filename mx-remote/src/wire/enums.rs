@@ -610,6 +610,9 @@ wire_enum! {
         NET_CONFIRM = 3;
         /// Start or stop locating the unit.
         LOCATE = 4;
+        /// Link one of the unit's bays to a bay of another device, or clear
+        /// its link.
+        LINK = 5;
     }
 }
 

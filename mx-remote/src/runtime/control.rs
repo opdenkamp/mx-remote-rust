@@ -49,20 +49,21 @@ use crate::wire::{
     build_mesh_operation, build_mirror_status, build_osd_message, build_privacy_request,
     build_rc_action, build_rc_key, build_rc_settings, build_set_bay_name, build_set_volume,
     build_sink_sdp_command, build_sink_sdp_pages, build_stats_request, build_target_only,
-    build_third_party, build_tiling, build_time_zone, build_unit_command, build_unit_status,
-    build_v2ip_device_settings, build_v2ip_downmix, build_v2ip_dscp, build_v2ip_locale,
-    build_v2ip_manual_source_switch, build_v2ip_scaling, build_v2ip_settings_all,
-    build_v2ip_source_frames, build_v2ip_source_switch, build_v2ip_testcard, build_v2ip_vlan,
-    build_video_wall, mv_cmd_payload, mv_sub, op, osd_kind, sdp_type, testcard_part, testcard_type,
-    Addressee, BayUid, DeviceFeature, DeviceUid, EdidProfile, MultiviewerAspectRatio,
-    MultiviewerEdidTemplate, MultiviewerHdcpMode, MultiviewerItcMode, MultiviewerOutputMode,
-    MultiviewerPipPosition, MultiviewerPipSize, MultiviewerSource, MultiviewerViewMode,
-    MxrSignalType, Opcode, OsdMessageFlag, OsdMessagePriority, RcAction, RcKey, SendError,
-    StreamAddr, UnitCommandFlag, UnitCommandKind, UnitFlag, V2ipDeviceSetting, V2ipFpgaFeature,
-    V2ipPowerSaveLevel, V2ipPtpMode, V2ipStreams, V2ipTestPattern, V2ipToneMode, V2ipVlanFlag,
-    DEVICE_NAME_LEN, TIME_ZONE_NAME_LEN, TIME_ZONE_RULE_LEN, UNIT_STATUS_MESSAGE_LEN,
-    V2IP_DSCP_MAX, V2IP_IR_PROFILE_MAX, V2IP_IR_PROFILE_NOT_SET, V2IP_LOCALE_MAX, V2IP_PORT_ANC,
-    V2IP_PORT_AUDIO, V2IP_PORT_VIDEO,
+    build_third_party, build_tiling, build_time_zone, build_unit_command, build_unit_link,
+    build_unit_status, build_v2ip_device_settings, build_v2ip_downmix, build_v2ip_dscp,
+    build_v2ip_locale, build_v2ip_manual_source_switch, build_v2ip_scaling,
+    build_v2ip_settings_all, build_v2ip_source_frames, build_v2ip_source_switch,
+    build_v2ip_testcard, build_v2ip_vlan, build_video_wall, mv_cmd_payload, mv_sub, op, osd_kind,
+    sdp_type, testcard_part, testcard_type, Addressee, BayUid, DeviceFeature, DeviceUid,
+    EdidProfile, MultiviewerAspectRatio, MultiviewerEdidTemplate, MultiviewerHdcpMode,
+    MultiviewerItcMode, MultiviewerOutputMode, MultiviewerPipPosition, MultiviewerPipSize,
+    MultiviewerSource, MultiviewerViewMode, MxrSignalType, Opcode, OsdMessageFlag,
+    OsdMessagePriority, RcAction, RcKey, SendError, StreamAddr, UnitCommandFlag, UnitCommandKind,
+    UnitFlag, V2ipDeviceSetting, V2ipFpgaFeature, V2ipPowerSaveLevel, V2ipPtpMode, V2ipStreams,
+    V2ipTestPattern, V2ipToneMode, V2ipVlanFlag, DEVICE_NAME_LEN, TIME_ZONE_NAME_LEN,
+    TIME_ZONE_RULE_LEN, UNIT_LINK_NAME_LEN, UNIT_STATUS_MESSAGE_LEN, V2IP_DSCP_MAX,
+    V2IP_IR_PROFILE_MAX, V2IP_IR_PROFILE_NOT_SET, V2IP_LOCALE_MAX, V2IP_PORT_ANC, V2IP_PORT_AUDIO,
+    V2IP_PORT_VIDEO,
 };
 
 use super::{Remote, Shared};
@@ -316,6 +317,10 @@ const AUTO_ADDRESSES_PROTOCOL: u16 = 0x2B;
 /// between the two answers the request with its status alone.
 const SDP_DESCRIPTION_PROTOCOL: u16 = 0x31;
 
+/// The protocol from which a OneIP unit takes a
+/// [`UnitCommandKind::LINK`]; an older unit ignores it.
+const UNIT_LINK_PROTOCOL: u16 = 0x38;
+
 /// The bit of a session description request's value that asks for the
 /// description too.
 const SDP_REQUEST_DESCRIPTION: u8 = 1 << 0;
@@ -352,6 +357,37 @@ fn unit_command_of(
         Addressee::device(d),
         op::SYS_UNIT_COMMAND,
         build_unit_command(d.uid, command, flags, network.as_ref()),
+    ))
+}
+
+/// A [`UnitCommandKind::LINK`] for the bay behind `uid`, once its device is
+/// a OneIP unit that takes one.
+fn unit_link_of(
+    state: &State,
+    uid: BayUid,
+    linked_serial: &str,
+    linked_bay: &str,
+) -> Result<Command, ControlError> {
+    let (d, bay) = bay_of(state, uid)?;
+    if !d.is_v2ip() {
+        return Err(ControlError::Unsupported("the device is not a OneIP unit"));
+    }
+    if d.hello.supported_protocol < UNIT_LINK_PROTOCOL {
+        return Err(ControlError::Unsupported("the unit predates bay links"));
+    }
+    let output = if bay.is_output() {
+        true
+    } else if bay.is_input() {
+        false
+    } else {
+        return Err(ControlError::Unsupported(
+            "the bay is neither an input nor an output",
+        ));
+    };
+    Ok(Command::new(
+        Addressee::device(d),
+        op::SYS_UNIT_COMMAND,
+        build_unit_link(d.uid, output, bay.bay_num(), linked_serial, linked_bay),
     ))
 }
 
@@ -2059,6 +2095,38 @@ impl Remote {
                 d.set_unit_status(status, ev);
             }))
         })
+    }
+
+    /// Links a OneIP unit's bay to a bay of another device, as an installer
+    /// does when one is wired to the other, such as an output to an
+    /// amplifier zone.
+    ///
+    /// Refused for a unit below protocol 0x38, which ignores the command; for
+    /// a bay that is neither an input nor an output; and for a linked device
+    /// without a serial, or whose serial or bay name exceeds the 15
+    /// characters its unit reports. Nothing acknowledges it: the unit reports
+    /// its bay at once when the link changed, and [`Event::BayLinked`] follows.
+    /// Otherwise as [`Remote::upgrade_unit_fpga`].
+    pub fn link_bay(&self, bay: BayUid, to: BayUid) -> Result<(), ControlError> {
+        self.shared.command(move |state| {
+            let (_, far) = bay_of(state, to)?;
+            let serial = &device_of(state, to.device)?.hello.serial;
+            // The unit's bay report holds each in 16 bytes, NUL included.
+            let fits =
+                |s: &str| !s.is_empty() && s.len() < UNIT_LINK_NAME_LEN - 1 && !s.contains('\0');
+            if !fits(serial) || !fits(&far.port_name) {
+                return Err(ControlError::InvalidRequest(
+                    "the linked device's serial or bay name does not fit the report",
+                ));
+            }
+            unit_link_of(state, bay, serial, &far.port_name)
+        })
+    }
+
+    /// Clears the link of a OneIP unit's bay. As [`Remote::link_bay`].
+    pub fn unlink_bay(&self, bay: BayUid) -> Result<(), ControlError> {
+        self.shared
+            .command(move |state| unit_link_of(state, bay, "", ""))
     }
 
     /// The one send behind the unit command methods.
