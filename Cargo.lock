@@ -281,7 +281,7 @@ dependencies = [
 
 [[package]]
 name = "mx-remote"
-version = "14.12.1"
+version = "14.12.2"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -301,7 +301,7 @@ dependencies = [
 
 [[package]]
 name = "mx-remote-ffi"
-version = "14.12.1"
+version = "14.12.2"
 dependencies = [
  "mx-remote",
 ]
