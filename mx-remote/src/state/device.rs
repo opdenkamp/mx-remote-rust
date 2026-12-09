@@ -639,14 +639,19 @@ impl Device {
             && !self.needs_link_config(now)
     }
 
-    /// Announces completion the first time every part has arrived.
+    /// Announces completion the first time every part has arrived while the
+    /// device is online.
+    ///
+    /// A device going offline has to describe itself afresh, and one described
+    /// by its hello alone would otherwise be announced in the same pass that
+    /// took it offline.
     ///
     /// Also called on every pass of the probe loop, which is what gives the
     /// window in [`Self::needs_link_config`] a moment to expire in: no frame
     /// need arrive for a device to stop waiting for its links, so that pass is
     /// the only thing that can notice.
     pub(crate) fn check_config_complete(&mut self, now: Instant, ev: &mut Vec<Event>) {
-        if self.have_config || !self.configuration_complete(now) {
+        if self.have_config || !self.online || !self.configuration_complete(now) {
             return;
         }
         self.have_config = true;

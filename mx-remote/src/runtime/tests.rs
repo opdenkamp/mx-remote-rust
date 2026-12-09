@@ -863,6 +863,38 @@ fn a_device_that_never_described_itself_is_still_reported_gone() {
     );
 }
 
+/// A device described by its hello alone is announced again once back, not
+/// while it is gone.
+///
+/// Going offline has a device describe itself afresh, and a management client
+/// needs nothing beyond its hello for that.
+#[test]
+fn a_manager_is_announced_again_once_back_not_while_offline() {
+    let seen = Arc::new(Watching::default());
+    let (remote, _) = client_with(214, Arc::clone(&seen) as Arc<dyn EventHandler>);
+    let peer = uid_n(215);
+    hello_with(&remote, peer, DeviceFeature::MANAGER);
+    remote.shared.probe_once(Instant::now());
+    assert_eq!(*seen.completed.lock().expect("test handler"), vec![peer]);
+
+    silence(&remote, peer);
+    remote.shared.probe_once(Instant::now());
+    assert_eq!(*seen.offline.lock().expect("test handler"), vec![peer]);
+    assert_eq!(
+        *seen.completed.lock().expect("test handler"),
+        vec![peer],
+        "a device was announced complete while offline"
+    );
+
+    hello_with(&remote, peer, DeviceFeature::MANAGER);
+    remote.shared.probe_once(Instant::now());
+    assert_eq!(
+        *seen.completed.lock().expect("test handler"),
+        vec![peer, peer],
+        "a device back online was not announced again"
+    );
+}
+
 /// A management client on the mesh does not keep this client discovering.
 ///
 /// A manager - another controller, or a second instance of this library - sends
