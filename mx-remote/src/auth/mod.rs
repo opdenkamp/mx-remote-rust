@@ -13,6 +13,7 @@ pub(crate) mod cpace;
 pub(crate) mod crypto;
 pub(crate) mod engine;
 pub(crate) mod frame;
+pub(crate) mod login;
 pub(crate) mod msg;
 pub(crate) mod replay;
 pub(crate) mod store;
@@ -23,6 +24,7 @@ pub use claim::{
 };
 pub(crate) use engine::JoinFrom;
 pub use engine::{AuthEvent, CarryFrame, MoveGrant};
+pub use login::MeshLogin;
 
 /// The key id an epoch's mesh key gives: what a signed frame's trailer
 /// names it by, and what [`AuthEvent::StaleEpoch`] reports.

@@ -11,7 +11,8 @@ use crate::auth::engine::Outbound;
 use crate::auth::msg;
 use crate::auth::store::{Epoch, Pin};
 use crate::auth::{
-    lock, AuthMode, CarryFrame, ClaimCode, MoveGrant, PairFlags, PairKey, PairingCode, PasswordSalt,
+    lock, AuthMode, CarryFrame, ClaimCode, MeshLogin, MoveGrant, PairFlags, PairKey, PairingCode,
+    PasswordSalt,
 };
 use crate::wire::{op, Addressee, DeviceUid};
 
@@ -460,7 +461,7 @@ impl KeyControllerState {
 }
 
 impl Remote {
-    fn auth_engine(&self) -> Result<&crate::auth::Shared, ControlError> {
+    pub(super) fn auth_engine(&self) -> Result<&crate::auth::Shared, ControlError> {
         self.shared.auth.as_ref().ok_or(ControlError::Unsupported(
             "frame authentication is not configured",
         ))
@@ -577,6 +578,23 @@ impl Remote {
     ) -> Result<PairKey, ControlError> {
         self.derive_pair_key(member, member_public, Some(code))
             .map(PairKey::from_bytes)
+    }
+
+    /// The login to `unit`'s HTTP API under the pair key with it: the claimed
+    /// pair key stored for it, or, with `claimed` unset, the unclaimed one
+    /// derived from the two public keys, as KEY takes them.
+    ///
+    /// The unit trusts the controller of its keys this way; the returned
+    /// [`MeshLogin`] proves the pair key and checks the unit's answer
+    /// without handing the key out. Refused for a low-order public key.
+    pub fn auth_mesh_login(
+        &self,
+        unit: DeviceUid,
+        unit_public: &[u8; 32],
+        claimed: Option<&PairKey>,
+    ) -> Result<MeshLogin, ControlError> {
+        let pair_key = self.pair_key_with(unit, unit_public, claimed)?;
+        Ok(MeshLogin::new(&pair_key))
     }
 
     fn nonce() -> Nonce24 {

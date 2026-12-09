@@ -1627,3 +1627,47 @@ fn a_unit_pairs_by_its_password() {
     let other_ci = crate::auth::engine::pake_ci_password(ctrl.uid(), member.uid(), &other);
     assert_eq!(run(&verifier, &other_ci).0, wrong);
 }
+
+/// A mesh login is under the claimed pair key the controller stored, and
+/// without one under the unclaimed key both ends derive.
+#[test]
+fn a_mesh_login_is_under_the_units_pair_key() {
+    let (ctrl, member, _) = admission();
+    let code = member
+        .remote
+        .auth_claim_code()
+        .expect("auth")
+        .expect("code");
+    let (_, public) = pubkey(&ctrl, &member);
+    let claimed = ctrl
+        .remote
+        .auth_claimed_pair_key(member.uid(), &public, &code)
+        .expect("pair key");
+    let (nonce, cnonce) = ([0x40; 16], [0x80; 16]);
+    let proof = |claimed: Option<&crate::PairKey>| {
+        ctrl.remote
+            .auth_mesh_login(member.uid(), &public, claimed)
+            .expect("login")
+            .proof(&nonce, &cnonce)
+    };
+    let under = |key: &[u8; 32]| crate::MeshLogin::new(key).proof(&nonce, &cnonce);
+
+    assert_eq!(proof(Some(&claimed)), under(claimed.as_bytes()));
+
+    let ctrl_public = ctrl.remote.auth_public_key().expect("auth");
+    let keys = crate::auth::lock(member.remote.auth_engine().expect("auth")).key_pair();
+    let unclaimed = keys
+        .pair_key(ctrl.uid(), &ctrl_public, member.uid(), keys.public(), None)
+        .expect("not low order");
+    assert_eq!(
+        proof(None),
+        under(&unclaimed),
+        "the member's own derivation"
+    );
+    assert_ne!(proof(None), proof(Some(&claimed)));
+
+    assert!(matches!(
+        ctrl.remote.auth_mesh_login(member.uid(), &[0; 32], None),
+        Err(ControlError::InvalidRequest(_))
+    ));
+}

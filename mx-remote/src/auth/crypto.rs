@@ -44,6 +44,32 @@ const LABEL_CLAIM_CODE: &[u8] = b"P8 mx_remote claim code";
 const LABEL_PAKE: &[u8] = b"P8 mx_remote pake";
 const LABEL_PAKE_CONFIRM: &[u8] = b"P8 mx_remote pake confirm";
 const LABEL_MOVE_GRANT: &[u8] = b"P8 mx_remote move grant";
+const LABEL_LOGIN: &[u8] = b"P8 mx_remote login";
+const LABEL_LOGIN_CONTROLLER: &[u8] = b"P8 ctrl";
+const LABEL_LOGIN_UNIT: &[u8] = b"P8 unit";
+
+/// The login key a pair key gives for a unit's HTTP API:
+/// `HMAC(pair key, "P8 mx_remote login")`.
+pub(crate) fn login_key(pair_key: &Key) -> Key {
+    hmac(pair_key, &[LABEL_LOGIN])
+}
+
+/// A mesh login's proofs, `HMAC(login key, label ‖ nonce ‖ cnonce)`: the
+/// controller's under `"P8 ctrl"` when `controller` is set, the unit's under
+/// `"P8 unit"` otherwise.
+pub(crate) fn login_proof(
+    login: &Key,
+    controller: bool,
+    nonce: &[u8; 16],
+    cnonce: &[u8; 16],
+) -> [u8; 32] {
+    let label = if controller {
+        LABEL_LOGIN_CONTROLLER
+    } else {
+        LABEL_LOGIN_UNIT
+    };
+    hmac(login, &[label, nonce, cnonce])
+}
 
 fn hmac(key: &[u8], parts: &[&[u8]]) -> [u8; 32] {
     let mut mac =

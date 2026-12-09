@@ -94,6 +94,33 @@ const CARRY: &str = "50383700a0a1a2a3a4a5a6a7a8a9aaabacadaeaf5a00a80012000000b0b
 const HANDOVER: &str = "50383700101112131415161718191a1b1c1d1e1f5a00780006000000303132333435363738393a3b3c3d3e3f707172737475767778797a7b7c7d7e7f493e82fc74464a59268817623d2053c5eb8e2cc4a988b4fee179ec6b010d531d0900000000000000000000006162636465666768696a6b6c6d6e6f7071727374757677783753d33f2346cbf31c176ad6a5ba406f";
 const SUCCESSION: &str = "50383700101112131415161718191a1b1c1d1e1f5a006c0009000000303132333435363738393a3b3c3d3e3f392d174a38b3b1beafaf1fe824870841c5fa531bc6eafdb6402c124664488c1c0a0000000000000000000000000000008182838485868788898a8b8c8d8e8f909192939495969798745968a41e5e94093f62ac427bcc6120";
 
+/// The mesh login to a unit's HTTP API, from the documented formula.
+#[test]
+fn the_mesh_login_proofs() {
+    let pair_key: Key = run(0x00);
+    let (nonce, cnonce): ([u8; 16], [u8; 16]) = (run(0x40), run(0x80));
+    assert_eq!(
+        super::crypto::login_key(&pair_key).to_vec(),
+        unhex("8a1e9e6ec74a06e81942a8492dbf92a89583a2ae40edb9fff9421820c20e5be4")
+    );
+    let login = super::MeshLogin::new(&pair_key);
+    assert_eq!(
+        login.proof(&nonce, &cnonce).to_vec(),
+        unhex("07fec424a65b0f30c14dd41d7b9d5eea27bdaaac9f30373bd4189008766ec974")
+    );
+    let server: [u8; 32] =
+        unhex("0734911f128d55cabf98d58d784b81ff22a749342a3e370e75a6ed8d630698c4")
+            .try_into()
+            .expect("32 bytes");
+    assert!(login.verify(&nonce, &cnonce, &server));
+    assert!(!login.verify(&cnonce, &nonce, &server), "nonces swapped");
+    assert!(
+        !login.verify(&nonce, &cnonce, &login.proof(&nonce, &cnonce)),
+        "the controller's own proof"
+    );
+    assert_eq!(format!("{login:?}"), "MeshLogin(..)");
+}
+
 #[test]
 fn public_keys_fingerprints_and_the_pair_key() {
     let (c, m) = (controller_keys(), member_keys());

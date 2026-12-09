@@ -91,8 +91,8 @@ mod wire;
 #[cfg(feature = "auth")]
 pub use auth::{
     auth_key_id, AuthEvent, AuthMode, AuthStore, CarryFrame, ClaimCode, FileAuthStore,
-    InvalidClaimCode, InvalidPairingCode, MoveGrant, PairFlags, PairKey, Pairing, PairingCode,
-    PasswordSalt,
+    InvalidClaimCode, InvalidPairingCode, MeshLogin, MoveGrant, PairFlags, PairKey, Pairing,
+    PairingCode, PasswordSalt,
 };
 pub use event::{Event, EventHandler};
 #[cfg(feature = "auth")]
