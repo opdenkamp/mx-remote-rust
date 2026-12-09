@@ -206,6 +206,12 @@ fn a_preview_packet_decrypts_its_scan_alone() {
         !cipher.decrypt_packet(&mut ended),
         "a counter after id 15, which ends the elements"
     );
+    let mut overpadded = packet.clone();
+    *overpadded.last_mut().expect("padded") = 3 + 37 + 1;
+    assert!(
+        !cipher.decrypt_packet(&mut overpadded),
+        "padding that reaches into the JPEG header"
+    );
     assert!(!cipher.decrypt_packet(&mut packet.clone()[..header_len - 3].to_vec()));
     assert!(format!("{cipher:?}").starts_with("PreviewCipher { full_id: 5"));
 }
