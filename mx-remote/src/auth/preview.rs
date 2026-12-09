@@ -1,0 +1,153 @@
+// Author: Lars Op den Kamp (lars@opdenkamp-it.nl)
+// Copyright (c) 2026 Op den Kamp IT Solutions
+
+//! Decrypting a OneIP unit's live preview.
+//!
+//! A unit in a mesh sends its output's preview as RFC 2435 RTP/JPEG with the
+//! JPEG scan in AES-128-CTR. The stream key is
+//! `AES-CMAC(content key, 0xAB ‖ key generator ‖ key version as u32 BE)`, and
+//! keystream block `n` of a packet is
+//! `AES(stream key, IV ‖ (counter + n) as u64 BE)`, where the counter is the
+//! one the packet's full IV counter header extension carries. Every packet
+//! decrypts on its own.
+
+use aes::cipher::{BlockEncrypt, KeyInit};
+use aes::Aes128;
+use cmac::{Cmac, Mac};
+
+use crate::types::V2ipPrivacyStream;
+
+/// The byte a stream key's CMAC input opens with.
+const STREAM_KEY_TAG: u8 = 0xAB;
+
+/// Width of the RTP fixed header.
+const RTP_HEADER_LEN: usize = 12;
+
+/// The profile of an RFC 8285 one-byte header extension.
+const ONE_BYTE_PROFILE: u16 = 0xBEDE;
+
+/// The data length of the full IV counter element, whose last 8 bytes are
+/// the counter.
+const FULL_COUNTER_LEN: usize = 15;
+
+/// Width of the RFC 2435 JPEG header, which goes in the clear.
+const JPEG_HEADER_LEN: usize = 8;
+
+/// Decrypts one OneIP unit's live preview, holding only that stream's key.
+///
+/// The key changes when the unit restarts or the mesh rekeys, and the unit's
+/// privacy report says so: build a new one when
+/// [`Event::V2ipPrivacyChanged`](crate::Event::V2ipPrivacyChanged) arrives
+/// for the unit.
+#[derive(Clone)]
+pub struct PreviewCipher {
+    cipher: Aes128,
+    iv: [u8; 8],
+    full_id: u8,
+}
+
+impl PreviewCipher {
+    pub(crate) fn new(content_key: &[u8; 16], stream: &V2ipPrivacyStream) -> Self {
+        let mut mac = <Cmac<Aes128> as Mac>::new_from_slice(content_key)
+            .expect("AES-128 takes a 16-byte key");
+        mac.update(&[STREAM_KEY_TAG]);
+        mac.update(&stream.key_generator);
+        mac.update(&stream.key_version.to_be_bytes());
+        let key = mac.finalize().into_bytes();
+        Self {
+            cipher: Aes128::new(&key),
+            iv: stream.iv,
+            full_id: stream.full_id,
+        }
+    }
+
+    /// The RTP header extension id that carries the full IV counter.
+    pub fn full_id(&self) -> u8 {
+        self.full_id
+    }
+
+    /// Decrypts `data`, a packet's encrypted bytes, in place, from keystream
+    /// block 0 at `counter`.
+    pub fn decrypt(&self, counter: u64, data: &mut [u8]) {
+        for (n, chunk) in data.chunks_mut(16).enumerate() {
+            let mut block = [0u8; 16];
+            block[..8].copy_from_slice(&self.iv);
+            block[8..].copy_from_slice(&counter.wrapping_add(n as u64).to_be_bytes());
+            let mut block = block.into();
+            self.cipher.encrypt_block(&mut block);
+            for (byte, key) in chunk.iter_mut().zip(block.iter()) {
+                *byte ^= key;
+            }
+        }
+    }
+
+    /// Decrypts a whole RTP packet's JPEG scan in place: every payload byte
+    /// after the 8-byte JPEG header, less any RTP padding. The RTP header,
+    /// its extension and the JPEG header are left as they are.
+    ///
+    /// `false`, with nothing changed, for a packet that is not RTP version 2,
+    /// is cut short, or carries no full IV counter under
+    /// [`full_id`](Self::full_id) in a one-byte header extension.
+    pub fn decrypt_packet(&self, packet: &mut [u8]) -> bool {
+        let Some((counter, scan)) = self.scan_of(packet) else {
+            return false;
+        };
+        self.decrypt(counter, &mut packet[scan]);
+        true
+    }
+
+    /// The counter a packet carries and the range of its encrypted bytes.
+    fn scan_of(&self, p: &[u8]) -> Option<(u64, core::ops::Range<usize>)> {
+        let first = *p.first()?;
+        if first >> 6 != 2 || first & 0x10 == 0 {
+            return None;
+        }
+        let csrc = usize::from(first & 0x0F);
+        let ext = RTP_HEADER_LEN + 4 * csrc;
+        let profile = u16::from_be_bytes([*p.get(ext)?, *p.get(ext + 1)?]);
+        let words = usize::from(u16::from_be_bytes([*p.get(ext + 2)?, *p.get(ext + 3)?]));
+        let data = ext + 4..ext + 4 + 4 * words;
+        let elements = p.get(data.clone())?;
+        if profile != ONE_BYTE_PROFILE {
+            return None;
+        }
+        let counter = self.counter_in(elements)?;
+        let end = if first & 0x20 != 0 {
+            p.len().checked_sub(usize::from(*p.last()?))?
+        } else {
+            p.len()
+        };
+        let start = data.end + JPEG_HEADER_LEN;
+        (start <= end).then_some((counter, start..end))
+    }
+
+    /// The full IV counter among RFC 8285 one-byte elements: a u64 BE in the
+    /// last 8 of its 15 data bytes.
+    fn counter_in(&self, mut e: &[u8]) -> Option<u64> {
+        while let Some(&head) = e.first() {
+            let (id, len) = (head >> 4, usize::from(head & 0x0F) + 1);
+            match id {
+                0 => e = &e[1..],
+                15 => return None,
+                _ => {
+                    let data = e.get(1..1 + len)?;
+                    if id == self.full_id && len == FULL_COUNTER_LEN {
+                        let mut counter = [0; 8];
+                        counter.copy_from_slice(&data[7..]);
+                        return Some(u64::from_be_bytes(counter));
+                    }
+                    e = &e[1 + len..];
+                }
+            }
+        }
+        None
+    }
+}
+
+impl core::fmt::Debug for PreviewCipher {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("PreviewCipher")
+            .field("full_id", &self.full_id)
+            .finish_non_exhaustive()
+    }
+}

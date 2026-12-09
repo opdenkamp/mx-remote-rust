@@ -13,8 +13,8 @@ use crate::types::{
     DeviceV2ipDetails, DeviceV2ipSink, FirmwareVersion, MeshConfigDigest, MeshControllerReport,
     MeshReplaceUnits, MultiviewerStatus, NetworkPortStatus, OsdMessage, OsdSync, OsdSyncReport,
     RcSettings, TimeZone, TopologyEntry, UnitStatus, V2ipDeviceSettings, V2ipDeviceStats,
-    V2ipDownmix, V2ipDscpConfig, V2ipPrivacy, V2ipPtpState, V2ipScalingSettings, V2ipSinkSdp,
-    V2ipStreamSources, V2ipTestcard, V2ipTilingConfig, V2ipVlan, VolumeMuteStatus,
+    V2ipDownmix, V2ipDscpConfig, V2ipPrivacy, V2ipPrivacyStream, V2ipPtpState, V2ipScalingSettings,
+    V2ipSinkSdp, V2ipStreamSources, V2ipTestcard, V2ipTilingConfig, V2ipVlan, VolumeMuteStatus,
     SCALING_FLAG_MODE_VALID,
 };
 use crate::wire::{
@@ -179,6 +179,8 @@ pub(crate) struct Device {
     /// The pages of a description the output is still sending.
     pub(crate) v2ip_sink_description_pages: Option<SdpPages>,
     pub(crate) v2ip_privacy: Option<V2ipPrivacy>,
+    /// How the unit encrypts its output's live preview, from the same report.
+    pub(crate) v2ip_preview_privacy: Option<V2ipPrivacyStream>,
     pub(crate) osd_sync: Option<OsdSync>,
     pub(crate) osd_sync_report: Option<OsdSyncReport>,
     pub(crate) osd_message: Option<OsdMessage>,
@@ -286,6 +288,7 @@ impl Device {
             v2ip_sink_description: None,
             v2ip_sink_description_pages: None,
             v2ip_privacy: None,
+            v2ip_preview_privacy: None,
             osd_sync: None,
             osd_sync_report: None,
             osd_message: None,
@@ -1461,11 +1464,19 @@ impl Device {
         });
     }
 
-    pub(crate) fn set_v2ip_privacy(&mut self, privacy: Option<V2ipPrivacy>, ev: &mut Vec<Event>) {
-        if self.v2ip_privacy == privacy {
+    /// Keeps a unit's privacy report, and its preview entry when it carries
+    /// one.
+    pub(crate) fn set_v2ip_privacy(
+        &mut self,
+        privacy: Option<V2ipPrivacy>,
+        preview: Option<V2ipPrivacyStream>,
+        ev: &mut Vec<Event>,
+    ) {
+        if self.v2ip_privacy == privacy && self.v2ip_preview_privacy == preview {
             return;
         }
         self.v2ip_privacy = privacy;
+        self.v2ip_preview_privacy = preview;
         ev.push(Event::V2ipPrivacyChanged {
             device: self.uid,
             privacy,

@@ -1022,6 +1022,14 @@ impl Remote {
         self.shared.read(|state| state.device(uid)?.v2ip_privacy)
     }
 
+    /// How a OneIP unit encrypts its output's live preview, from the same
+    /// report as [`Remote::v2ip_privacy`]. `None` also for a unit whose video
+    /// processor cannot encrypt the preview, which reports no entry for it.
+    pub fn v2ip_preview_privacy(&self, uid: DeviceUid) -> Option<V2ipPrivacyStream> {
+        self.shared
+            .read(|state| state.device(uid)?.v2ip_preview_privacy)
+    }
+
     /// The overlay sync a management unit last sent, `None` until it has
     /// sent one.
     pub fn osd_sync(&self, uid: DeviceUid) -> Option<OsdSync> {

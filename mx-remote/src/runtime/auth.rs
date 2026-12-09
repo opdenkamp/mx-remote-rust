@@ -6,13 +6,13 @@
 use std::time::{Duration, Instant};
 
 use super::{ControlError, Remote, Shared};
-use crate::auth::crypto::{fingerprint, Key, Nonce24};
+use crate::auth::crypto::{content_key, content_key_id, fingerprint, Key, Nonce24};
 use crate::auth::engine::Outbound;
 use crate::auth::msg;
 use crate::auth::store::{Epoch, Pin};
 use crate::auth::{
     lock, AuthMode, CarryFrame, ClaimCode, MeshLogin, MoveGrant, PairFlags, PairKey, PairingCode,
-    PasswordSalt,
+    PasswordSalt, PreviewCipher,
 };
 use crate::wire::{op, Addressee, DeviceUid};
 
@@ -595,6 +595,36 @@ impl Remote {
     ) -> Result<MeshLogin, ControlError> {
         let pair_key = self.pair_key_with(unit, unit_public, claimed)?;
         Ok(MeshLogin::new(&pair_key))
+    }
+
+    /// The cipher that decrypts `unit`'s live preview, under whichever mesh
+    /// key this client holds that the unit's report names.
+    ///
+    /// The unit names its key by the content key id of the mesh key it
+    /// encrypts under, so during a rekey either the current or the next
+    /// epoch may match. Refused until the unit has reported its preview, for
+    /// a preview sent in the clear, and when no held mesh key matches.
+    pub fn auth_preview_cipher(&self, unit: DeviceUid) -> Result<PreviewCipher, ControlError> {
+        let stream = self
+            .v2ip_preview_privacy(unit)
+            .ok_or(ControlError::NotReported("the unit's preview encryption"))?;
+        if !stream.on {
+            return Err(ControlError::Unsupported(
+                "the unit sends its preview in the clear",
+            ));
+        }
+        let auth = self.auth_engine()?;
+        let rec = lock(auth).record().clone();
+        let content_key = [rec.current, rec.next]
+            .into_iter()
+            .flatten()
+            .map(|epoch| epoch.key)
+            .find(|key| content_key_id(key) == stream.key_id)
+            .map(|key| content_key(&key))
+            .ok_or(ControlError::Unsupported(
+                "no mesh key held matches the preview's",
+            ))?;
+        Ok(PreviewCipher::new(&content_key, &stream))
     }
 
     fn nonce() -> Nonce24 {

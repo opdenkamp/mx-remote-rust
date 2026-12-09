@@ -94,6 +94,122 @@ const CARRY: &str = "50383700a0a1a2a3a4a5a6a7a8a9aaabacadaeaf5a00a80012000000b0b
 const HANDOVER: &str = "50383700101112131415161718191a1b1c1d1e1f5a00780006000000303132333435363738393a3b3c3d3e3f707172737475767778797a7b7c7d7e7f493e82fc74464a59268817623d2053c5eb8e2cc4a988b4fee179ec6b010d531d0900000000000000000000006162636465666768696a6b6c6d6e6f7071727374757677783753d33f2346cbf31c176ad6a5ba406f";
 const SUCCESSION: &str = "50383700101112131415161718191a1b1c1d1e1f5a006c0009000000303132333435363738393a3b3c3d3e3f392d174a38b3b1beafaf1fe824870841c5fa531bc6eafdb6402c124664488c1c0a0000000000000000000000000000008182838485868788898a8b8c8d8e8f909192939495969798745968a41e5e94093f62ac427bcc6120";
 
+/// The content key and its id, from Python's hmac.
+#[test]
+fn the_content_key_and_its_id() {
+    let mesh: Key = run(0x00);
+    assert_eq!(
+        super::crypto::content_key(&mesh).to_vec(),
+        unhex("190ecb24055b159a6db989ab8f411770")
+    );
+    assert_eq!(
+        super::crypto::content_key_id(&mesh).to_vec(),
+        unhex("7b40dda54fa16809")
+    );
+}
+
+/// The preview stream an entry with key generator 10..1f, key version
+/// 0x01020304, IV a0..a7 and full id 5 names.
+pub(crate) fn preview_stream() -> crate::types::V2ipPrivacyStream {
+    crate::types::V2ipPrivacyStream {
+        group: std::net::Ipv4Addr::new(239, 1, 2, 3),
+        port: 50024,
+        version: 1,
+        on: true,
+        full_id: 5,
+        short_id: 6,
+        iv: run(0xA0),
+        key_generator: run(0x10),
+        key_id: unhex("7b40dda54fa16809").try_into().expect("8 bytes"),
+        key_version: 0x0102_0304,
+    }
+}
+
+/// 37 bytes `(i * 7 + 3) & 0xff` under that stream at counter 0x1234, from
+/// OpenSSL: its CMAC gives the stream key, and its AES-128-CTR with IV
+/// `iv ‖ counter` the ciphertext.
+pub(crate) const PREVIEW_CIPHERTEXT: &str =
+    "a88d8d6d6bd1e5d569b5ce89b8dd12144f166378af5ff40827d00b2434686ee181432e01b9";
+
+pub(crate) fn preview_plaintext() -> Vec<u8> {
+    (0..37u32).map(|i| ((i * 7 + 3) & 0xff) as u8).collect()
+}
+
+#[test]
+fn a_preview_scan_decrypts() {
+    let content_key = super::crypto::content_key(&run(0x00));
+    let cipher = super::PreviewCipher::new(&content_key, &preview_stream());
+    let mut scan = unhex(PREVIEW_CIPHERTEXT);
+    cipher.decrypt(0x1234, &mut scan);
+    assert_eq!(scan, preview_plaintext());
+}
+
+/// An RTP packet: CSRC count 1, padding of 3, and a one-byte extension of a
+/// padding byte, an element under another id, then the full IV counter.
+#[test]
+fn a_preview_packet_decrypts_its_scan_alone() {
+    let cipher =
+        super::PreviewCipher::new(&super::crypto::content_key(&run(0x00)), &preview_stream());
+    let mut packet = vec![0x80 | 0x20 | 0x10 | 1, 26];
+    packet.extend_from_slice(&run::<10>(0x30));
+    packet.extend_from_slice(&[9, 9, 9, 9]);
+    packet.extend_from_slice(&[0xBE, 0xDE, 0, 5]);
+    packet.extend_from_slice(&[0x00, 0x31, 0xEE, 0xEE]);
+    packet.push(0x5E);
+    packet.extend_from_slice(&[0xCC; 7]);
+    packet.extend_from_slice(&0x1234u64.to_be_bytes());
+    let header_len = packet.len();
+    packet.extend_from_slice(&[1, 2, 3, 4, 0, 80, 60, 40]);
+    packet.extend_from_slice(&unhex(PREVIEW_CIPHERTEXT));
+    packet.extend_from_slice(&[0, 0, 3]);
+
+    let mut clear = packet.clone();
+    assert!(cipher.decrypt_packet(&mut clear));
+    assert_eq!(
+        clear[..header_len + 8],
+        packet[..header_len + 8],
+        "the headers"
+    );
+    assert_eq!(
+        clear[header_len + 8..clear.len() - 3],
+        preview_plaintext()[..]
+    );
+    assert_eq!(clear[clear.len() - 3..], [0, 0, 3], "the padding");
+
+    let other = super::PreviewCipher::new(
+        &super::crypto::content_key(&run(0x00)),
+        &crate::types::V2ipPrivacyStream {
+            full_id: 3,
+            ..preview_stream()
+        },
+    );
+    let mut copy = packet.clone();
+    assert!(!other.decrypt_packet(&mut copy), "id 3 holds no counter");
+    assert_eq!(copy, packet);
+    for (what, at, value) in [
+        ("two-byte profile", header_len - 24, 0x10),
+        ("no extension bit", 0, 0x80 | 0x20 | 1),
+        ("version 1", 0, 0x40 | 0x20 | 0x10 | 1),
+    ] {
+        let mut bad = packet.clone();
+        bad[at] = value;
+        assert!(!cipher.decrypt_packet(&mut bad), "{what}");
+        assert_eq!(bad[header_len..], packet[header_len..], "{what} changed");
+    }
+    let mut ended = packet.clone();
+    let mut elements = vec![0xF0, 0x00, 0x5E];
+    elements.extend_from_slice(&[0xCC; 7]);
+    elements.extend_from_slice(&0x1234u64.to_be_bytes());
+    elements.extend_from_slice(&[0, 0]);
+    ended[header_len - 20..header_len].copy_from_slice(&elements);
+    assert!(
+        !cipher.decrypt_packet(&mut ended),
+        "a counter after id 15, which ends the elements"
+    );
+    assert!(!cipher.decrypt_packet(&mut packet.clone()[..header_len - 3].to_vec()));
+    assert!(format!("{cipher:?}").starts_with("PreviewCipher { full_id: 5"));
+}
+
 /// The mesh login to a unit's HTTP API, from the documented formula.
 #[test]
 fn the_mesh_login_proofs() {

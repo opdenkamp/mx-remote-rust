@@ -1671,3 +1671,85 @@ fn a_mesh_login_is_under_the_units_pair_key() {
         Err(ControlError::InvalidRequest(_))
     ));
 }
+
+/// A privacy report from `unit` with three streams in the clear, then
+/// `preview` as its fourth entry.
+fn privacy_report(unit: DeviceUid, preview: &crate::types::V2ipPrivacyStream) -> Vec<u8> {
+    let mut p = unit.as_bytes().to_vec();
+    p.extend_from_slice(&[0, 4, 0, 0]);
+    p.extend_from_slice(&[0; 3 * 48]);
+    p.extend_from_slice(&[239, 1, 2, 3]);
+    p.extend_from_slice(&preview.port.to_le_bytes());
+    p.extend_from_slice(&[preview.version, 0, u8::from(preview.on)]);
+    p.extend_from_slice(&[preview.full_id, preview.short_id]);
+    p.extend_from_slice(&preview.iv);
+    p.extend_from_slice(&preview.key_generator);
+    p.extend_from_slice(&preview.key_id);
+    p.extend_from_slice(&preview.key_version.to_le_bytes());
+    p.push(0);
+    let mut f = b"P8".to_vec();
+    f.extend_from_slice(&0x30u16.to_le_bytes());
+    f.extend_from_slice(unit.as_bytes());
+    f.extend_from_slice(&op::V2IP_PRIVACY.0.to_le_bytes());
+    f.extend_from_slice(&(p.len() as u16).to_le_bytes());
+    f.extend_from_slice(&p);
+    f
+}
+
+/// A preview decrypts under the held mesh key whose content key id the
+/// unit names, current or next, and under no other.
+#[test]
+fn a_preview_decrypts_under_the_mesh_key_it_names() {
+    use crate::auth::vectors::{preview_plaintext, preview_stream, PREVIEW_CIPHERTEXT};
+    let ctrl = Unit::new(10);
+    let unit = uid_n(31);
+    ctrl.knows_uid(unit, 0);
+    let mesh: [u8; 32] = core::array::from_fn(|i| i as u8);
+    let other = [0x77; 32];
+    let set = |current: [u8; 32], next: Option<[u8; 32]>| {
+        let mut state = KeyControllerState::new((2, current), AuthMode::Signing, Vec::new());
+        state.next = next.map(|key| (3, key));
+        ctrl.remote.auth_set_key_controller(&state).expect("auth");
+    };
+    let report = |preview: &crate::types::V2ipPrivacyStream| {
+        ctrl.remote
+            .shared
+            .process_datagram(&privacy_report(unit, preview), FROM);
+    };
+    let decrypts = || {
+        let cipher = ctrl.remote.auth_preview_cipher(unit).expect("a cipher");
+        let mut scan: Vec<u8> = (0..PREVIEW_CIPHERTEXT.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&PREVIEW_CIPHERTEXT[i..i + 2], 16).expect("hex"))
+            .collect();
+        cipher.decrypt(0x1234, &mut scan);
+        scan == preview_plaintext()
+    };
+
+    set(mesh, None);
+    assert!(matches!(
+        ctrl.remote.auth_preview_cipher(unit),
+        Err(ControlError::NotReported(_))
+    ));
+    report(&preview_stream());
+    assert!(decrypts(), "under the current epoch");
+
+    set(other, Some(mesh));
+    assert!(decrypts(), "under the next epoch");
+
+    set(other, None);
+    assert!(matches!(
+        ctrl.remote.auth_preview_cipher(unit),
+        Err(ControlError::Unsupported(_))
+    ));
+
+    set(mesh, None);
+    report(&crate::types::V2ipPrivacyStream {
+        on: false,
+        ..preview_stream()
+    });
+    assert!(matches!(
+        ctrl.remote.auth_preview_cipher(unit),
+        Err(ControlError::Unsupported(_))
+    ));
+}

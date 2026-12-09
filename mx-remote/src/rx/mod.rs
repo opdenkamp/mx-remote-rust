@@ -240,7 +240,7 @@ pub(crate) fn process_frame_on(
     if is_hello(&frame) {
         if let (Some(b), Some(device)) = (&before, state.device_mut(sender)) {
             if b.may_have_restarted(device) {
-                device.set_v2ip_privacy(None, &mut ev);
+                device.set_v2ip_privacy(None, None, &mut ev);
             }
         }
     }

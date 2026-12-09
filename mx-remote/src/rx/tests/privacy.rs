@@ -123,6 +123,38 @@ fn only_a_whole_privacy_report_is_kept() {
     assert_eq!(p.anc, expected(3));
 }
 
+/// A fourth entry is the output's live preview; a report of three carries
+/// none, and a restart drops it with the rest.
+#[test]
+fn a_privacy_report_keeps_the_preview_entry() {
+    let mut h = source(143);
+    let three = report(h.sender);
+    let mut four = three.clone();
+    four[17] = 4;
+    four.extend_from_slice(&report_stream(4));
+
+    h.feed_proto(op::V2IP_PRIVACY, 0x30, &four);
+    assert_eq!(h.device().v2ip_preview_privacy, Some(expected(4)));
+
+    h.events.clear();
+    h.feed_proto(op::V2IP_PRIVACY, 0x30, &three);
+    assert_eq!(h.device().v2ip_preview_privacy, None, "a report of three");
+    assert!(
+        h.saw(|e| matches!(e, Event::V2ipPrivacyChanged { .. })),
+        "a preview that went away was not announced"
+    );
+
+    let mut counted_short = four.clone();
+    counted_short[17] = 3;
+    h.feed_proto(op::V2IP_PRIVACY, 0x30, &four);
+    h.feed_proto(op::V2IP_PRIVACY, 0x30, &counted_short);
+    assert_eq!(
+        h.device().v2ip_preview_privacy,
+        None,
+        "an entry beyond the count"
+    );
+}
+
 /// A kept report is dropped by a hello showing that its sender may have
 /// restarted, and by no other: a new boot brings a new key generator.
 #[test]

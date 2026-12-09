@@ -49,6 +49,10 @@ x25519-dalek = { version = "2.0.1", optional = true, default-features = false, f
 # arithmetic curve25519-dalek keeps private: fiat-crypto's verified
 # implementation, which curve25519-dalek's fiat backend also uses.
 fiat-crypto = { version = "0.2.9", optional = true, default-features = false }
+# A unit's live preview is AES-128-CTR under a key AES-CMAC derives from the
+# mesh's content key.
+aes = { version = "0.8.4", optional = true }
+cmac = { version = "0.7.2", optional = true }
 
 [[example]]
 name = "auth_pair"
@@ -66,8 +70,10 @@ proxy = ["dep:aes-gcm", "dep:hkdf", "dep:hmac", "dep:sha2"]
 # Frame authentication: signing and verifying frames, pairing with the
 # controller of the keys, and taking the mesh keys it sends (opcode 0x5A).
 auth = [
+    "dep:aes",
     "dep:chacha20",
     "dep:chacha20poly1305",
+    "dep:cmac",
     "dep:fiat-crypto",
     "dep:hmac",
     "dep:sha2",

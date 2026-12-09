@@ -20,8 +20,12 @@ const PRIVACY_HEADER_SIZE: usize = UID_LEN + 4;
 /// The type of a frame a source unit reports its streams in.
 const PRIVACY_REPORT: u8 = 0;
 
-/// The streams a report carries: video, audio and ancillary data.
+/// The streams every report carries: video, audio and ancillary data.
 const PRIVACY_STREAMS: usize = 3;
+
+/// The index of the output's live preview, which a unit whose video
+/// processor can encrypt it reports after the three streams.
+const PRIVACY_PREVIEW: usize = 3;
 
 /// Width of one stream: the group, the port, the version and a reserved byte,
 /// then the parameters as the unit's video processor reports them.
@@ -47,8 +51,13 @@ pub(super) fn privacy(state: &mut State, rx: &Rx<'_>, ev: &mut Vec<Event>) {
         audio: at(1),
         anc: at(2),
     };
+    let preview = (usize::from(p[UID_LEN + 1]) > PRIVACY_PREVIEW)
+        .then(|| p.get(PRIVACY_HEADER_SIZE + PRIVACY_PREVIEW * PRIVACY_STREAM_SIZE..))
+        .flatten()
+        .filter(|s| s.len() >= PRIVACY_STREAM_SIZE)
+        .map(stream);
     if let Some(device) = state.device_mut(rx.sender()) {
-        device.set_v2ip_privacy(Some(privacy), ev);
+        device.set_v2ip_privacy(Some(privacy), preview, ev);
     }
 }
 

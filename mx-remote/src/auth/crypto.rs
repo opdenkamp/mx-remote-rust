@@ -44,9 +44,27 @@ const LABEL_CLAIM_CODE: &[u8] = b"P8 mx_remote claim code";
 const LABEL_PAKE: &[u8] = b"P8 mx_remote pake";
 const LABEL_PAKE_CONFIRM: &[u8] = b"P8 mx_remote pake confirm";
 const LABEL_MOVE_GRANT: &[u8] = b"P8 mx_remote move grant";
+const LABEL_CONTENT_KEY: &[u8] = b"P8 content key";
+const LABEL_CONTENT_KEY_ID: &[u8] = b"P8 content key id";
 const LABEL_LOGIN: &[u8] = b"P8 mx_remote login";
 const LABEL_LOGIN_CONTROLLER: &[u8] = b"P8 ctrl";
 const LABEL_LOGIN_UNIT: &[u8] = b"P8 unit";
+
+/// The content key a mesh key gives, which keys every unit's stream keys:
+/// the first 16 bytes of `HMAC(mesh key, "P8 content key")`.
+pub(crate) fn content_key(mesh_key: &Key) -> [u8; 16] {
+    let mut key = [0; 16];
+    key.copy_from_slice(&hmac(mesh_key, &[LABEL_CONTENT_KEY])[..16]);
+    key
+}
+
+/// The id a stream names its content key by: the first 8 bytes of
+/// `HMAC(mesh key, "P8 content key id")`.
+pub(crate) fn content_key_id(mesh_key: &Key) -> [u8; 8] {
+    let mut id = [0; 8];
+    id.copy_from_slice(&hmac(mesh_key, &[LABEL_CONTENT_KEY_ID])[..8]);
+    id
+}
 
 /// The login key a pair key gives for a unit's HTTP API:
 /// `HMAC(pair key, "P8 mx_remote login")`.

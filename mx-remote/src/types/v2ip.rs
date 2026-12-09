@@ -1075,8 +1075,9 @@ impl V2ipSinkSdp {
 /// description attributes.
 ///
 /// A receiver needs these to decrypt the stream. The key itself never
-/// travels: every unit of a mesh holds the same one. This library holds no
-/// key and decrypts nothing.
+/// travels: every unit of a mesh holds the same one. With the `auth`
+/// feature, `Remote::auth_preview_cipher` decrypts a unit's live preview
+/// under the mesh key this client holds; nothing else is decrypted here.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct V2ipPrivacyStream {
     /// The stream's destination address.
