@@ -181,8 +181,7 @@ impl Peer {
 impl Wrap for Peer {
     /// Seals a frame for the controller and sends it there.
     fn send(&self, frame: &[u8]) -> Result<usize, SendError> {
-        let sealed = lock(&self.link).seal(frame);
-        let (address, datagram) = sealed.ok_or(SendError::NotConnected)?;
+        let (address, datagram) = lock(&self.link).seal(frame)?;
         Ok(self
             .socket
             .send_to(&datagram, SocketAddrV4::new(address, self.port))?)

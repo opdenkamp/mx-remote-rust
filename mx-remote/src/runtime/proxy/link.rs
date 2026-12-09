@@ -13,7 +13,12 @@ use std::net::Ipv4Addr;
 use std::time::{Duration, Instant};
 
 use crate::raw::FrameHeader;
-use crate::wire::DeviceUid;
+use crate::wire::{DeviceUid, SendError};
+
+/// The longest payload the controller relays to its mesh, which drops a
+/// longer frame unannounced: a frame carries 1448 bytes, and every member
+/// keeps 28 of them free for the trailer a signed frame adds.
+pub(crate) const RELAY_PAYLOAD_MAX: usize = 1420;
 
 use super::crypto::{
     controller_proof, driver_proof, open, proofs_match, seal, session_key, JoinNonce, Key, Proof,
@@ -406,11 +411,20 @@ impl Link {
         }
     }
 
-    /// Seals `frame` for the controller, `None` while no session is up.
-    pub(crate) fn seal(&mut self, frame: &[u8]) -> Option<(Ipv4Addr, Vec<u8>)> {
+    /// Seals `frame` for the controller. Refused while no session is up, and
+    /// for a payload over [`RELAY_PAYLOAD_MAX`], before a counter is taken.
+    pub(crate) fn seal(&mut self, frame: &[u8]) -> Result<(Ipv4Addr, Vec<u8>), SendError> {
+        let len = frame.len().saturating_sub(FrameHeader::LEN);
+        if len > RELAY_PAYLOAD_MAX {
+            return Err(SendError::PayloadTooLong {
+                len,
+                max: RELAY_PAYLOAD_MAX,
+            });
+        }
         let driver = self.driver;
-        let s = self.session.as_mut()?;
-        let declared = u16::try_from(9 + frame.len() + TAG_LEN).ok()?;
+        let s = self.session.as_mut().ok_or(SendError::NotConnected)?;
+        let declared =
+            u16::try_from(9 + frame.len() + TAG_LEN).map_err(|_| SendError::InvalidFrame)?;
         s.sent += 1;
         let mut datagram = vec![0; FrameHeader::LEN];
         FrameHeader {
@@ -424,13 +438,13 @@ impl Link {
         datagram.extend_from_slice(&s.sent.to_be_bytes());
         let sealed = seal(&s.d2c, s.sent, &datagram, frame);
         datagram.extend_from_slice(&sealed);
-        Some((s.address, datagram))
+        Ok((s.address, datagram))
     }
 
     /// The `LEAVE` that ends the session, sealed, and the session ended.
     pub(crate) fn leave(&mut self) -> Option<(Ipv4Addr, Vec<u8>)> {
         let leave = proxy_frame(self.driver, &[sub::LEAVE]);
-        let sealed = self.seal(&leave);
+        let sealed = self.seal(&leave).ok();
         self.session = None;
         sealed
     }

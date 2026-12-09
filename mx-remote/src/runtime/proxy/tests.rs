@@ -13,7 +13,7 @@ use super::crypto::{seal, session_key};
 use super::link::{Link, Out, JOIN_TIMEOUT};
 use super::{ProxyJoinStatus, ProxyResult};
 use crate::raw::FrameHeader;
-use crate::wire::DeviceUid;
+use crate::wire::{DeviceUid, SendError};
 
 const AT: Ipv4Addr = Ipv4Addr::new(192, 168, 1, 20);
 const MOVED: Ipv4Addr = Ipv4Addr::new(192, 168, 1, 21);
@@ -113,7 +113,35 @@ fn the_published_info_opens() {
 #[test]
 fn the_published_hello_seals() {
     let mut l = joined(Instant::now());
-    assert_eq!(l.seal(&hex(HELLO)), Some((AT, hex(HELLO_SEALED))));
+    assert_eq!(l.seal(&hex(HELLO)).ok(), Some((AT, hex(HELLO_SEALED))));
+}
+
+/// A payload of 1420 bytes is sealed and one of 1421 refused, before it
+/// takes a counter: the next frame still seals as the session's first.
+#[test]
+fn a_payload_the_controller_would_drop_is_refused() {
+    let mut l = joined(Instant::now());
+    let frame = |len: usize| {
+        let mut f = vec![0; FrameHeader::LEN];
+        FrameHeader {
+            protocol: 0x36,
+            sender: uid(7),
+            opcode: 0x55,
+            payload_len: len as u16,
+        }
+        .write_into(&mut f);
+        f.resize(FrameHeader::LEN + len, 0xA5);
+        f
+    };
+    assert!(matches!(
+        l.seal(&frame(1421)),
+        Err(SendError::PayloadTooLong {
+            len: 1421,
+            max: 1420
+        })
+    ));
+    assert_eq!(l.seal(&hex(HELLO)).ok(), Some((AT, hex(HELLO_SEALED))));
+    assert!(l.seal(&frame(1420)).is_ok());
 }
 
 /// A frame the controller relays opens to itself, once.
@@ -135,7 +163,7 @@ fn uid(n: u8) -> DeviceUid {
 #[test]
 fn nothing_is_sealed_before_a_join() {
     let mut l = link();
-    assert_eq!(l.seal(&hex(HELLO)), None);
+    assert!(matches!(l.seal(&hex(HELLO)), Err(SendError::NotConnected)));
 }
 
 /// A challenge for another nonce, from another address or under another
@@ -335,11 +363,11 @@ fn the_controller_is_followed_to_a_new_address() {
         "a second join"
     );
     assert!(l.joined(), "the session went before the new one was up");
-    assert_eq!(l.seal(&hex(HELLO)).map(|(a, _)| a), Some(AT));
+    assert_eq!(l.seal(&hex(HELLO)).ok().map(|(a, _)| a), Some(AT));
 
     let _ = l.receive(MOVED, &hex(CHALLENGE), now);
     let _ = l.receive(MOVED, &hex(RESULT_0), now);
-    assert_eq!(l.seal(&hex(HELLO)).map(|(a, _)| a), Some(MOVED));
+    assert_eq!(l.seal(&hex(HELLO)).ok().map(|(a, _)| a), Some(MOVED));
     assert_eq!(
         l.receive(AT, &hex(INFO_SEALED), now),
         vec![],

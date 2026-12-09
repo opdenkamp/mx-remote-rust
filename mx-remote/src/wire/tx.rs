@@ -46,9 +46,10 @@ pub enum SendError {
     /// A frame handed over whole is not one a unit takes, or claims to come
     /// from this client ([`Remote::send_raw`](crate::Remote::send_raw)).
     InvalidFrame,
-    /// The payload is longer than a frame may carry while frames are
-    /// authenticated, which leaves room for the trailer a signed frame adds.
-    #[cfg(feature = "auth")]
+    /// The payload is longer than a frame may carry: while frames are
+    /// authenticated, which leaves room for the trailer a signed frame adds,
+    /// or over a driver proxy, whose controller relays no longer one.
+    #[cfg(any(feature = "auth", feature = "proxy"))]
     PayloadTooLong {
         /// The payload's length.
         len: usize,
@@ -76,7 +77,7 @@ impl fmt::Display for SendError {
             }
             Self::NotConnected => write!(f, "not connected"),
             Self::InvalidFrame => write!(f, "not a frame a unit takes"),
-            #[cfg(feature = "auth")]
+            #[cfg(any(feature = "auth", feature = "proxy"))]
             Self::PayloadTooLong { len, max } => {
                 write!(
                     f,
