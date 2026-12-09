@@ -1025,6 +1025,9 @@ impl Remote {
     /// How a OneIP unit encrypts its output's live preview, from the same
     /// report as [`Remote::v2ip_privacy`]. `None` also for a unit whose video
     /// processor cannot encrypt the preview, which reports no entry for it.
+    ///
+    /// The entry is as reported: one whose `on` is unset says the preview is
+    /// in the clear or not sent at all, and its other fields may be zero.
     pub fn v2ip_preview_privacy(&self, uid: DeviceUid) -> Option<V2ipPrivacyStream> {
         self.shared
             .read(|state| state.device(uid)?.v2ip_preview_privacy)
