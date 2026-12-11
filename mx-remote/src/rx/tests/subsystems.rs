@@ -779,3 +779,61 @@ fn an_audio_report_is_read_at_either_entry_width() {
     assert_eq!(eps.get(2).map(|e| e.linked_device), Some(uid_n(20)));
     assert_eq!(h.device().audio_legacy, Some(false));
 }
+
+/// The lockable tree with a third entry about the device itself: its AES67
+/// export, flags at 8 and the play-out offset at 12.
+fn tree_with_aes67(flags: u32, offset_us: u32) -> Vec<u8> {
+    let mut p = lockable_tree(0, 0);
+    p[28..30].copy_from_slice(&3u16.to_le_bytes());
+    p.extend_from_slice(&poisoned(16));
+    p[68] = 0xFF;
+    p[69] = 6;
+    p[76..80].copy_from_slice(&flags.to_le_bytes());
+    p[80..84].copy_from_slice(&offset_us.to_le_bytes());
+    p
+}
+
+/// A unit's AES67 export is read from its own entry, a report without one
+/// holds none, and a change to it alone is still a change.
+#[test]
+fn an_aes67_export_is_read_from_the_device_entry() {
+    let mut h = Harness::new(7);
+    h.hello(0x2B, "ONEIP", "AU0003", DeviceFeature::V2IP_SINK);
+    h.feed_audio_report(&lockable_tree(0, 0));
+    let eps = h.device().audio.clone().expect("no audio endpoints");
+    assert_eq!(eps.aes67(), None, "a unit that reports no export");
+
+    // EXPORT | FLOW | CLEAR, written out so a wrong constant cannot agree
+    // with itself.
+    h.feed_audio_report(&tree_with_aes67(0b111, 5000));
+    let eps = h.device().audio.clone().expect("no audio endpoints");
+    let export = eps.aes67().expect("the export was not read");
+    assert_eq!(export.flags.bits(), 0b111);
+    assert!(export.flags.is_exported());
+    assert_eq!(export.offset_us, 5000);
+    assert_eq!(eps.list().count(), 2, "the device entry became an endpoint");
+
+    let changes = |h: &Harness| {
+        h.events
+            .iter()
+            .filter(|e| matches!(e, Event::AudioEndpointsChanged { .. }))
+            .count()
+    };
+    let before = changes(&h);
+    h.feed_audio_report(&tree_with_aes67(0b111, 5000));
+    assert_eq!(changes(&h), before, "an unchanged report raised an event");
+    h.feed_audio_report(&tree_with_aes67(0b011, 5000));
+    assert_eq!(
+        changes(&h),
+        before + 1,
+        "the flow going encrypted raised no event"
+    );
+    assert!(!h
+        .device()
+        .audio
+        .clone()
+        .and_then(|e| e.aes67())
+        .expect("export")
+        .flags
+        .is_exported());
+}

@@ -31,17 +31,18 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use crate::event::Event;
 use crate::state::{Bay, Device, State};
 use crate::types::{
-    AmpZoneSettings, AudioEndpoint, AudioEndpoints, AudioFeatures, AudioHop, BayMirrorStatus,
-    HiddenStatus, MeshOperation, MultiviewerStatus, PowerStatus, RcSettings, ThirdPartyVendor,
-    UnitNetConfig, UnitStatus, V2ipAudioFormat, V2ipDeviceSettings, V2ipDownmix, V2ipDscpConfig,
-    V2ipOutputMode, V2ipPowerSaveSchedule, V2ipPtpMessages, V2ipRoute, V2ipRouteTarget,
-    V2ipScalingSettings, V2ipStreamSources, V2ipTestSync, V2ipTestTone, V2ipTestcard,
-    V2ipTilingConfig, V2ipVlan, VideoWallOp, VideoWallWindow, VolumeMuteStatus, MULTIVIEWER_INPUTS,
-    OSD_MESSAGE_TEXT_MAX, RC_STATUS_MAX, RC_STATUS_NAME_MAX, SCALING_FLAG_AUTO_SCALING,
-    SCALING_FLAG_MATCH_SOURCE, SCALING_FLAG_MODE_VALID, SCALING_FLAG_OPTIONS2_VALID,
-    SCALING_FLAG_OPTIONS_VALID, SCALING_FLAG_SKIP_420, THIRD_PARTY_PAYLOAD_MAX,
-    UNIT_MAX_TEMPERATURES, V2IP_PTP_DOMAIN_MAX, V2IP_SDP_MAX, V2IP_SINK_ROTATION_MAX,
-    V2IP_SOURCE_FILTER_MAX, V2IP_VLAN_PORT_SFP, VIDEO_WALL_CLEARED,
+    Aes67Export, Aes67Flags, AmpZoneSettings, AudioEndpoint, AudioEndpoints, AudioFeatures,
+    AudioHop, BayMirrorStatus, HiddenStatus, MeshOperation, MultiviewerStatus, PowerStatus,
+    RcSettings, ThirdPartyVendor, UnitNetConfig, UnitStatus, V2ipAudioFormat, V2ipDeviceSettings,
+    V2ipDownmix, V2ipDscpConfig, V2ipOutputMode, V2ipPowerSaveSchedule, V2ipPtpMessages, V2ipRoute,
+    V2ipRouteTarget, V2ipScalingSettings, V2ipStreamSources, V2ipTestSync, V2ipTestTone,
+    V2ipTestcard, V2ipTilingConfig, V2ipVlan, VideoWallOp, VideoWallWindow, VolumeMuteStatus,
+    AES67_OFFSET_RANGE_US, MULTIVIEWER_INPUTS, OSD_MESSAGE_TEXT_MAX, RC_STATUS_MAX,
+    RC_STATUS_NAME_MAX, SCALING_FLAG_AUTO_SCALING, SCALING_FLAG_MATCH_SOURCE,
+    SCALING_FLAG_MODE_VALID, SCALING_FLAG_OPTIONS2_VALID, SCALING_FLAG_OPTIONS_VALID,
+    SCALING_FLAG_SKIP_420, THIRD_PARTY_PAYLOAD_MAX, UNIT_MAX_TEMPERATURES, V2IP_PTP_DOMAIN_MAX,
+    V2IP_SDP_MAX, V2IP_SINK_ROTATION_MAX, V2IP_SOURCE_FILTER_MAX, V2IP_VLAN_PORT_SFP,
+    VIDEO_WALL_CLEARED,
 };
 use crate::wire::{
     audio_cmd_header, audio_param, audio_sub, build_amp_zone_settings, build_audio_select_input,
@@ -1121,6 +1122,88 @@ impl Remote {
             locked,
             AudioFeatures::AUDIO_LOCK,
         )
+    }
+
+    /// Marks or unmarks a unit's AES67 flow for export, which has the unit send
+    /// it unencrypted for receivers outside the mesh, such as Dante and
+    /// Ravenna.
+    ///
+    /// A unit takes it only from a management application, and the flow goes
+    /// out unencrypted only once the unit reports
+    /// [`Aes67Flags::CLEAR`](crate::Aes67Flags::CLEAR) as well. Refused unless
+    /// the unit reported an [`AudioEndpoints::aes67`](crate::AudioEndpoints::aes67)
+    /// export, which a unit without the feature never does. Once the frame is
+    /// away, that export reads the new mark until the unit reports again.
+    pub fn set_aes67_export(&self, device: DeviceUid, export: bool) -> Result<(), ControlError> {
+        self.aes67_command(
+            device,
+            audio_sub::AES67_EXPORT,
+            u32::from(export),
+            move |held| {
+                let flags = if export {
+                    held.flags.bits() | Aes67Flags::EXPORT.bits()
+                } else {
+                    held.flags.bits() & !Aes67Flags::EXPORT.bits()
+                };
+                held.flags = Aes67Flags::from_bits(flags);
+            },
+        )
+    }
+
+    /// Sets the play-out offset a unit announces for its AES67 flow, in
+    /// microseconds: 0 for the unit's default of
+    /// [`AES67_OFFSET_DEFAULT_US`](crate::AES67_OFFSET_DEFAULT_US), otherwise
+    /// within [`AES67_OFFSET_RANGE_US`](crate::AES67_OFFSET_RANGE_US).
+    ///
+    /// Refused as for [`Remote::set_aes67_export`], and for an offset outside
+    /// that range.
+    pub fn set_aes67_offset(&self, device: DeviceUid, offset_us: u32) -> Result<(), ControlError> {
+        if offset_us != 0 && !AES67_OFFSET_RANGE_US.contains(&offset_us) {
+            return Err(ControlError::InvalidRequest(
+                "an AES67 offset is 0 or 1000 to 20000 microseconds",
+            ));
+        }
+        self.aes67_command(device, audio_sub::AES67_OFFSET, offset_us, move |held| {
+            held.offset_us = offset_us;
+        })
+    }
+
+    /// The endpoint id an audio command about the device itself names.
+    const AUDIO_DEVICE_ENDPOINT: u16 = 0xFF;
+
+    /// Sends an AES67 command about the device itself, and holds `apply` on
+    /// its reported export once the frame is away.
+    fn aes67_command(
+        &self,
+        device: DeviceUid,
+        sub: u16,
+        param: u32,
+        apply: impl FnOnce(&mut Aes67Export) + Send + 'static,
+    ) -> Result<(), ControlError> {
+        self.shared.command(move |state| {
+            let d = device_of(state, device)?;
+            let Some(endpoints) = d.audio.as_ref() else {
+                return Err(ControlError::NotReported("the device's audio endpoints"));
+            };
+            let Some(mut held) = endpoints.aes67() else {
+                return Err(ControlError::Unsupported(
+                    "the device reports no AES67 export",
+                ));
+            };
+            apply(&mut held);
+            let mut payload = audio_cmd_header(sub, d.uid);
+            payload.extend_from_slice(&audio_param(Self::AUDIO_DEVICE_ENDPOINT, param));
+            Ok(
+                Command::new(Addressee::device(d), op::V2IP_AUDIO, payload).then(
+                    move |state, ev| {
+                        if let Some(d) = state.device_mut(device) {
+                            d.audio_commanded = Some(Instant::now());
+                            d.hold_aes67(held, ev);
+                        }
+                    },
+                ),
+            )
+        })
     }
 
     /// Sends an on/off endpoint command, refused unless the endpoint reports

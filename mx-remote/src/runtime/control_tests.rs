@@ -7642,3 +7642,93 @@ fn port_metadata_set_as_controller_goes_to_every_unit() {
     f.remote.restore_port_metadata(&restored).expect("restored");
     assert_eq!(f.remote.port_metadata_store(), restored);
 }
+
+/// Has `uid` report one muteable output and, when `flags` is given, an AES67
+/// export with those flags and the default offset.
+fn report_aes67_tree(f: &Fixture, uid: DeviceUid, flags: Option<u32>) {
+    let mut p = vec![0u8; 52];
+    p[4..20].copy_from_slice(uid.as_bytes());
+    p[28..30].copy_from_slice(&1u16.to_le_bytes());
+    p[37] = 1;
+    p[44..48].copy_from_slice(&AudioFeatures::OUTPUT.bits().to_le_bytes());
+    if let Some(flags) = flags {
+        p[28..30].copy_from_slice(&2u16.to_le_bytes());
+        p.extend_from_slice(&[0; 16]);
+        p[52] = 0xFF;
+        p[53] = 6;
+        p[60..64].copy_from_slice(&flags.to_le_bytes());
+    }
+    f.feed(uid, op::V2IP_AUDIO, &p);
+}
+
+/// The AES67 commands go out on sub-opcodes 7 and 8 about the device itself,
+/// only to a unit that reports an export, and only with an offset it takes.
+#[test]
+fn an_aes67_command_goes_only_to_a_unit_that_reports_an_export() {
+    let f = Fixture::new();
+    let uid = uid_n(62);
+    f.everything(uid, 0x2B, "AE0001");
+    let without = uid_n(63);
+    f.everything(without, 0x2B, "AE0002");
+    let unreported = uid_n(64);
+    f.everything(unreported, 0x2B, "AE0003");
+    report_aes67_tree(&f, uid, Some(0));
+    report_aes67_tree(&f, without, None);
+    f.connect();
+
+    f.tap.clear();
+    assert!(matches!(
+        f.remote.set_aes67_export(without, true),
+        Err(ControlError::Unsupported(_))
+    ));
+    assert!(matches!(
+        f.remote.set_aes67_export(unreported, true),
+        Err(ControlError::NotReported(_))
+    ));
+    for offset in [999, 20001] {
+        assert!(
+            matches!(
+                f.remote.set_aes67_offset(uid, offset),
+                Err(ControlError::InvalidRequest(_))
+            ),
+            "{offset}"
+        );
+    }
+    assert!(f.tap.frames().is_empty(), "a refused command was sent");
+
+    f.remote
+        .set_aes67_export(uid, true)
+        .expect("the unit reports an export");
+    let frame = f.tap.frames().pop().expect("nothing reached the gate");
+    let p = &frame[HEADER_LEN..];
+    assert_eq!(p.len(), 28);
+    assert_eq!(&p[..2], &[7, 0], "the AES67_EXPORT sub-opcode");
+    assert_eq!(&p[4..20], uid.as_bytes());
+    assert_eq!(&p[20..28], &[0xFF, 0, 0, 0, 1, 0, 0, 0]);
+    let held = || {
+        f.remote
+            .audio_endpoints(uid)
+            .and_then(|e| e.aes67())
+            .expect("an export")
+    };
+    assert_eq!(held().flags.bits(), 1, "the mark was not held");
+
+    for offset in [0, 1000, 20000] {
+        f.remote
+            .set_aes67_offset(uid, offset)
+            .expect("an offset the unit takes");
+        let frame = f.tap.frames().pop().expect("nothing reached the gate");
+        let p = &frame[HEADER_LEN..];
+        assert_eq!(&p[..2], &[8, 0], "the AES67_OFFSET sub-opcode");
+        assert_eq!(&p[20..22], &[0xFF, 0]);
+        assert_eq!(&p[24..28], &offset.to_le_bytes());
+        assert_eq!(held().offset_us, offset);
+    }
+
+    f.remote
+        .set_aes67_export(uid, false)
+        .expect("the unit reports an export");
+    let frame = f.tap.frames().pop().expect("nothing reached the gate");
+    assert_eq!(&frame[HEADER_LEN + 24..HEADER_LEN + 28], &[0, 0, 0, 0]);
+    assert_eq!(held().flags.bits(), 0, "the unmark was not held");
+}

@@ -20,7 +20,10 @@ pub use amp::{
     AmpDolbySettings, AmpZoneSettings, AMP_EQ_BANDS, AMP_TONE_FLAT, AMP_TONE_HTTP_MAX,
     AMP_TONE_HTTP_MIN,
 };
-pub use audio::{AudioEndpoint, AudioEndpoints, AudioFeatures, AudioHop, AudioLink};
+pub use audio::{
+    Aes67Export, Aes67Flags, AudioEndpoint, AudioEndpoints, AudioFeatures, AudioHop, AudioLink,
+    AES67_OFFSET_DEFAULT_US, AES67_OFFSET_RANGE_US,
+};
 pub use commands::{
     ActionTransmitRequest, AudioChangeSource, AudioClip, BayNameChange, EdidProfileChange,
     EdidRecord, EdidRequest, FactoryResetRequest, IrCapture, IrMeta, IrTransmitRequest,

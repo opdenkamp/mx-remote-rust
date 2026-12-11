@@ -9,13 +9,13 @@ use std::time::{Duration, Instant};
 
 use crate::event::Event;
 use crate::types::{
-    AmpDolbySettings, AudioChangeSource, AudioEndpoints, AudioFeatures, AudioLink, DeviceStatus,
-    DeviceV2ipDetails, DeviceV2ipSink, FirmwareVersion, MeshConfigDigest, MeshControllerReport,
-    MeshReplaceUnits, MultiviewerStatus, NetworkPortStatus, OsdMessage, OsdSync, OsdSyncReport,
-    RcSettings, TimeZone, TopologyEntry, UnitStatus, V2ipDeviceSettings, V2ipDeviceStats,
-    V2ipDownmix, V2ipDscpConfig, V2ipPrivacy, V2ipPrivacyStream, V2ipPtpState, V2ipScalingSettings,
-    V2ipSinkSdp, V2ipStreamSources, V2ipTestcard, V2ipTilingConfig, V2ipVlan, VolumeMuteStatus,
-    SCALING_FLAG_MODE_VALID,
+    Aes67Export, AmpDolbySettings, AudioChangeSource, AudioEndpoints, AudioFeatures, AudioLink,
+    DeviceStatus, DeviceV2ipDetails, DeviceV2ipSink, FirmwareVersion, MeshConfigDigest,
+    MeshControllerReport, MeshReplaceUnits, MultiviewerStatus, NetworkPortStatus, OsdMessage,
+    OsdSync, OsdSyncReport, RcSettings, TimeZone, TopologyEntry, UnitStatus, V2ipDeviceSettings,
+    V2ipDeviceStats, V2ipDownmix, V2ipDscpConfig, V2ipPrivacy, V2ipPrivacyStream, V2ipPtpState,
+    V2ipScalingSettings, V2ipSinkSdp, V2ipStreamSources, V2ipTestcard, V2ipTilingConfig, V2ipVlan,
+    VolumeMuteStatus, SCALING_FLAG_MODE_VALID,
 };
 use crate::wire::{
     BayConfig, BayFeatures, BayUid, DeviceFeature, DeviceUid, Endpoints, FirmwareType, Path,
@@ -1644,6 +1644,21 @@ impl Device {
             return;
         };
         if audio.switch_status(id, feature, on) {
+            ev.push(Event::AudioEndpointsChanged {
+                device: self.uid,
+                endpoints: audio.clone(),
+            });
+        }
+    }
+
+    /// Holds a sent AES67 export setting as the device's until it reports its
+    /// endpoints again.
+    pub(crate) fn hold_aes67(&mut self, export: Aes67Export, ev: &mut Vec<Event>) {
+        let Some(audio) = self.audio.as_mut() else {
+            return;
+        };
+        if audio.aes67() != Some(export) {
+            audio.set_aes67(export);
             ev.push(Event::AudioEndpointsChanged {
                 device: self.uid,
                 endpoints: audio.clone(),

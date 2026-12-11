@@ -69,6 +69,59 @@ impl AudioFeatures {
     }
 }
 
+/// The state of a unit's AES67 export, as the [`Aes67Export`] report gives it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Aes67Flags(u32);
+
+impl Aes67Flags {
+    /// An installer marked the unit's AES67 flow for export.
+    pub const EXPORT: Self = Self(1 << 0);
+    /// The unit's AES67 flow is running.
+    pub const FLOW: Self = Self(1 << 1);
+    /// The flow goes out unencrypted now.
+    pub const CLEAR: Self = Self(1 << 2);
+
+    /// Wraps the raw wire bits, including ones this library has no name for.
+    pub const fn from_bits(bits: u32) -> Self {
+        Self(bits)
+    }
+
+    /// Returns the raw wire bits.
+    pub const fn bits(self) -> u32 {
+        self.0
+    }
+
+    /// Reports whether every bit of `other` is set.
+    pub const fn has(self, other: Self) -> bool {
+        self.0 & other.0 == other.0
+    }
+
+    /// Reports whether the flow is marked and goes out unencrypted: the only
+    /// state in which a receiver outside the mesh can play it.
+    pub const fn is_exported(self) -> bool {
+        self.has(Self(Self::EXPORT.0 | Self::CLEAR.0))
+    }
+}
+
+/// A unit's AES67 export: whether its flow leaves unencrypted for receivers
+/// outside the mesh, and the play-out offset it announces for them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub struct Aes67Export {
+    /// The export's state.
+    pub flags: Aes67Flags,
+    /// The play-out offset in microseconds; 0 is the unit's default of
+    /// [`AES67_OFFSET_DEFAULT_US`].
+    pub offset_us: u32,
+}
+
+/// The play-out offset a unit uses when none is set, in microseconds.
+pub const AES67_OFFSET_DEFAULT_US: u32 = 4000;
+
+/// The play-out offsets a unit takes, in microseconds, besides 0 for its
+/// default.
+pub const AES67_OFFSET_RANGE_US: std::ops::RangeInclusive<u32> = 1000..=20000;
+
 /// One audio endpoint: an input, an output, or a processing node between them.
 ///
 /// The tree is held by id rather than by reference: `parent` and `children`
@@ -118,6 +171,7 @@ pub struct AudioEndpoints {
     endpoints: BTreeMap<u8, AudioEndpoint>,
     status: BTreeMap<u8, AudioFeatures>,
     address: Option<SocketAddrV4>,
+    aes67: Option<Aes67Export>,
 }
 
 impl AudioEndpoints {
@@ -128,6 +182,16 @@ impl AudioEndpoints {
 
     pub(crate) fn set_address(&mut self, address: SocketAddrV4) {
         self.address = Some(address);
+    }
+
+    /// The device's AES67 export, or `None` from a unit whose audio module
+    /// reports none.
+    pub fn aes67(&self) -> Option<Aes67Export> {
+        self.aes67
+    }
+
+    pub(crate) fn set_aes67(&mut self, export: Aes67Export) {
+        self.aes67 = Some(export);
     }
 
     /// Adds an endpoint, replacing one with the same id and keeping its place
@@ -227,9 +291,10 @@ impl AudioEndpoints {
             })
     }
 
-    /// Reports whether every endpoint reports the same status in both.
+    /// Reports whether every endpoint reports the same status in both, and the
+    /// device the same AES67 export.
     pub(crate) fn same_status(&self, other: &Self) -> bool {
-        self.status == other.status
+        self.status == other.status && self.aes67 == other.aes67
     }
 
     /// Records the endpoint and device one of these endpoints is linked to.

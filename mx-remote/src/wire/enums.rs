@@ -272,6 +272,9 @@ bitmask! {
         /// The priority1 the device announces as a PTP grandmaster.
         PTP_PRIORITY1 = 1 << 16;
         /// Sends the source's audio as an AES67 flow, where the source allows.
+        /// A unit encrypting its streams encrypts this flow too, unless it is
+        /// marked for export with
+        /// [`Remote::set_aes67_export`](crate::Remote::set_aes67_export).
         AES67 = 1 << 17;
         /// The level the device powers down to in power save. A device picks
         /// it itself: the level that saves the most while its input and

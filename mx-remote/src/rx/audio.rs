@@ -10,7 +10,8 @@ use std::time::Duration;
 use crate::event::Event;
 use crate::state::State;
 use crate::types::{
-    AudioChangeSource, AudioEndpoint, AudioEndpoints, AudioFeatures, AudioLink, StreamKind,
+    Aes67Export, Aes67Flags, AudioChangeSource, AudioEndpoint, AudioEndpoints, AudioFeatures,
+    AudioLink, StreamKind,
 };
 
 use crate::wire::audio_sub as sub;
@@ -25,6 +26,8 @@ mod entry {
     pub(super) const ADDRESS: u8 = 2;
     pub(super) const ROUTE_IN: u8 = 3;
     pub(super) const PARENT: u8 = 5;
+    /// The device's AES67 export: flags at 8, play-out offset at 12.
+    pub(super) const AES67: u8 = 6;
     /// The id an entry about the device itself carries instead of an endpoint's.
     pub(super) const DEVICE: u8 = 0xFF;
 }
@@ -143,6 +146,14 @@ fn endpoints(rx: &Rx<'_>, stride: usize) -> AudioEndpoints {
         if id == entry::DEVICE {
             if let Some(a) = address {
                 eps.set_address(SocketAddrV4::new(a.ip, a.port));
+            }
+            if f.u8(base + 1) == Some(entry::AES67) {
+                if let (Some(flags), Some(offset_us)) = (f.u32(base + 8), f.u32(base + 12)) {
+                    eps.set_aes67(Aes67Export {
+                        flags: Aes67Flags::from_bits(flags),
+                        offset_us,
+                    });
+                }
             }
             continue;
         }
