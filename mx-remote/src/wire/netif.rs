@@ -24,6 +24,7 @@ fn interfaces() -> Vec<Interface> {
 }
 
 /// Every IPv4 address the host has, loopback included.
+#[cfg(not(target_os = "espidf"))]
 fn every_interface() -> Vec<Interface> {
     if_addrs::get_if_addrs()
         .unwrap_or_default()
@@ -38,6 +39,79 @@ fn every_interface() -> Vec<Interface> {
             if_addrs::IfAddr::V6(_) => None,
         })
         .collect()
+}
+
+/// Every IPv4 address the application last reported with
+/// [`set_host_interfaces`].
+#[cfg(target_os = "espidf")]
+fn every_interface() -> Vec<Interface> {
+    host::reported()
+        .into_iter()
+        .map(|i| Interface {
+            name: i.name,
+            index: i.index,
+            address: i.address,
+            netmask: i.netmask,
+        })
+        .collect()
+}
+
+#[cfg(target_os = "espidf")]
+pub use host::{set_host_interfaces, HostInterface};
+
+/// The interfaces an ESP-IDF application reports, which stand in for the
+/// enumeration ESP-IDF does not offer.
+#[cfg(target_os = "espidf")]
+mod host {
+    use std::net::Ipv4Addr;
+    use std::sync::Mutex;
+
+    /// One IPv4 address on one of the host's interfaces.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    #[non_exhaustive]
+    pub struct HostInterface {
+        /// The interface's name, as a client's interface option names it.
+        pub name: String,
+        /// The interface's index, `None` when it has none.
+        pub index: Option<u32>,
+        /// The address.
+        pub address: Ipv4Addr,
+        /// The address's netmask.
+        pub netmask: Ipv4Addr,
+    }
+
+    impl HostInterface {
+        /// Describes one address on one interface.
+        pub fn new(
+            name: impl Into<String>,
+            index: Option<u32>,
+            address: Ipv4Addr,
+            netmask: Ipv4Addr,
+        ) -> Self {
+            Self {
+                name: name.into(),
+                index,
+                address,
+                netmask,
+            }
+        }
+    }
+
+    static REPORTED: Mutex<Vec<HostInterface>> = Mutex::new(Vec::new());
+
+    /// Replaces the host's interfaces with `interfaces`.
+    ///
+    /// ESP-IDF offers no enumeration of its network interfaces, so the
+    /// application reports them, from its IP events, before it starts a client
+    /// and whenever an address changes. Until it does, the host has no address
+    /// and a client that names no local address cannot start.
+    pub fn set_host_interfaces(interfaces: Vec<HostInterface>) {
+        *REPORTED.lock().unwrap_or_else(|e| e.into_inner()) = interfaces;
+    }
+
+    pub(super) fn reported() -> Vec<HostInterface> {
+        REPORTED.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
 }
 
 /// The non-loopback IPv4 addresses that can be used as a local address.

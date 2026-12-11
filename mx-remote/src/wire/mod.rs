@@ -51,6 +51,8 @@ pub use enums::{
     V2ipSdpRefClock, V2ipTestPattern, V2ipTestcardFlag, V2ipToneMode, V2ipVlanFlag,
 };
 pub use netif::valid_addresses;
+#[cfg(target_os = "espidf")]
+pub use netif::{set_host_interfaces, HostInterface};
 pub use tx::SendError;
 pub use uid::{BayUid, DeviceUid, UidParseError};
 

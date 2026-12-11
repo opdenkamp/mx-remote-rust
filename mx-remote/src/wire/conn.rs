@@ -14,7 +14,9 @@ use std::net::SocketAddr;
 use std::net::{Ipv4Addr, SocketAddrV4, UdpSocket};
 use std::time::Duration;
 
-use socket2::{Domain, InterfaceIndexOrAddress, Protocol, SockAddr, Socket, Type};
+#[cfg(not(target_os = "espidf"))]
+use socket2::InterfaceIndexOrAddress;
+use socket2::{Domain, Protocol, SockAddr, Socket, Type};
 
 use super::constants::{MULTICAST_IP, MULTICAST_PORT};
 use super::netif;
@@ -159,7 +161,7 @@ impl Endpoint {
                     socket.join_multicast_v4(&target, ip)?;
                 }
                 Egress::Interface { name, index } => {
-                    socket.join_multicast_v4_n(&target, &InterfaceIndexOrAddress::Index(*index))?;
+                    join_by_index(&socket, &target, *index)?;
                     bind_to_interface(&socket, name)?;
                 }
             }
@@ -520,6 +522,22 @@ fn bind_to_interface(_socket: &Socket, name: &str) -> io::Result<()> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
         format!("interface {name:?} has no IPv4 address, and only Linux can select an interface without one"),
+    ))
+}
+
+/// Joins `group` on the interface with index `index`.
+#[cfg(not(target_os = "espidf"))]
+fn join_by_index(socket: &Socket, group: &Ipv4Addr, index: u32) -> io::Result<()> {
+    socket.join_multicast_v4_n(group, &InterfaceIndexOrAddress::Index(index))
+}
+
+/// Refuses a join by interface index, which ESP-IDF's sockets do not offer:
+/// there a group is joined on an interface named by its address.
+#[cfg(target_os = "espidf")]
+fn join_by_index(_socket: &Socket, _group: &Ipv4Addr, index: u32) -> io::Result<()> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        format!("interface {index} has no IPv4 address, and ESP-IDF joins a group only by address"),
     ))
 }
 
