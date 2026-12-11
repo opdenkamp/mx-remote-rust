@@ -550,9 +550,16 @@ fn core_bits(source: &str, block: &str) -> Vec<Bit> {
     })
 }
 
-/// The named constants of an `impl` block that declares them one by one.
+/// The named constants of `ty`'s `impl` block, which declares them one by one.
 fn core_consts(source: &str, ty: &str) -> Vec<Bit> {
-    read_bits(source, ty, |line| {
+    let start = source
+        .find(&format!("\nimpl {ty} {{"))
+        .unwrap_or_else(|| panic!("{ty} has no impl block in the core source"));
+    let body = &source[start..];
+    let end = body
+        .find("\n}\n")
+        .unwrap_or_else(|| panic!("{ty}'s impl block has no end"));
+    read_bits(&body[..end], ty, |line| {
         let rest = line.strip_prefix("pub const ")?;
         let (name, rest) = rest.split_once(": Self = Self(")?;
         Some((name.to_owned(), rest.strip_suffix(");")?.to_owned()))
