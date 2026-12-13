@@ -496,9 +496,9 @@ pub struct mxr_amp_zone_settings_t {
     pub power_mode: u8,
     /// Signal level that switches the zone on automatically.
     pub power_level: u8,
-    /// Left channel delay, in 1/48000 second increments.
+    /// Left channel delay, in milliseconds.
     pub delay_left: u32,
-    /// Right channel delay, in 1/48000 second increments.
+    /// Right channel delay, in milliseconds.
     pub delay_right: u32,
     /// Idle time before the zone powers down, in seconds.
     pub power_timeout: u32,

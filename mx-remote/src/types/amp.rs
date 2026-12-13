@@ -39,9 +39,9 @@ pub struct AmpZoneSettings {
     pub volume_min: u8,
     /// Highest volume the zone may be set to.
     pub volume_max: u8,
-    /// Left channel delay, in 1/48000 second increments.
+    /// Left channel delay, in milliseconds.
     pub delay_left: u32,
-    /// Right channel delay, in 1/48000 second increments.
+    /// Right channel delay, in milliseconds.
     pub delay_right: u32,
     /// Bass tone control, neutral at [`AMP_TONE_FLAT`].
     pub bass: u8,

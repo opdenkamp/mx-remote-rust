@@ -2862,11 +2862,11 @@ typedef struct {
    */
   uint8_t power_level;
   /**
-   * Left channel delay, in 1/48000 second increments.
+   * Left channel delay, in milliseconds.
    */
   uint32_t delay_left;
   /**
-   * Right channel delay, in 1/48000 second increments.
+   * Right channel delay, in milliseconds.
    */
   uint32_t delay_right;
   /**
