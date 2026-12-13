@@ -692,8 +692,10 @@ impl Remote {
     /// Routes this OneIP sink's audio to a multicast address directly, leaving
     /// its video and ancillary streams alone.
     ///
-    /// An unset port is the standard OneIP audio port. A format overrides the
-    /// sample rate and channel count the receiver would otherwise assume.
+    /// An unset port is [`V2IP_PORT_AUDIO`]. A unit whose AES67 flow is on
+    /// sends its audio on [`V2IP_PORT_AES67`](crate::V2IP_PORT_AES67)
+    /// instead, so route to one by the port it reports. A format overrides
+    /// the sample rate and channel count the receiver would otherwise assume.
     pub fn select_audio_source_addr(
         &self,
         sink: BayUid,

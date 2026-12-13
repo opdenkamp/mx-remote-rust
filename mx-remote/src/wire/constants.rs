@@ -52,6 +52,10 @@ pub const V2IP_PORT_ANC: u16 = 50021;
 /// Default destination UDP port of a OneIP audio stream.
 pub const V2IP_PORT_AUDIO: u16 = 50022;
 
+/// Destination UDP port of a OneIP audio stream while its unit's AES67 flow
+/// is on: the RTP port AES67 receivers listen on by default.
+pub const V2IP_PORT_AES67: u16 = 5004;
+
 /// Destination UDP port of a OneIP unit's live preview, RFC 2435 RTP/JPEG
 /// sent to the group the unit reports.
 pub const V2IP_PREVIEW_PORT: u16 = 50024;
