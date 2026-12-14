@@ -7732,3 +7732,203 @@ fn an_aes67_command_goes_only_to_a_unit_that_reports_an_export() {
     assert_eq!(&frame[HEADER_LEN + 24..HEADER_LEN + 28], &[0, 0, 0, 0]);
     assert_eq!(held().flags.bits(), 0, "the unmark was not held");
 }
+
+/// The payload of the one frame a call built, after checking it was sent
+/// rather than refused and that it carries `opcode`.
+fn sent_payload(f: &Fixture, opcode: Opcode, call: Result<(), ControlError>) -> Vec<u8> {
+    assert!(
+        matches!(call, Err(ControlError::Send(SendError::NotConnected))),
+        "refused rather than sent: {call:?}"
+    );
+    let frames = f.tap.frames();
+    f.tap.clear();
+    assert_eq!(frames.len(), 1, "one frame per call");
+    let frame = &frames[0];
+    assert_eq!(
+        u16::from_le_bytes([frame[20], frame[21]]),
+        opcode.0,
+        "the opcode"
+    );
+    frame[HEADER_LEN..].to_vec()
+}
+
+/// A 0x3E request names the amplifier, then the mode and the up-mix bit, in
+/// the 24 bytes `mxr_amp_dolby_settings` takes.
+#[test]
+fn a_dolby_request_carries_the_mode_and_the_upmix_bit() {
+    let (f, amp) = dolby_amplifier(0);
+
+    let p = sent_payload(
+        &f,
+        op::AMP_DOLBY_STATE,
+        f.remote.set_amp_dolby_settings(amp, 2, true),
+    );
+    assert_eq!(p.len(), 24);
+    assert_eq!(&p[..16], amp.as_bytes());
+    assert_eq!((p[16], p[17]), (2, 0x01));
+    assert_eq!(&p[18..], &[0; 6]);
+
+    let p = sent_payload(
+        &f,
+        op::AMP_DOLBY_STATE,
+        f.remote.set_amp_dolby_settings(amp, 1, false),
+    );
+    assert_eq!((p[16], p[17]), (1, 0x00));
+}
+
+/// The amplifier applies a mode unchecked, so one past four-zone Dolby is
+/// refused here; a device that never reported Dolby settings is not a
+/// ProAmp8 (v1) and is refused too.
+#[test]
+fn a_dolby_request_is_refused_out_of_range_or_to_a_device_without_dolby() {
+    let (f, amp) = dolby_amplifier(0);
+    assert!(matches!(
+        f.remote.set_amp_dolby_settings(amp, 3, false),
+        Err(ControlError::InvalidRequest(_))
+    ));
+
+    let plain = uid_n(0x51);
+    f.amplifier(plain, PROTOCOL_VERSION, "AMP00003");
+    f.tap.clear();
+    let got = f.remote.set_amp_dolby_settings(plain, 0, false);
+    assert!(matches!(got, Err(ControlError::NotReported(_))), "{got:?}");
+    assert!(f.tap.frames().is_empty(), "a refused request was built");
+}
+
+/// A sent request is kept as the mode and up-mix it set, while what the DSP
+/// detects stays as last reported.
+#[test]
+fn a_sent_dolby_request_keeps_the_reported_detection() {
+    let (f, amp) = dolby_amplifier(0);
+    let mut report = vec![0u8; 24];
+    report[16] = 0;
+    report[17] = 0x2 | 0x4;
+    f.feed(amp, op::AMP_DOLBY_STATE, &report);
+    f.connect();
+
+    f.remote.set_amp_dolby_settings(amp, 1, true).expect("sent");
+    let d = f.remote.dolby_settings(amp).expect("dolby settings");
+    assert_eq!((d.mode, d.pcm_upmix), (1, true));
+    assert!(d.dolby_detected && d.pcm_upmix_active);
+}
+
+/// A ProAmp8 with analog input 1 on port 0, the digital input on port 8, and
+/// zones 1 and 2 on ports 9 and 10.
+fn routable_amplifier(f: &Fixture, amp: DeviceUid) {
+    f.feed(
+        amp,
+        op::SYS_HELLO,
+        &hello_payload(
+            PROTOCOL_VERSION,
+            "ProAmp8",
+            "P9SN66667000",
+            "4.8.0",
+            DeviceFeature::AUDIO_AMPLIFIER
+                | DeviceFeature::VOLUME_CONTROL
+                | DeviceFeature::AUDIO_ROUTING,
+        ),
+    );
+    let mut bays = Vec::new();
+    for (port, mode, bay, name, features) in [
+        (0, 0, 0, "Input 1", BayFeatures::AUDIO_ANA_IN),
+        (8, 0, 8, "Input 9", BayFeatures::AUDIO_DIG_IN),
+        (9, 1, 0, "Output 1", BayFeatures::AUDIO_AMP_OUT),
+        (10, 1, 1, "Output 2", BayFeatures::AUDIO_AMP_OUT),
+    ] {
+        bays.extend(bay_config_rec(
+            port,
+            mode,
+            bay,
+            name,
+            name,
+            BayStatus::NONE,
+            features,
+        ));
+    }
+    f.feed(amp, op::SYS_BAY_CONFIG, &bays);
+    f.tap.clear();
+}
+
+/// A 0x09 request names the device by serial, then the sink and source port
+/// ids, then `no_power_on` clear: the 21 packed bytes of
+/// `mxr_routing_change_request`. Routing nothing names port 0xFFFE.
+#[test]
+fn a_route_request_names_the_serial_and_both_ports() {
+    let f = Fixture::new();
+    let amp = uid_n(0x52);
+    routable_amplifier(&f, amp);
+
+    let p = sent_payload(
+        &f,
+        op::MX_SET_ROUTE,
+        f.remote
+            .set_route(BayUid::new(amp, 10), Some(BayUid::new(amp, 8))),
+    );
+    assert_eq!(p.len(), 21);
+    assert_eq!(&p[..16], b"P9SN66667000\0\0\0\0");
+    assert_eq!(u16::from_le_bytes([p[16], p[17]]), 10);
+    assert_eq!(u16::from_le_bytes([p[18], p[19]]), 8);
+    assert_eq!(p[20], 0);
+
+    let p = sent_payload(
+        &f,
+        op::MX_SET_ROUTE,
+        f.remote.set_route(BayUid::new(amp, 9), None),
+    );
+    assert_eq!(u16::from_le_bytes([p[16], p[17]]), 9);
+    assert_eq!(u16::from_le_bytes([p[18], p[19]]), 0xFFFE);
+}
+
+/// The request carries no confirmation, so the sink keeps its source until
+/// the device reports its routing.
+#[test]
+fn a_sent_route_request_changes_no_source() {
+    let f = Fixture::new();
+    let amp = uid_n(0x52);
+    routable_amplifier(&f, amp);
+    f.connect();
+    let zone = BayUid::new(amp, 9);
+    let before = f.remote.bay(zone).expect("bay").audio_source;
+
+    f.remote
+        .set_route(zone, Some(BayUid::new(amp, 0)))
+        .expect("sent");
+    assert_eq!(f.remote.bay(zone).expect("bay").audio_source, before);
+}
+
+/// Only an output takes a route, only from an input of its own device, and a
+/// OneIP unit is routed by its streams instead.
+#[test]
+fn a_route_request_is_refused_unless_output_and_input_share_a_device() {
+    let f = Fixture::new();
+    let amp = uid_n(0x52);
+    routable_amplifier(&f, amp);
+    let other = uid_n(0x53);
+    routable_amplifier(&f, other);
+    let oneip = uid_n(0x54);
+    f.everything(oneip, PROTOCOL_VERSION, "ONEIP0001");
+    f.tap.clear();
+
+    let zone = BayUid::new(amp, 9);
+    assert!(matches!(
+        f.remote.set_route(BayUid::new(amp, 0), None),
+        Err(ControlError::Unsupported(_))
+    ));
+    assert!(matches!(
+        f.remote.set_route(zone, Some(BayUid::new(amp, 10))),
+        Err(ControlError::Unsupported(_))
+    ));
+    assert!(matches!(
+        f.remote.set_route(zone, Some(BayUid::new(other, 0))),
+        Err(ControlError::InvalidRequest(_))
+    ));
+    assert!(matches!(
+        f.remote.set_route(zone, Some(BayUid::new(amp, 5))),
+        Err(ControlError::UnknownBay(_))
+    ));
+    assert!(matches!(
+        f.remote.set_route(BayUid::new(oneip, 2), None),
+        Err(ControlError::Unsupported(_))
+    ));
+    assert!(f.tap.frames().is_empty(), "a refused request was built");
+}

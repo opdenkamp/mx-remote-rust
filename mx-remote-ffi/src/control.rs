@@ -477,6 +477,12 @@ fn uid_or_none(uid: mxr_uid_t) -> Option<DeviceUid> {
     (!uid.is_zero()).then_some(uid)
 }
 
+/// A bay argument where the zero device means none, as
+/// [`bay_or_zero`](crate::abi::bay_or_zero) writes one.
+fn bay_or_none(bay: mxr_bay_uid_t) -> Option<mx_remote::BayUid> {
+    uid_or_none(bay.device).map(|device| mx_remote::BayUid::new(device, bay.port))
+}
+
 /// Replaces the `count` sources at `filtered` that OneIP output `sink` may not
 /// show. `count` zero clears the list.
 ///
@@ -987,6 +993,53 @@ pub unsafe extern "C" fn mxr_set_amp_zone_settings(
             r.remote
                 .set_amp_zone_settings(bay.into(), (*settings).into()),
         )
+    })
+}
+
+/// Sets a ProAmp8's Dolby mode, 0 standard, 1 three-zone or 2 four-zone,
+/// and whether it up-mixes PCM to 5.1.
+///
+/// Both are applied together, so a caller changing one reads the other with
+/// `mxr_dolby_settings()` first. Refused with `MXR_ERR_INVALID_ARGUMENT` for
+/// any other mode, and unless the device has reported its Dolby settings.
+///
+/// # Safety
+///
+/// `remote` is null or a live handle.
+#[no_mangle]
+pub unsafe extern "C" fn mxr_set_amp_dolby_settings(
+    remote: *const mxr_remote_t,
+    uid: mxr_uid_t,
+    mode: u8,
+    pcm_upmix: bool,
+) -> mxr_result_t {
+    // SAFETY: the caller guarantees a live handle or null.
+    let handle = unsafe { remote.as_ref() };
+    with(handle, |r| {
+        from_control(r.remote.set_amp_dolby_settings(uid.into(), mode, pcm_upmix))
+    })
+}
+
+/// Routes an output to an input of the same device; a `source` whose device
+/// is zero routes nothing to it.
+///
+/// Nothing answers: the bays keep their sources until the device reports its
+/// routing. Refused for a OneIP unit, and unless `sink` is an output and
+/// `source` an input of one device.
+///
+/// # Safety
+///
+/// `remote` is null or a live handle.
+#[no_mangle]
+pub unsafe extern "C" fn mxr_set_route(
+    remote: *const mxr_remote_t,
+    sink: mxr_bay_uid_t,
+    source: mxr_bay_uid_t,
+) -> mxr_result_t {
+    // SAFETY: the caller guarantees a live handle or null.
+    let handle = unsafe { remote.as_ref() };
+    with(handle, |r| {
+        from_control(r.remote.set_route(sink.into(), bay_or_none(source)))
     })
 }
 
@@ -3987,6 +4040,24 @@ mod tests {
             uid_or_none(mxr_uid_t { bytes }),
             Some(DeviceUid::from(mxr_uid_t { bytes }))
         );
+    }
+
+    /// The zero device names no bay, whatever port it carries; any other
+    /// device names its bay, port 0 included.
+    #[test]
+    fn a_zero_device_names_no_bay() {
+        let none = mxr_bay_uid_t {
+            device: mxr_uid_t { bytes: [0; 16] },
+            port: 8,
+        };
+        assert_eq!(bay_or_none(none), None);
+        let mut bytes = [0; 16];
+        bytes[15] = 1;
+        let bay = mxr_bay_uid_t {
+            device: mxr_uid_t { bytes },
+            port: 0,
+        };
+        assert_eq!(bay_or_none(bay), Some(bay.into()));
     }
 
     fn entry(kind: u8) -> mxr_osd_sync_entry_t {

@@ -6804,6 +6804,37 @@ mxr_result_t mxr_set_amp_zone_settings(const mxr_remote_t *remote,
                                        const mxr_amp_zone_settings_t *settings);
 
 /**
+ * Sets a ProAmp8's Dolby mode, 0 standard, 1 three-zone or 2 four-zone,
+ * and whether it up-mixes PCM to 5.1.
+ *
+ * Both are applied together, so a caller changing one reads the other with
+ * `mxr_dolby_settings()` first. Refused with `MXR_ERR_INVALID_ARGUMENT` for
+ * any other mode, and unless the device has reported its Dolby settings.
+ *
+ * # Safety
+ *
+ * `remote` is null or a live handle.
+ */
+mxr_result_t mxr_set_amp_dolby_settings(const mxr_remote_t *remote,
+                                        mxr_uid_t uid,
+                                        uint8_t mode,
+                                        bool pcm_upmix);
+
+/**
+ * Routes an output to an input of the same device; a `source` whose device
+ * is zero routes nothing to it.
+ *
+ * Nothing answers: the bays keep their sources until the device reports its
+ * routing. Refused for a OneIP unit, and unless `sink` is an output and
+ * `source` an input of one device.
+ *
+ * # Safety
+ *
+ * `remote` is null or a live handle.
+ */
+mxr_result_t mxr_set_route(const mxr_remote_t *remote, mxr_bay_uid_t sink, mxr_bay_uid_t source);
+
+/**
  * Mutes or unmutes one of a device's audio endpoints.
  *
  * A loadable module serves this, not the device firmware, and a model may

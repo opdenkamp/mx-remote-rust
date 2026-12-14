@@ -31,37 +31,37 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use crate::event::Event;
 use crate::state::{Bay, Device, State};
 use crate::types::{
-    Aes67Export, Aes67Flags, AmpZoneSettings, AudioEndpoint, AudioEndpoints, AudioFeatures,
-    AudioHop, BayMirrorStatus, HiddenStatus, MeshOperation, MultiviewerStatus, PowerStatus,
-    RcSettings, ThirdPartyVendor, UnitNetConfig, UnitStatus, V2ipAudioFormat, V2ipDeviceSettings,
-    V2ipDownmix, V2ipDscpConfig, V2ipOutputMode, V2ipPowerSaveSchedule, V2ipPtpMessages, V2ipRoute,
-    V2ipRouteTarget, V2ipScalingSettings, V2ipStreamSources, V2ipTestSync, V2ipTestTone,
-    V2ipTestcard, V2ipTilingConfig, V2ipVlan, VideoWallOp, VideoWallWindow, VolumeMuteStatus,
-    AES67_OFFSET_RANGE_US, MULTIVIEWER_INPUTS, OSD_MESSAGE_TEXT_MAX, RC_STATUS_MAX,
-    RC_STATUS_NAME_MAX, SCALING_FLAG_AUTO_SCALING, SCALING_FLAG_MATCH_SOURCE,
-    SCALING_FLAG_MODE_VALID, SCALING_FLAG_OPTIONS2_VALID, SCALING_FLAG_OPTIONS_VALID,
-    SCALING_FLAG_SKIP_420, THIRD_PARTY_PAYLOAD_MAX, UNIT_MAX_TEMPERATURES, V2IP_PTP_DOMAIN_MAX,
-    V2IP_SDP_MAX, V2IP_SINK_ROTATION_MAX, V2IP_SOURCE_FILTER_MAX, V2IP_VLAN_PORT_SFP,
-    VIDEO_WALL_CLEARED,
+    Aes67Export, Aes67Flags, AmpDolbySettings, AmpZoneSettings, AudioEndpoint, AudioEndpoints,
+    AudioFeatures, AudioHop, BayMirrorStatus, HiddenStatus, MeshOperation, MultiviewerStatus,
+    PowerStatus, RcSettings, ThirdPartyVendor, UnitNetConfig, UnitStatus, V2ipAudioFormat,
+    V2ipDeviceSettings, V2ipDownmix, V2ipDscpConfig, V2ipOutputMode, V2ipPowerSaveSchedule,
+    V2ipPtpMessages, V2ipRoute, V2ipRouteTarget, V2ipScalingSettings, V2ipStreamSources,
+    V2ipTestSync, V2ipTestTone, V2ipTestcard, V2ipTilingConfig, V2ipVlan, VideoWallOp,
+    VideoWallWindow, VolumeMuteStatus, AES67_OFFSET_RANGE_US, MULTIVIEWER_INPUTS,
+    OSD_MESSAGE_TEXT_MAX, RC_STATUS_MAX, RC_STATUS_NAME_MAX, SCALING_FLAG_AUTO_SCALING,
+    SCALING_FLAG_MATCH_SOURCE, SCALING_FLAG_MODE_VALID, SCALING_FLAG_OPTIONS2_VALID,
+    SCALING_FLAG_OPTIONS_VALID, SCALING_FLAG_SKIP_420, THIRD_PARTY_PAYLOAD_MAX,
+    UNIT_MAX_TEMPERATURES, V2IP_PTP_DOMAIN_MAX, V2IP_SDP_MAX, V2IP_SINK_ROTATION_MAX,
+    V2IP_SOURCE_FILTER_MAX, V2IP_VLAN_PORT_SFP, VIDEO_WALL_CLEARED,
 };
 use crate::wire::{
-    audio_cmd_header, audio_param, audio_sub, build_amp_zone_settings, build_audio_select_input,
-    build_bay_hide, build_edid_profile, build_edid_request, build_filter_status,
-    build_mesh_operation, build_mirror_status, build_osd_message, build_privacy_request,
-    build_rc_action, build_rc_key, build_rc_settings, build_set_bay_name, build_set_volume,
-    build_sink_sdp_command, build_sink_sdp_pages, build_stats_request, build_target_only,
-    build_third_party, build_tiling, build_time_zone, build_unit_command, build_unit_link,
-    build_unit_status, build_v2ip_device_settings, build_v2ip_downmix, build_v2ip_dscp,
-    build_v2ip_locale, build_v2ip_manual_source_switch, build_v2ip_scaling,
-    build_v2ip_settings_all, build_v2ip_source_frames, build_v2ip_source_switch,
-    build_v2ip_testcard, build_v2ip_vlan, build_video_wall, mv_cmd_payload, mv_sub, op, osd_kind,
-    sdp_type, testcard_part, testcard_type, Addressee, BayUid, DeviceFeature, DeviceUid,
-    EdidProfile, MultiviewerAspectRatio, MultiviewerEdidTemplate, MultiviewerHdcpMode,
-    MultiviewerItcMode, MultiviewerOutputMode, MultiviewerPipPosition, MultiviewerPipSize,
-    MultiviewerSource, MultiviewerViewMode, MxrSignalType, Opcode, OsdMessageFlag,
-    OsdMessagePriority, RcAction, RcKey, SendError, StreamAddr, UnitCommandFlag, UnitCommandKind,
-    UnitFlag, V2ipDeviceSetting, V2ipFpgaFeature, V2ipPowerSaveLevel, V2ipPtpMode, V2ipStreams,
-    V2ipTestPattern, V2ipToneMode, V2ipVlanFlag, DEVICE_NAME_LEN, TIME_ZONE_NAME_LEN,
+    audio_cmd_header, audio_param, audio_sub, build_amp_dolby_settings, build_amp_zone_settings,
+    build_audio_select_input, build_bay_hide, build_edid_profile, build_edid_request,
+    build_filter_status, build_mesh_operation, build_mirror_status, build_osd_message,
+    build_privacy_request, build_rc_action, build_rc_key, build_rc_settings, build_set_bay_name,
+    build_set_route, build_set_volume, build_sink_sdp_command, build_sink_sdp_pages,
+    build_stats_request, build_target_only, build_third_party, build_tiling, build_time_zone,
+    build_unit_command, build_unit_link, build_unit_status, build_v2ip_device_settings,
+    build_v2ip_downmix, build_v2ip_dscp, build_v2ip_locale, build_v2ip_manual_source_switch,
+    build_v2ip_scaling, build_v2ip_settings_all, build_v2ip_source_frames,
+    build_v2ip_source_switch, build_v2ip_testcard, build_v2ip_vlan, build_video_wall,
+    mv_cmd_payload, mv_sub, op, osd_kind, sdp_type, testcard_part, testcard_type, Addressee,
+    BayUid, DeviceFeature, DeviceUid, EdidProfile, MultiviewerAspectRatio, MultiviewerEdidTemplate,
+    MultiviewerHdcpMode, MultiviewerItcMode, MultiviewerOutputMode, MultiviewerPipPosition,
+    MultiviewerPipSize, MultiviewerSource, MultiviewerViewMode, MxrSignalType, Opcode,
+    OsdMessageFlag, OsdMessagePriority, RcAction, RcKey, SendError, StreamAddr, UnitCommandFlag,
+    UnitCommandKind, UnitFlag, V2ipDeviceSetting, V2ipFpgaFeature, V2ipPowerSaveLevel, V2ipPtpMode,
+    V2ipStreams, V2ipTestPattern, V2ipToneMode, V2ipVlanFlag, DEVICE_NAME_LEN, TIME_ZONE_NAME_LEN,
     TIME_ZONE_RULE_LEN, UNIT_LINK_NAME_LEN, UNIT_STATUS_MESSAGE_LEN, V2IP_DSCP_MAX,
     V2IP_IR_PROFILE_MAX, V2IP_IR_PROFILE_NOT_SET, V2IP_LOCALE_MAX, V2IP_PORT_ANC, V2IP_PORT_AUDIO,
     V2IP_PORT_VIDEO,
@@ -518,6 +518,12 @@ fn stream_addr(target: V2ipRouteTarget, standard_port: u16) -> StreamAddr {
         port: target.port_or(standard_port),
     }
 }
+
+/// The highest Dolby mode an amplifier takes: four-zone Dolby.
+const AMP_DOLBY_MODE_MAX: u8 = 2;
+
+/// The source port id a routing request names to route nothing.
+const PORT_NOT_ROUTED: u16 = 0xFFFE;
 
 /// The protocol from which every unit's audio follows its video for a source
 /// switch naming no audio. Some units below it route no audio instead.
@@ -1056,6 +1062,98 @@ impl Remote {
                     b.set_amp_settings(settings, ev);
                 }
             }))
+        })
+    }
+
+    /// Sets an amplifier's Dolby mode and whether it up-mixes PCM to 5.1.
+    ///
+    /// `mode` is 0 standard, 1 three-zone Dolby or 2 four-zone Dolby; any
+    /// other is refused, as the amplifier would apply it unchecked. Both are
+    /// applied together, so a caller changing one sends the other as
+    /// [`Remote::dolby_settings`] holds it.
+    ///
+    /// Refused unless the device has reported its Dolby settings, which only
+    /// a ProAmp8 (v1) does. The amplifier takes the request from management
+    /// only.
+    pub fn set_amp_dolby_settings(
+        &self,
+        device: DeviceUid,
+        mode: u8,
+        pcm_upmix: bool,
+    ) -> Result<(), ControlError> {
+        if mode > AMP_DOLBY_MODE_MAX {
+            return Err(ControlError::InvalidRequest("the Dolby mode is 0, 1 or 2"));
+        }
+        self.shared.command(move |state| {
+            let d = device_of(state, device)?;
+            let current = d
+                .dolby_settings
+                .ok_or(ControlError::NotReported("the amplifier's Dolby settings"))?;
+            Ok(Command::new(
+                Addressee::device(d),
+                op::AMP_DOLBY_STATE,
+                build_amp_dolby_settings(d.uid, mode, pcm_upmix),
+            )
+            .then(move |state, ev| {
+                if let Some(d) = state.device_mut(device) {
+                    d.set_dolby_settings(
+                        AmpDolbySettings {
+                            mode,
+                            pcm_upmix,
+                            ..current
+                        },
+                        ev,
+                    );
+                }
+            }))
+        })
+    }
+
+    /// Routes an output to an input of the same device, or, with `None`,
+    /// routes nothing to it.
+    ///
+    /// The bays keep their sources here until the device reports its routing
+    /// in its next bay configuration, as nothing answers the request: a
+    /// ProAmp8 ignores one it cannot apply without a word. A ProAmp8's
+    /// outputs in a Dolby group follow the group's first output, so the group
+    /// is routed through that one. A device takes the request from
+    /// management only.
+    ///
+    /// Refused for a OneIP unit, routed with
+    /// [`Remote::select_video_source`] and
+    /// [`Remote::select_audio_source`] instead, and unless `sink` is an output
+    /// and `source` an input of one device.
+    pub fn set_route(&self, sink: BayUid, source: Option<BayUid>) -> Result<(), ControlError> {
+        self.shared.command(move |state| {
+            let (device, out) = bay_of(state, sink)?;
+            if device.is_v2ip() {
+                return Err(ControlError::Unsupported(
+                    "a OneIP unit is routed by its source streams",
+                ));
+            }
+            if !out.is_output() {
+                return Err(ControlError::Unsupported("not an output bay"));
+            }
+            let source_port = match source {
+                None => PORT_NOT_ROUTED,
+                Some(source) => {
+                    if source.device != sink.device {
+                        return Err(ControlError::InvalidRequest(
+                            "the source is on another device",
+                        ));
+                    }
+                    let (_, input) = bay_of(state, source)?;
+                    if !input.is_input() {
+                        return Err(ControlError::Unsupported("not an input bay"));
+                    }
+                    input.port
+                }
+            };
+            Ok(Command::new(
+                Addressee::device(device),
+                op::MX_SET_ROUTE,
+                build_set_route(device.serial(), out.port, source_port),
+            ))
         })
     }
 

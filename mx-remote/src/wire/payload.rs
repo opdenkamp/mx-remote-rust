@@ -164,6 +164,31 @@ pub(crate) fn build_amp_zone_settings(
     p
 }
 
+/// Builds the `AMP_DOLBY_STATE` (0x3E) request: the target uid, the Dolby
+/// mode at 16 and the flags at 17, of which the amplifier takes bit 0
+/// (PCM up-mix) alone.
+pub(crate) fn build_amp_dolby_settings(target: DeviceUid, mode: u8, pcm_upmix: bool) -> Vec<u8> {
+    let mut p = Vec::with_capacity(24);
+    p.extend_from_slice(target.as_bytes());
+    p.push(mode);
+    p.push(u8::from(pcm_upmix));
+    // mxr_amp_dolby_settings is ALIGN(8), rounding 18 bytes up to 24.
+    p.extend_from_slice(&[0; 6]);
+    p
+}
+
+/// Builds the `MX_SET_ROUTE` (0x09) payload, `mxr_routing_change_request`,
+/// packed: the serial of the device to act on, the sink and source port ids,
+/// and `no_power_on`, sent as 0. 21 bytes.
+pub(crate) fn build_set_route(serial: &str, sink: u16, source: u16) -> Vec<u8> {
+    let mut p = Vec::with_capacity(21);
+    append_fixed_str(&mut p, serial, 16);
+    p.extend_from_slice(&sink.to_le_bytes());
+    p.extend_from_slice(&source.to_le_bytes());
+    p.push(0);
+    p
+}
+
 /// Builds the `SYS_HELLO` (0x00) payload announcing this client.
 ///
 /// **Never append a field here.** Receivers check this payload's length
