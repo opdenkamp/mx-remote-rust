@@ -2544,6 +2544,27 @@ pub unsafe extern "C" fn mxr_dolby_settings(
     })
 }
 
+/// Fills `out` with whether an amplifier restores its volumes on startup,
+/// once it has reported its Dolby settings on protocol 0x39 or later.
+///
+/// # Safety
+///
+/// `remote` is null or a live handle, and `out` points at a writable `bool`.
+#[no_mangle]
+pub unsafe extern "C" fn mxr_amp_volume_backup(
+    remote: *const mxr_remote_t,
+    uid: mxr_uid_t,
+    out: *mut bool,
+) -> mxr_result_t {
+    // SAFETY: the caller guarantees a live handle or null.
+    let handle = unsafe { remote.as_ref() };
+    with(handle, |r| {
+        let value = r.remote.amp_volume_backup(uid.into());
+        // SAFETY: the caller guarantees a writable bool or null.
+        unsafe { fill(r, uid, out, "volume backup", value) }
+    })
+}
+
 /// Fills `out` with a source bay's remote-control configuration.
 ///
 /// # Safety

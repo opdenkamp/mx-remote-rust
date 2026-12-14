@@ -245,6 +245,9 @@ pub(crate) struct Device {
     pub(crate) audio_reported: Option<Instant>,
     pub(crate) multiviewer: Option<MultiviewerStatus>,
     pub(crate) dolby_settings: Option<AmpDolbySettings>,
+    /// Whether an amplifier restores its volumes on startup, as its Dolby
+    /// settings report it from protocol 0x39.
+    pub(crate) amp_volume_backup: Option<bool>,
     /// The EDID the device presents on its input, as it last reported it.
     pub(crate) edid_input: Option<Vec<u8>>,
     /// The EDID of the display on the device's output, as it last reported it.
@@ -322,6 +325,7 @@ impl Device {
             audio: None,
             multiviewer: None,
             dolby_settings: None,
+            amp_volume_backup: None,
             edid_input: None,
             edid_output: None,
         }
@@ -1063,6 +1067,17 @@ impl Device {
         ev.push(Event::AmpDolbySettingsChanged {
             device: self.uid,
             settings,
+        });
+    }
+
+    pub(crate) fn set_amp_volume_backup(&mut self, enabled: bool, ev: &mut Vec<Event>) {
+        if self.amp_volume_backup == Some(enabled) {
+            return;
+        }
+        self.amp_volume_backup = Some(enabled);
+        ev.push(Event::AmpVolumeBackupChanged {
+            device: self.uid,
+            enabled,
         });
     }
 

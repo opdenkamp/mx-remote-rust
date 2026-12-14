@@ -30,6 +30,13 @@ pub const ROUTE_OWN_PROTOCOL: u16 = 0x36;
 /// `MESH_OPERATION` itself stays stamped 0x1D.
 pub const MESH_TOKEN_PROTOCOL: u16 = 0x35;
 
+/// The protocol version from which an amplifier takes the
+/// [`AMP_TEST_TONE`](crate::UnitCommandKind::AMP_TEST_TONE) and
+/// [`AMP_VOLUME_BACKUP`](crate::UnitCommandKind::AMP_VOLUME_BACKUP) unit
+/// commands, and reports its volume backup in its Dolby settings. An older
+/// amplifier ignores both commands.
+pub(crate) const AMP_UNIT_PROTOCOL: u16 = 0x39;
+
 /// UDP port used in broadcast mode.
 pub const BROADCAST_PORT: u16 = 8811;
 

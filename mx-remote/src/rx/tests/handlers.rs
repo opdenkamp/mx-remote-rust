@@ -1201,6 +1201,41 @@ fn amp_dolby_decode() {
     );
 }
 
+/// 0x3E flag bit 3 is the volume backup from protocol 0x39. An amplifier
+/// sets it only in its own report, which leaves the target zero; it ignores
+/// the bit in an addressed request, and below 0x39 the bit is not its.
+#[test]
+fn amp_volume_backup_is_read_from_a_report_from_0x39() {
+    let report = |flags: u8| {
+        let mut p = vec![0; 24];
+        p[16] = 1;
+        p[17] = flags;
+        p
+    };
+
+    let mut h = Harness::new(143);
+    h.hello(0x39, "ProAmp8", "AMP0003", DeviceFeature::AUDIO_AMPLIFIER);
+    assert_eq!(h.device().amp_volume_backup, None);
+    h.feed(op::AMP_DOLBY_STATE, &report(0x8 | 0x1));
+    assert_eq!(h.device().amp_volume_backup, Some(true));
+    h.feed(op::AMP_DOLBY_STATE, &report(0x1));
+    assert_eq!(h.device().amp_volume_backup, Some(false));
+
+    let mut request = report(0x8);
+    request[0..16].copy_from_slice(h.sender.as_bytes());
+    h.feed(op::AMP_DOLBY_STATE, &request);
+    assert_eq!(
+        h.device().amp_volume_backup,
+        Some(false),
+        "an addressed request set the volume backup"
+    );
+
+    let mut h = Harness::new(144);
+    h.hello(0x38, "ProAmp8", "AMP0004", DeviceFeature::AUDIO_AMPLIFIER);
+    h.feed(op::AMP_DOLBY_STATE, &report(0x8));
+    assert_eq!(h.device().amp_volume_backup, None);
+}
+
 /// The amp allocates the whole struct and writes through a struct pointer, so
 /// the wire image carries the compiler's padding and 2-byte tail. A frame of
 /// only the 54 bytes the fields occupy is not one the amp sends.

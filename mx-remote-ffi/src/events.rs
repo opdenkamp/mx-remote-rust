@@ -588,8 +588,9 @@ pub struct mxr_callbacks_t {
     /// The device reported its view of the mesh topology; read it with
     /// `mxr_topology()`.
     pub on_topology_changed: mxr_device_cb,
-    /// A ProAmp8 reported its Dolby settings; read them with
-    /// `mxr_dolby_settings()`.
+    /// A ProAmp8 reported its Dolby settings, or whether it restores its
+    /// volumes on startup; read them with `mxr_dolby_settings()` and
+    /// `mxr_amp_volume_backup()`.
     pub on_amp_dolby_settings_changed: mxr_device_cb,
     /// Installer setup was completed or cleared.
     pub on_setup_status_changed: mxr_device_bool_cb,
@@ -921,6 +922,12 @@ impl EventHandler for Bridge {
         device: DeviceUid,
         _settings: mx_remote::AmpDolbySettings,
     ) {
+        forward!(self.on_amp_dolby_settings_changed(device.into()));
+    }
+
+    fn on_amp_volume_backup_changed(&self, device: DeviceUid, _enabled: bool) {
+        // The volume backup comes in the Dolby settings report, so it shares
+        // that report's callback.
         forward!(self.on_amp_dolby_settings_changed(device.into()));
     }
 

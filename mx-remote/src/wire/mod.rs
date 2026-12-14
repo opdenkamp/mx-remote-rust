@@ -38,8 +38,8 @@ mod vectors;
 
 pub use constants::*;
 pub use enums::{
-    BayFeatures, BayStatus, ControllerRole, DeviceFeature, EdidProfile, FirmwareType, LinkFeature,
-    MeshOperationFlag, MeshOperationKind, MeshReplaceResult, MultiviewerAspectRatio,
+    AmpTestTone, BayFeatures, BayStatus, ControllerRole, DeviceFeature, EdidProfile, FirmwareType,
+    LinkFeature, MeshOperationFlag, MeshOperationKind, MeshReplaceResult, MultiviewerAspectRatio,
     MultiviewerBool, MultiviewerEdidTemplate, MultiviewerHdcpMode, MultiviewerItcMode,
     MultiviewerOutputMode, MultiviewerPipPosition, MultiviewerPipSize, MultiviewerSource,
     MultiviewerViewMode, MxrSignalType, OsdCaptionAlign, OsdCaptionField, OsdCaptionFormat,

@@ -45,26 +45,26 @@ use crate::types::{
     V2IP_SOURCE_FILTER_MAX, V2IP_VLAN_PORT_SFP, VIDEO_WALL_CLEARED,
 };
 use crate::wire::{
-    audio_cmd_header, audio_param, audio_sub, build_amp_dolby_settings, build_amp_zone_settings,
-    build_audio_select_input, build_bay_hide, build_edid_profile, build_edid_request,
-    build_filter_status, build_mesh_operation, build_mirror_status, build_osd_message,
-    build_privacy_request, build_rc_action, build_rc_key, build_rc_settings, build_set_bay_name,
-    build_set_route, build_set_volume, build_sink_sdp_command, build_sink_sdp_pages,
-    build_stats_request, build_target_only, build_third_party, build_tiling, build_time_zone,
-    build_unit_command, build_unit_link, build_unit_status, build_v2ip_device_settings,
-    build_v2ip_downmix, build_v2ip_dscp, build_v2ip_locale, build_v2ip_manual_source_switch,
-    build_v2ip_scaling, build_v2ip_settings_all, build_v2ip_source_frames,
-    build_v2ip_source_switch, build_v2ip_testcard, build_v2ip_vlan, build_video_wall,
-    mv_cmd_payload, mv_sub, op, osd_kind, sdp_type, testcard_part, testcard_type, Addressee,
-    BayUid, DeviceFeature, DeviceUid, EdidProfile, MultiviewerAspectRatio, MultiviewerEdidTemplate,
-    MultiviewerHdcpMode, MultiviewerItcMode, MultiviewerOutputMode, MultiviewerPipPosition,
-    MultiviewerPipSize, MultiviewerSource, MultiviewerViewMode, MxrSignalType, Opcode,
-    OsdMessageFlag, OsdMessagePriority, RcAction, RcKey, SendError, StreamAddr, UnitCommandFlag,
-    UnitCommandKind, UnitFlag, V2ipDeviceSetting, V2ipFpgaFeature, V2ipPowerSaveLevel, V2ipPtpMode,
-    V2ipStreams, V2ipTestPattern, V2ipToneMode, V2ipVlanFlag, DEVICE_NAME_LEN, TIME_ZONE_NAME_LEN,
-    TIME_ZONE_RULE_LEN, UNIT_LINK_NAME_LEN, UNIT_STATUS_MESSAGE_LEN, V2IP_DSCP_MAX,
-    V2IP_IR_PROFILE_MAX, V2IP_IR_PROFILE_NOT_SET, V2IP_LOCALE_MAX, V2IP_PORT_ANC, V2IP_PORT_AUDIO,
-    V2IP_PORT_VIDEO,
+    audio_cmd_header, audio_param, audio_sub, build_amp_dolby_settings, build_amp_test_tone,
+    build_amp_zone_settings, build_audio_select_input, build_bay_hide, build_edid_profile,
+    build_edid_request, build_filter_status, build_mesh_operation, build_mirror_status,
+    build_osd_message, build_privacy_request, build_rc_action, build_rc_key, build_rc_settings,
+    build_set_bay_name, build_set_route, build_set_volume, build_sink_sdp_command,
+    build_sink_sdp_pages, build_stats_request, build_target_only, build_third_party, build_tiling,
+    build_time_zone, build_unit_command, build_unit_link, build_unit_status,
+    build_v2ip_device_settings, build_v2ip_downmix, build_v2ip_dscp, build_v2ip_locale,
+    build_v2ip_manual_source_switch, build_v2ip_scaling, build_v2ip_settings_all,
+    build_v2ip_source_frames, build_v2ip_source_switch, build_v2ip_testcard, build_v2ip_vlan,
+    build_video_wall, mv_cmd_payload, mv_sub, op, osd_kind, sdp_type, testcard_part, testcard_type,
+    Addressee, AmpTestTone, BayUid, DeviceFeature, DeviceUid, EdidProfile, MultiviewerAspectRatio,
+    MultiviewerEdidTemplate, MultiviewerHdcpMode, MultiviewerItcMode, MultiviewerOutputMode,
+    MultiviewerPipPosition, MultiviewerPipSize, MultiviewerSource, MultiviewerViewMode,
+    MxrSignalType, Opcode, OsdMessageFlag, OsdMessagePriority, RcAction, RcKey, SendError,
+    StreamAddr, UnitCommandFlag, UnitCommandKind, UnitFlag, V2ipDeviceSetting, V2ipFpgaFeature,
+    V2ipPowerSaveLevel, V2ipPtpMode, V2ipStreams, V2ipTestPattern, V2ipToneMode, V2ipVlanFlag,
+    AMP_UNIT_PROTOCOL, DEVICE_NAME_LEN, TIME_ZONE_NAME_LEN, TIME_ZONE_RULE_LEN, UNIT_LINK_NAME_LEN,
+    UNIT_STATUS_MESSAGE_LEN, V2IP_DSCP_MAX, V2IP_IR_PROFILE_MAX, V2IP_IR_PROFILE_NOT_SET,
+    V2IP_LOCALE_MAX, V2IP_PORT_ANC, V2IP_PORT_AUDIO, V2IP_PORT_VIDEO,
 };
 
 use super::{Remote, Shared};
@@ -524,6 +524,57 @@ const AMP_DOLBY_MODE_MAX: u8 = 2;
 
 /// The source port id a routing request names to route nothing.
 const PORT_NOT_ROUTED: u16 = 0xFFFE;
+
+/// The highest output bay number an amplifier plays a test tone on.
+const AMP_TEST_TONE_BAY_MAX: u8 = 7;
+
+/// The shortest test tone an amplifier times: a shorter one may play on
+/// until it is stopped.
+const AMP_TEST_TONE_MIN_SECONDS: u8 = 2;
+
+/// The test tone value that stops a tone.
+const AMP_TEST_TONE_STOP: u8 = 0xFF;
+
+/// The amplifier behind `uid`, once it announces a protocol that takes the
+/// amplifier unit commands.
+fn amp_unit_of(state: &State, uid: DeviceUid) -> Result<&Device, ControlError> {
+    let d = device_of(state, uid)?;
+    if !d.is_amp() {
+        return Err(ControlError::Unsupported("the device is not an amplifier"));
+    }
+    if d.hello.supported_protocol < AMP_UNIT_PROTOCOL {
+        return Err(ControlError::Unsupported(
+            "the amplifier predates test tones and volume backup",
+        ));
+    }
+    Ok(d)
+}
+
+/// An [`UnitCommandKind::AMP_TEST_TONE`] for the output behind `uid`, once
+/// it is one of an amplifier's first eight.
+fn amp_test_tone_of(
+    state: &State,
+    uid: BayUid,
+    tone: u8,
+    seconds: u8,
+) -> Result<Command, ControlError> {
+    let d = amp_unit_of(state, uid.device)?;
+    let (_, out) = bay_of(state, uid)?;
+    if !out.is_output() {
+        return Err(ControlError::Unsupported("not an output bay"));
+    }
+    let bay = out.bay_num();
+    if bay > AMP_TEST_TONE_BAY_MAX {
+        return Err(ControlError::Unsupported(
+            "the amplifier plays test tones on output bays 0 to 7",
+        ));
+    }
+    Ok(Command::new(
+        Addressee::device(d),
+        op::SYS_UNIT_COMMAND,
+        build_amp_test_tone(d.uid, bay, tone, seconds),
+    ))
+}
 
 /// The protocol from which every unit's audio follows its video for a source
 /// switch naming no audio. Some units below it route no audio instead.
@@ -1104,6 +1155,72 @@ impl Remote {
                         },
                         ev,
                     );
+                }
+            }))
+        })
+    }
+
+    /// Plays a test tone on an amplifier's output for `seconds`, replacing
+    /// any tone playing there.
+    ///
+    /// The amplifier unmutes a muted output for the tone and mutes it again
+    /// after. Refused for a tone without a name in [`AmpTestTone`], and for
+    /// `seconds` below 2, which the amplifier may not time;
+    /// [`Remote::stop_amp_test_tone`] stops a tone early.
+    ///
+    /// Refused unless `bay` is one of output bays 0 to 7 of an amplifier on
+    /// protocol 0x39 or later; an older one ignores the request. Nothing
+    /// answers it, and the amplifier takes it from management only.
+    pub fn play_amp_test_tone(
+        &self,
+        bay: BayUid,
+        tone: AmpTestTone,
+        seconds: u8,
+    ) -> Result<(), ControlError> {
+        if tone > AmpTestTone::BOTH_NOISE {
+            return Err(ControlError::InvalidRequest("not a test tone"));
+        }
+        if seconds < AMP_TEST_TONE_MIN_SECONDS {
+            return Err(ControlError::InvalidRequest("a test tone lasts 2 to 255 s"));
+        }
+        self.shared
+            .command(move |state| amp_test_tone_of(state, bay, tone.to_wire(), seconds))
+    }
+
+    /// Stops the test tone on an amplifier's output.
+    ///
+    /// The terms of [`Remote::play_amp_test_tone`] apply.
+    pub fn stop_amp_test_tone(&self, bay: BayUid) -> Result<(), ControlError> {
+        self.shared
+            .command(move |state| amp_test_tone_of(state, bay, AMP_TEST_TONE_STOP, 0))
+    }
+
+    /// Sets whether an amplifier restores its volumes on startup.
+    ///
+    /// [`Remote::amp_volume_backup`] reads the new setting at once; the
+    /// amplifier reports its own within a second. Refused unless the device
+    /// is an amplifier on protocol 0x39 or later; an older one ignores the
+    /// request. The amplifier takes it from management only.
+    pub fn set_amp_volume_backup(
+        &self,
+        device: DeviceUid,
+        enabled: bool,
+    ) -> Result<(), ControlError> {
+        let flags = if enabled {
+            UnitCommandFlag::VOLUME_BACKUP_ON
+        } else {
+            UnitCommandFlag::NONE
+        };
+        self.shared.command(move |state| {
+            let d = amp_unit_of(state, device)?;
+            Ok(Command::new(
+                Addressee::device(d),
+                op::SYS_UNIT_COMMAND,
+                build_unit_command(d.uid, UnitCommandKind::AMP_VOLUME_BACKUP, flags, None),
+            )
+            .then(move |state, ev| {
+                if let Some(d) = state.device_mut(device) {
+                    d.set_amp_volume_backup(enabled, ev);
                 }
             }))
         })

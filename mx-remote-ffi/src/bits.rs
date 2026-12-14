@@ -1071,6 +1071,23 @@ pub const MXR_V2IP_TESTCARD_TONE_PENDING: u8 = 1 << 4;
 /// A lip-sync change has yet to reach the video processor.
 pub const MXR_V2IP_TESTCARD_SYNC_PENDING: u8 = 1 << 5;
 
+// ---- an amplifier's test tone, for `mxr_play_amp_test_tone()` ----
+
+/// A tone on the left channel.
+pub const MXR_AMP_TEST_TONE_LEFT_TONE: u8 = 0;
+/// A tone on the right channel.
+pub const MXR_AMP_TEST_TONE_RIGHT_TONE: u8 = 1;
+/// Noise on the left channel.
+pub const MXR_AMP_TEST_TONE_LEFT_NOISE: u8 = 2;
+/// Noise on the right channel.
+pub const MXR_AMP_TEST_TONE_RIGHT_NOISE: u8 = 3;
+/// A tone on both channels.
+pub const MXR_AMP_TEST_TONE_BOTH_TONE: u8 = 4;
+/// Noise on both channels.
+pub const MXR_AMP_TEST_TONE_BOTH_NOISE: u8 = 5;
+
+const _: () = assert!(MXR_AMP_TEST_TONE_BOTH_NOISE == mx_remote::AmpTestTone::BOTH_NOISE.to_wire());
+
 // ---- overlay sync, in `mxr_osd_sync_t` and `mxr_osd_sync_report_t` ----
 
 /// The sync copies captions.

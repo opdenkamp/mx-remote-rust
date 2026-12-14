@@ -1752,6 +1752,36 @@
 #define MXR_V2IP_TESTCARD_SYNC_PENDING (1 << 5)
 
 /**
+ * A tone on the left channel.
+ */
+#define MXR_AMP_TEST_TONE_LEFT_TONE 0
+
+/**
+ * A tone on the right channel.
+ */
+#define MXR_AMP_TEST_TONE_RIGHT_TONE 1
+
+/**
+ * Noise on the left channel.
+ */
+#define MXR_AMP_TEST_TONE_LEFT_NOISE 2
+
+/**
+ * Noise on the right channel.
+ */
+#define MXR_AMP_TEST_TONE_RIGHT_NOISE 3
+
+/**
+ * A tone on both channels.
+ */
+#define MXR_AMP_TEST_TONE_BOTH_TONE 4
+
+/**
+ * Noise on both channels.
+ */
+#define MXR_AMP_TEST_TONE_BOTH_NOISE 5
+
+/**
  * The sync copies captions.
  */
 #define MXR_OSD_SYNC_WHAT_CAPTIONS (1 << 0)
@@ -4877,8 +4907,9 @@ typedef struct {
    */
   mxr_device_cb on_topology_changed;
   /**
-   * A ProAmp8 reported its Dolby settings; read them with
-   * `mxr_dolby_settings()`.
+   * A ProAmp8 reported its Dolby settings, or whether it restores its
+   * volumes on startup; read them with `mxr_dolby_settings()` and
+   * `mxr_amp_volume_backup()`.
    */
   mxr_device_cb on_amp_dolby_settings_changed;
   /**
@@ -6833,6 +6864,49 @@ mxr_result_t mxr_set_amp_dolby_settings(const mxr_remote_t *remote,
  * `remote` is null or a live handle.
  */
 mxr_result_t mxr_set_route(const mxr_remote_t *remote, mxr_bay_uid_t sink, mxr_bay_uid_t source);
+
+/**
+ * Plays test tone `tone`, one of `MXR_AMP_TEST_TONE_*`, on an amplifier's
+ * output for `seconds`, replacing any tone playing there.
+ *
+ * The amplifier unmutes a muted output for the tone and mutes it again
+ * after. Refused with `MXR_ERR_INVALID_ARGUMENT` for another tone and for
+ * `seconds` below 2; `mxr_stop_amp_test_tone()` stops a tone early. Refused
+ * with `MXR_ERR_UNSUPPORTED` unless `bay` is one of output bays 0 to 7 of an
+ * amplifier on protocol 0x39 or later. Nothing answers.
+ *
+ * # Safety
+ *
+ * `remote` is null or a live handle.
+ */
+mxr_result_t mxr_play_amp_test_tone(const mxr_remote_t *remote,
+                                    mxr_bay_uid_t bay,
+                                    uint8_t tone,
+                                    uint8_t seconds);
+
+/**
+ * Stops the test tone on an amplifier's output.
+ *
+ * As `mxr_play_amp_test_tone()`.
+ *
+ * # Safety
+ *
+ * `remote` is null or a live handle.
+ */
+mxr_result_t mxr_stop_amp_test_tone(const mxr_remote_t *remote, mxr_bay_uid_t bay);
+
+/**
+ * Sets whether an amplifier restores its volumes on startup.
+ *
+ * `mxr_amp_volume_backup()` reads the new setting at once; the amplifier
+ * reports its own within a second. Refused with `MXR_ERR_UNSUPPORTED` unless
+ * the device is an amplifier on protocol 0x39 or later.
+ *
+ * # Safety
+ *
+ * `remote` is null or a live handle.
+ */
+mxr_result_t mxr_set_amp_volume_backup(const mxr_remote_t *remote, mxr_uid_t uid, bool enabled);
 
 /**
  * Mutes or unmutes one of a device's audio endpoints.
@@ -9657,6 +9731,16 @@ mxr_result_t mxr_multiviewer_status(const mxr_remote_t *remote,
 mxr_result_t mxr_dolby_settings(const mxr_remote_t *remote,
                                 mxr_uid_t uid,
                                 mxr_dolby_settings_t *out);
+
+/**
+ * Fills `out` with whether an amplifier restores its volumes on startup,
+ * once it has reported its Dolby settings on protocol 0x39 or later.
+ *
+ * # Safety
+ *
+ * `remote` is null or a live handle, and `out` points at a writable `bool`.
+ */
+mxr_result_t mxr_amp_volume_backup(const mxr_remote_t *remote, mxr_uid_t uid, bool *out);
 
 /**
  * Fills `out` with a source bay's remote-control configuration.

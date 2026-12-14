@@ -616,6 +616,28 @@ wire_enum! {
         /// Link one of the unit's bays to a bay of another device, or clear
         /// its link.
         LINK = 5;
+        /// Play a test tone on one of an amplifier's outputs, or stop it.
+        AMP_TEST_TONE = 6;
+        /// Set whether an amplifier restores its volumes on startup.
+        AMP_VOLUME_BACKUP = 7;
+    }
+}
+
+wire_enum! {
+    /// What an amplifier's test tone plays, and on which channels.
+    AmpTestTone: u8 {
+        /// A tone on the left channel.
+        LEFT_TONE = 0;
+        /// A tone on the right channel.
+        RIGHT_TONE = 1;
+        /// Noise on the left channel.
+        LEFT_NOISE = 2;
+        /// Noise on the right channel.
+        RIGHT_NOISE = 3;
+        /// A tone on both channels.
+        BOTH_TONE = 4;
+        /// Noise on both channels.
+        BOTH_NOISE = 5;
     }
 }
 
@@ -643,6 +665,9 @@ bitmask! {
         LOCATE_ON = 1 << 2;
         /// With [`UnitCommandKind::LOCATE`]: locate it for 30 s.
         LOCATE_TIMED = 1 << 3;
+        /// With [`UnitCommandKind::AMP_VOLUME_BACKUP`]: restore the volumes
+        /// on startup. Clear, the amplifier does not.
+        VOLUME_BACKUP_ON = 1 << 4;
     }
 }
 

@@ -293,6 +293,21 @@ pub(crate) fn build_unit_link(
     p
 }
 
+/// Builds the `SYS_UNIT_COMMAND` (0x50) payload of a
+/// [`UnitCommandKind::AMP_TEST_TONE`]: the 20-byte command, then the output's
+/// bay number at 20, the tone at 21, its length in seconds at 22 and a
+/// reserved byte, 24 in all. Tone 0xFF or 0 seconds stops it.
+pub(crate) fn build_amp_test_tone(target: DeviceUid, bay: u8, tone: u8, seconds: u8) -> Vec<u8> {
+    let mut p = build_unit_command(
+        target,
+        UnitCommandKind::AMP_TEST_TONE,
+        UnitCommandFlag::NONE,
+        None,
+    );
+    p.extend_from_slice(&[bay, tone, seconds, 0]);
+    p
+}
+
 /// Width of `mxr_unit_status`: 108 bytes of fields that `ALIGN(8)` rounds up.
 pub(crate) const UNIT_STATUS_LEN: usize = 112;
 

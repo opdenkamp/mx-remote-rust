@@ -1043,6 +1043,77 @@ pub unsafe extern "C" fn mxr_set_route(
     })
 }
 
+/// Plays test tone `tone`, one of `MXR_AMP_TEST_TONE_*`, on an amplifier's
+/// output for `seconds`, replacing any tone playing there.
+///
+/// The amplifier unmutes a muted output for the tone and mutes it again
+/// after. Refused with `MXR_ERR_INVALID_ARGUMENT` for another tone and for
+/// `seconds` below 2; `mxr_stop_amp_test_tone()` stops a tone early. Refused
+/// with `MXR_ERR_UNSUPPORTED` unless `bay` is one of output bays 0 to 7 of an
+/// amplifier on protocol 0x39 or later. Nothing answers.
+///
+/// # Safety
+///
+/// `remote` is null or a live handle.
+#[no_mangle]
+pub unsafe extern "C" fn mxr_play_amp_test_tone(
+    remote: *const mxr_remote_t,
+    bay: mxr_bay_uid_t,
+    tone: u8,
+    seconds: u8,
+) -> mxr_result_t {
+    // SAFETY: the caller guarantees a live handle or null.
+    let handle = unsafe { remote.as_ref() };
+    with(handle, |r| {
+        from_control(r.remote.play_amp_test_tone(
+            bay.into(),
+            mx_remote::AmpTestTone::from_wire(tone),
+            seconds,
+        ))
+    })
+}
+
+/// Stops the test tone on an amplifier's output.
+///
+/// As `mxr_play_amp_test_tone()`.
+///
+/// # Safety
+///
+/// `remote` is null or a live handle.
+#[no_mangle]
+pub unsafe extern "C" fn mxr_stop_amp_test_tone(
+    remote: *const mxr_remote_t,
+    bay: mxr_bay_uid_t,
+) -> mxr_result_t {
+    // SAFETY: the caller guarantees a live handle or null.
+    let handle = unsafe { remote.as_ref() };
+    with(handle, |r| {
+        from_control(r.remote.stop_amp_test_tone(bay.into()))
+    })
+}
+
+/// Sets whether an amplifier restores its volumes on startup.
+///
+/// `mxr_amp_volume_backup()` reads the new setting at once; the amplifier
+/// reports its own within a second. Refused with `MXR_ERR_UNSUPPORTED` unless
+/// the device is an amplifier on protocol 0x39 or later.
+///
+/// # Safety
+///
+/// `remote` is null or a live handle.
+#[no_mangle]
+pub unsafe extern "C" fn mxr_set_amp_volume_backup(
+    remote: *const mxr_remote_t,
+    uid: mxr_uid_t,
+    enabled: bool,
+) -> mxr_result_t {
+    // SAFETY: the caller guarantees a live handle or null.
+    let handle = unsafe { remote.as_ref() };
+    with(handle, |r| {
+        from_control(r.remote.set_amp_volume_backup(uid.into(), enabled))
+    })
+}
+
 // ---- audio endpoints ----
 
 /// Mutes or unmutes one of a device's audio endpoints.

@@ -1131,6 +1131,13 @@ impl Remote {
         self.shared.read(|state| state.device(uid)?.dolby_settings)
     }
 
+    /// Whether an amplifier restores its volumes on startup, once it has
+    /// reported its Dolby settings on protocol 0x39 or later.
+    pub fn amp_volume_backup(&self, uid: DeviceUid) -> Option<bool> {
+        self.shared
+            .read(|state| state.device(uid)?.amp_volume_backup)
+    }
+
     /// A device's remote-control settings.
     pub fn rc_settings(&self, uid: DeviceUid) -> Option<RcSettings> {
         self.shared

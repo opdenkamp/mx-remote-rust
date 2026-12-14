@@ -28,8 +28,8 @@ use crate::types::{
 };
 use crate::wire::{
     build_amp_zone_settings, build_v2ip_manual_source_switch, build_video_wall, op, protocol_for,
-    Addressee, BayFeatures, BayStatus, BayUid, Conn, DeviceFeature, DeviceUid, EdidProfile,
-    Endpoints, MeshOperationFlag, MultiviewerAspectRatio, MultiviewerEdidTemplate,
+    Addressee, AmpTestTone, BayFeatures, BayStatus, BayUid, Conn, DeviceFeature, DeviceUid,
+    EdidProfile, Endpoints, MeshOperationFlag, MultiviewerAspectRatio, MultiviewerEdidTemplate,
     MultiviewerHdcpMode, MultiviewerItcMode, MultiviewerOutputMode, MultiviewerPipPosition,
     MultiviewerPipSize, MultiviewerSource, MultiviewerViewMode, Opcode, RcAction, RcKey, SendError,
     StreamAddr, UnitFlag, V2ipColourSpace, V2ipDeviceSetting, V2ipDownmixLevel, V2ipDownmixMode,
@@ -7930,5 +7930,177 @@ fn a_route_request_is_refused_unless_output_and_input_share_a_device() {
         f.remote.set_route(BayUid::new(oneip, 2), None),
         Err(ControlError::Unsupported(_))
     ));
+    assert!(f.tap.frames().is_empty(), "a refused request was built");
+}
+
+/// A ProAmp8 on `protocol` with input 1 on port 0, output bays 0 and 7 on
+/// ports 9 and 16, and its subwoofer zone, output bay 8, on port 17.
+fn identifying_amplifier(protocol: u16) -> (Fixture, DeviceUid) {
+    identifying_device(
+        protocol,
+        DeviceFeature::AUDIO_AMPLIFIER
+            | DeviceFeature::VOLUME_CONTROL
+            | DeviceFeature::AUDIO_ROUTING,
+    )
+}
+
+/// A device with `features` on `protocol` and the bays of
+/// [`identifying_amplifier`].
+fn identifying_device(protocol: u16, features: DeviceFeature) -> (Fixture, DeviceUid) {
+    let f = Fixture::new();
+    let amp = uid_n(0x51);
+    f.feed(
+        amp,
+        op::SYS_HELLO,
+        &hello_payload(protocol, "ProAmp8", "P9SN66667001", "4.8.0", features),
+    );
+    let mut bays = Vec::new();
+    for (port, mode, bay, name) in [
+        (0, 0, 0, "Input 1"),
+        (9, 1, 0, "Output 1"),
+        (16, 1, 7, "Output 8"),
+        (17, 1, 8, "Output 9"),
+    ] {
+        let features = if mode == 0 {
+            BayFeatures::AUDIO_ANA_IN
+        } else {
+            BayFeatures::AUDIO_AMP_OUT
+        };
+        bays.extend(bay_config_rec(
+            port,
+            mode,
+            bay,
+            name,
+            name,
+            BayStatus::NONE,
+            features,
+        ));
+    }
+    f.feed(amp, op::SYS_BAY_CONFIG, &bays);
+    f.tap.clear();
+    (f, amp)
+}
+
+/// A test tone is a 20-byte unit command 6 for the amplifier, then the
+/// output's reported bay number, the tone, its seconds and a reserved byte.
+/// Stopping it sends tone 0xFF for 0 s.
+#[test]
+fn a_test_tone_names_the_output_bay_the_tone_and_its_length() {
+    let (f, amp) = identifying_amplifier(0x39);
+
+    let p = sent_payload(
+        &f,
+        op::SYS_UNIT_COMMAND,
+        f.remote
+            .play_amp_test_tone(BayUid::new(amp, 16), AmpTestTone::RIGHT_NOISE, 5),
+    );
+    assert_eq!(p.len(), 24);
+    assert_eq!(&p[..16], amp.as_bytes());
+    assert_eq!(&p[16..20], &[6, 0, 0, 0]);
+    assert_eq!(&p[20..], &[7, 3, 5, 0]);
+
+    let p = sent_payload(
+        &f,
+        op::SYS_UNIT_COMMAND,
+        f.remote.stop_amp_test_tone(BayUid::new(amp, 9)),
+    );
+    assert_eq!(&p[16..], &[6, 0, 0, 0, 0, 0xFF, 0, 0]);
+}
+
+/// The amplifier drops a tone it has no name for and a bay past 7, may not
+/// time a tone under 2 s, and ignores the command below protocol 0x39.
+#[test]
+fn a_test_tone_is_refused_where_the_amplifier_would_not_play_it() {
+    let (f, amp) = identifying_amplifier(0x39);
+    let out = BayUid::new(amp, 9);
+    for call in [
+        f.remote
+            .play_amp_test_tone(out, AmpTestTone::from_wire(6), 5),
+        f.remote.play_amp_test_tone(out, AmpTestTone::LEFT_TONE, 1),
+    ] {
+        assert!(
+            matches!(call, Err(ControlError::InvalidRequest(_))),
+            "{call:?}"
+        );
+    }
+    for call in [
+        f.remote
+            .play_amp_test_tone(BayUid::new(amp, 17), AmpTestTone::LEFT_TONE, 5),
+        f.remote.stop_amp_test_tone(BayUid::new(amp, 17)),
+        f.remote.stop_amp_test_tone(BayUid::new(amp, 0)),
+    ] {
+        assert!(
+            matches!(call, Err(ControlError::Unsupported(_))),
+            "{call:?}"
+        );
+    }
+
+    let (f, amp) = identifying_amplifier(0x38);
+    assert!(matches!(
+        f.remote.stop_amp_test_tone(BayUid::new(amp, 9)),
+        Err(ControlError::Unsupported(_))
+    ));
+    assert!(f.tap.frames().is_empty(), "a refused request was built");
+}
+
+/// The volume backup is unit command 7 with flag 0x10 for on, and no more
+/// bytes.
+#[test]
+fn a_volume_backup_request_sets_the_flag() {
+    let (f, amp) = identifying_amplifier(0x39);
+
+    let p = sent_payload(
+        &f,
+        op::SYS_UNIT_COMMAND,
+        f.remote.set_amp_volume_backup(amp, true),
+    );
+    assert_eq!(p.len(), 20);
+    assert_eq!(&p[..16], amp.as_bytes());
+    assert_eq!(&p[16..], &[7, 0x10, 0, 0]);
+
+    let p = sent_payload(
+        &f,
+        op::SYS_UNIT_COMMAND,
+        f.remote.set_amp_volume_backup(amp, false),
+    );
+    assert_eq!(&p[16..], &[7, 0, 0, 0]);
+
+    let (f, amp) = identifying_amplifier(0x38);
+    assert!(matches!(
+        f.remote.set_amp_volume_backup(amp, true),
+        Err(ControlError::Unsupported(_))
+    ));
+    assert!(f.tap.frames().is_empty(), "a refused request was built");
+}
+
+/// A sent volume backup request is the cached setting until the amplifier
+/// reports its own.
+#[test]
+fn a_sent_volume_backup_request_is_the_cached_setting() {
+    let (f, amp) = identifying_amplifier(0x39);
+    f.connect();
+    assert_eq!(f.remote.amp_volume_backup(amp), None);
+
+    f.remote.set_amp_volume_backup(amp, true).expect("sent");
+    assert_eq!(f.remote.amp_volume_backup(amp), Some(true));
+    f.remote.set_amp_volume_backup(amp, false).expect("sent");
+    assert_eq!(f.remote.amp_volume_backup(amp), Some(false));
+}
+
+/// The amplifier unit commands go to an amplifier alone: an audio matrix on
+/// 0x39 is refused both.
+#[test]
+fn the_amplifier_unit_commands_are_refused_to_another_device() {
+    let (f, matrix) = identifying_device(0x39, DeviceFeature::AUDIO_ROUTING);
+    for call in [
+        f.remote
+            .play_amp_test_tone(BayUid::new(matrix, 9), AmpTestTone::LEFT_TONE, 5),
+        f.remote.set_amp_volume_backup(matrix, true),
+    ] {
+        assert!(
+            matches!(call, Err(ControlError::Unsupported(_))),
+            "{call:?}"
+        );
+    }
     assert!(f.tap.frames().is_empty(), "a refused request was built");
 }

@@ -6,7 +6,7 @@
 use crate::event::Event;
 use crate::state::State;
 use crate::types::{AmpDolbySettings, AmpZoneSettings, AMP_EQ_BANDS};
-use crate::wire::{BayUid, DeviceUid};
+use crate::wire::{BayUid, DeviceUid, AMP_UNIT_PROTOCOL};
 
 use super::handlers::{byte, u32_at};
 use super::Rx;
@@ -90,6 +90,7 @@ pub(super) fn zone_settings(state: &mut State, rx: &Rx<'_>, ev: &mut Vec<Event>)
 
 pub(super) fn dolby_settings(state: &mut State, rx: &Rx<'_>, ev: &mut Vec<Event>) {
     let target = amp_target(rx);
+    let reported = rx.uid_or_zero(0).is_zero();
     // The amp measures the whole struct before it reads a field, so a shorter
     // frame changed nothing on the device. Without this the flag byte falls
     // back to zero and a truncated frame reports every flag clear, which is a
@@ -109,5 +110,10 @@ pub(super) fn dolby_settings(state: &mut State, rx: &Rx<'_>, ev: &mut Vec<Event>
     };
     if let Some(device) = state.device_mut(target) {
         device.set_dolby_settings(settings, ev);
+        // The volume backup is report-only: an amplifier ignores the bit in
+        // an addressed request, and below 0x39 it is not the amplifier's.
+        if reported && device.hello.supported_protocol >= AMP_UNIT_PROTOCOL {
+            device.set_amp_volume_backup(flags & 0x8 != 0, ev);
+        }
     }
 }
