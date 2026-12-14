@@ -739,6 +739,7 @@ impl Device {
             return;
         }
         let is_v2ip = self.is_v2ip();
+        let is_amp = self.is_amp();
         let video = self.routed_source(u16::from(cfg.video_source));
         let audio = self.routed_source(u16::from(cfg.audio_source));
         let is_new = !self.bays.contains_key(&u16::from(cfg.port));
@@ -774,11 +775,12 @@ impl Device {
             // A port that names no source, 0xFF among them, keeps the route:
             // a unit sends 0xFF for both whenever either is unrouted, or
             // routed to a port too wide for the field. Its routing change
-            // report is what clears a route.
-            if video.is_some() {
+            // report is what clears a route. An amplifier sends no such
+            // report and routes audio alone, so its 0xFF is the unrouting.
+            if video.is_some() || is_amp {
                 bay.set_video_source(video, ev);
             }
-            if audio.is_some() {
+            if audio.is_some() || is_amp {
                 bay.set_audio_source(audio, ev);
             }
         } else {

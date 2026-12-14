@@ -470,6 +470,53 @@ fn a_route_is_cleared_only_by_a_routing_change() {
     assert_eq!(h.bay(127).video_source, None);
 }
 
+/// An amplifier sends no routing change report, so the 0xFF its bay
+/// configuration reports for an unrouted zone clears the route.
+#[test]
+fn an_amplifier_zone_is_unrouted_by_its_bay_configuration() {
+    let mut h = Harness::new(33);
+    h.hello(
+        0x28,
+        "ProAmp8",
+        "AMP0001",
+        DeviceFeature::AUDIO_AMPLIFIER
+            | DeviceFeature::VOLUME_CONTROL
+            | DeviceFeature::AUDIO_ROUTING,
+    );
+    let input = bay_config_rec(
+        5,
+        0,
+        5,
+        "Input 6",
+        "Tuner",
+        BayStatus::NONE,
+        BayFeatures::AUDIO_ANA_IN,
+    );
+    h.feed(op::SYS_BAY_CONFIG, &input);
+    let mut zone = bay_config_rec(
+        14,
+        1,
+        5,
+        "Output 6",
+        "Kitchen",
+        BayStatus::NONE,
+        BayFeatures::AUDIO_AMP_OUT,
+    );
+    zone[3] = 5;
+    zone[4] = 5;
+    h.feed(op::SYS_BAY_CONFIG, &zone);
+    assert_eq!(
+        h.bay(14).effective_audio_source(),
+        Some(BayUid::new(h.sender, 5))
+    );
+
+    zone[3] = 0xFF;
+    zone[4] = 0xFF;
+    h.feed(op::SYS_BAY_CONFIG, &zone);
+    assert_eq!(h.bay(14).video_source, None);
+    assert_eq!(h.bay(14).effective_audio_source(), None);
+}
+
 /// A source is found by the name its unit gives it, and not while that unit
 /// hides it.
 #[test]
