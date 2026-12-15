@@ -1003,6 +1003,18 @@ impl Remote {
             .read(|state| state.device(uid)?.v2ip_sink_sdp.clone())
     }
 
+    /// When a OneIP output's last status of what it plays from a session
+    /// description arrived, `None` before the first.
+    ///
+    /// Every status counts, including one identical to the last, which
+    /// raises no [`V2ipSinkSdpChanged`](crate::Event::V2ipSinkSdpChanged).
+    /// The time is kept while the output is offline, so a caller asking
+    /// whether it reported since it came back compares the two.
+    pub fn v2ip_sink_sdp_received(&self, uid: DeviceUid) -> Option<Instant> {
+        self.shared
+            .read(|state| state.device(uid)?.v2ip_sink_sdp_received)
+    }
+
     /// The session description a OneIP output last reported playing, `None`
     /// until it has and once it reports playing none.
     ///

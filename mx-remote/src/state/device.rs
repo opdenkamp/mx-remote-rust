@@ -173,6 +173,9 @@ pub(crate) struct Device {
     pub(crate) unit_status: Option<UnitStatus>,
     /// What the output last reported playing from a session description.
     pub(crate) v2ip_sink_sdp: Option<V2ipSinkSdp>,
+    /// When the output's last session description status arrived, whether
+    /// it changed anything or not.
+    pub(crate) v2ip_sink_sdp_received: Option<Instant>,
     /// The session description the output last reported playing, `None`
     /// until it has, and once it reports playing none.
     pub(crate) v2ip_sink_description: Option<String>,
@@ -288,6 +291,7 @@ impl Device {
             v2ip_preview: None,
             unit_status: None,
             v2ip_sink_sdp: None,
+            v2ip_sink_sdp_received: None,
             v2ip_sink_description: None,
             v2ip_sink_description_pages: None,
             v2ip_privacy: None,

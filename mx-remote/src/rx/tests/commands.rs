@@ -3732,6 +3732,31 @@ fn only_a_sink_sdp_status_is_a_report() {
     assert_eq!(s.name, "");
 }
 
+/// Every status sets when one last arrived, including one identical to the
+/// last; a command for the output sets nothing.
+#[test]
+fn every_sink_sdp_status_is_timed() {
+    let mut h = command_device(134);
+    let sender = h.sender;
+    let report = sink_sdp_report(sender);
+    let mut command = report.clone();
+    command[16] = 4; // a status request
+    h.feed_proto(op::V2IP_SINK_SDP, 0x2E, &command);
+    assert_eq!(h.device().v2ip_sink_sdp_received, None);
+
+    let first = Instant::now();
+    h.feed_full(sender, op::V2IP_SINK_SDP, 0x2E, &report, first);
+    assert_eq!(h.device().v2ip_sink_sdp_received, Some(first));
+
+    let again = first + Duration::from_secs(30);
+    h.feed_full(sender, op::V2IP_SINK_SDP, 0x2E, &report, again);
+    assert_eq!(
+        h.device().v2ip_sink_sdp_received,
+        Some(again),
+        "an identical status was not timed"
+    );
+}
+
 /// The blacklist carries multicast groups, four bytes each.
 #[test]
 fn a_blacklist_change_names_its_groups() {

@@ -87,6 +87,7 @@ pub(super) fn sink_sdp(state: &mut State, rx: &Rx<'_>, ev: &mut Vec<Event>) {
             device.set_v2ip_sink_description(None, ev);
         }
         device.set_v2ip_sink_sdp(status, ev);
+        device.v2ip_sink_sdp_received = Some(rx.timestamp);
     }
 }
 
