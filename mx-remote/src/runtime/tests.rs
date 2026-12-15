@@ -1855,6 +1855,20 @@ fn peer_mode_refuses_what_the_proxy_drops() {
         remote.send_raw(&hello_datagram(unit, "unit", "EP0242"), RawEndpoints::Both),
         Err(SendError::NotConnected)
     ));
+    let mut ping = b"P8".to_vec();
+    ping.extend_from_slice(&0x2Au16.to_le_bytes());
+    ping.extend_from_slice(uid_n(240).as_bytes());
+    ping.extend_from_slice(&crate::wire::op::SYS_PING.0.to_le_bytes());
+    ping.extend_from_slice(&0u16.to_le_bytes());
+    assert!(matches!(
+        remote.send_own_raw(&ping, RawEndpoints::Both),
+        Err(SendError::NotConnected)
+    ));
+    assert_eq!(
+        lock(&remote.shared.tx).sent_on,
+        Vec::new(),
+        "a raw frame went to the proxy"
+    );
 }
 
 /// In peer mode nothing the mesh ports hear reaches the registry: they only

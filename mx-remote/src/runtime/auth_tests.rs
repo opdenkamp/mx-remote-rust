@@ -564,6 +564,69 @@ fn a_relayed_driver_frame_verifies_once_its_session_is_learnt() {
     assert!(member.remote.auth_last_verified(driver).is_some());
 }
 
+/// A frame the controller relays under its own uid is signed in its own
+/// session, next in its own counter, and verifies at a member as the
+/// controller's own frames do.
+#[test]
+fn an_own_raw_frame_is_signed_in_this_clients_session() {
+    let ctrl = Unit::new(11);
+    let member = Unit::new(31);
+    member.knows(&ctrl);
+    ctrl.knows(&member);
+    member.remote.set_mesh_controller(ctrl.uid());
+    let member_public = member.remote.auth_public_key().expect("auth");
+    let ctrl_public = ctrl.remote.auth_public_key().expect("auth");
+    let mesh_key = [0xC1; 32];
+    let members = vec![(ctrl.uid(), ctrl_public), (member.uid(), member_public)];
+    ctrl.remote
+        .auth_set_key_controller(&KeyControllerState::new(
+            (1, mesh_key),
+            AuthMode::Signing,
+            members,
+        ))
+        .expect("auth");
+    let _ = ctrl.remote.auth_send_pair(member.uid());
+    member.hear(&ctrl);
+    let key = ctrl
+        .remote
+        .auth_build_key(
+            member.uid(),
+            &member_public,
+            claimed(&ctrl, &member).as_ref(),
+            1,
+            &mesh_key,
+            AuthMode::Signing,
+            true,
+            1,
+        )
+        .expect("key");
+    let _ = ctrl.remote.auth_send(&key);
+    member.hear(&ctrl);
+    member.tap.clear();
+    ctrl.tap.clear();
+
+    let _ = ctrl.remote.ping(member.uid());
+    let own = ctrl.tap.frames();
+    let own = Signed::parse(&own[0]).expect("the controller's ping is signed");
+    ctrl.tap.clear();
+
+    let mut ping = b"P8".to_vec();
+    ping.extend_from_slice(&0x2Au16.to_le_bytes());
+    ping.extend_from_slice(ctrl.uid().as_bytes());
+    ping.extend_from_slice(&op::SYS_PING.0.to_le_bytes());
+    ping.extend_from_slice(&16u16.to_le_bytes());
+    ping.extend_from_slice(member.uid().as_bytes());
+    let _ = ctrl
+        .remote
+        .send_own_raw(&ping, crate::raw::RawEndpoints::Both);
+    let relayed = ctrl.tap.frames();
+    assert_eq!(relayed.len(), 1, "a signed frame goes without a plain copy");
+    let signed = Signed::parse(&relayed[0]).expect("the relayed ping is signed");
+    assert_eq!(signed.sender(), ctrl.uid());
+    assert_eq!(signed.session(), own.session());
+    assert_eq!(signed.counter(), own.counter() + 1);
+}
+
 /// Every 0x5A op among `frames`, and whether each was signed.
 fn auth_ops(frames: &[Vec<u8>]) -> Vec<(u8, bool)> {
     frames.iter().filter_map(|f| auth_op_of(f)).collect()

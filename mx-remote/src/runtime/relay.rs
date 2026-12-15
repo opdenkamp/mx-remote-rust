@@ -7,7 +7,7 @@
 use std::net::Ipv4Addr;
 use std::time::{Duration, Instant};
 
-use crate::raw::{Direction, Endpoint, FrameHeader, RawEndpoints};
+use crate::raw::{Direction, Endpoint, FrameHeader, RawEndpoints, OP_HELLO};
 use crate::wire::{host_addresses, Endpoints, Path, SendError, Sent};
 
 use super::{lock, Remote, Shared};
@@ -133,7 +133,59 @@ impl Remote {
         let sent = lock(&self.shared.tx).send_raw(frame, endpoints)?;
         Ok(sent.bytes)
     }
+
+    /// Puts a frame built elsewhere onto the mesh under this client's own
+    /// uid, as a controller relaying a driver it authenticated itself does.
+    ///
+    /// The frame goes out whole, its header's protocol stamp kept, from this
+    /// client's mesh endpoints as [`Remote::send_raw`] puts one. With the
+    /// `auth` feature, a mesh whose mode signs gets it signed in this
+    /// client's own session and counter, as every frame this client builds;
+    /// one too long to sign is refused with [`SendError::PayloadTooLong`].
+    ///
+    /// None of the checks this client's typed senders pass apply: no
+    /// protocol floor, no capability test, and nothing written back to the
+    /// state this client holds. The units' reports bring any change back.
+    ///
+    /// Refused with [`SendError::InvalidFrame`]:
+    /// - a frame a unit would not take
+    ///   ([`FrameHeader::parse_accepted`]);
+    /// - a sender other than this client;
+    /// - a hello: this client's hello is its own announcement;
+    /// - a frame authentication frame (0x5A), which carries this client's
+    ///   key management.
+    ///
+    /// It is not handed to [`on_mesh_frame`](crate::EventHandler::on_mesh_frame),
+    /// and the copy the host loops back is dropped as every frame under this
+    /// client's uid is. A client in peer mode returns
+    /// [`SendError::NotConnected`].
+    pub fn send_own_raw(&self, frame: &[u8], to: RawEndpoints) -> Result<usize, SendError> {
+        if self.shared.through_proxy {
+            return Err(SendError::NotConnected);
+        }
+        let header = FrameHeader::parse_accepted(frame).ok_or(SendError::InvalidFrame)?;
+        if header.sender != self.shared.uid
+            || header.opcode == OP_HELLO
+            || header.opcode == AUTH_FRAME_OPCODE
+        {
+            return Err(SendError::InvalidFrame);
+        }
+        let endpoints = match to {
+            RawEndpoints::Both => Endpoints::Both,
+            RawEndpoints::Group => Endpoints::Multicast,
+        };
+        let mut tx = lock(&self.shared.tx);
+        #[cfg(feature = "auth")]
+        let sent = tx.send_raw_signed(frame, endpoints)?;
+        #[cfg(not(feature = "auth"))]
+        let sent = tx.send_raw(frame, endpoints)?;
+        Ok(sent.bytes)
+    }
 }
+
+/// The opcode of frame authentication, which [`Remote::send_own_raw`]
+/// refuses whether or not the `auth` feature is built.
+const AUTH_FRAME_OPCODE: u16 = 0x5A;
 
 #[cfg(test)]
 mod tests {
@@ -295,6 +347,64 @@ mod tests {
         for frame in [padded, own, short] {
             assert!(matches!(
                 remote.send_raw(&frame, RawEndpoints::Both),
+                Err(SendError::InvalidFrame)
+            ));
+        }
+        assert_eq!(tap.frames(), Vec::<Vec<u8>>::new());
+    }
+
+    /// A ping from `sender` with an empty payload, stamped 0x2A.
+    fn ping_from(sender: crate::wire::DeviceUid) -> Vec<u8> {
+        frame_from(sender, crate::wire::op::SYS_PING.0, &[])
+    }
+
+    /// A frame from `sender` with `opcode` and `payload`, stamped 0x2A.
+    fn frame_from(sender: crate::wire::DeviceUid, opcode: u16, payload: &[u8]) -> Vec<u8> {
+        let mut frame = b"P8".to_vec();
+        frame.extend_from_slice(&0x2Au16.to_le_bytes());
+        frame.extend_from_slice(sender.as_bytes());
+        frame.extend_from_slice(&opcode.to_le_bytes());
+        frame.extend_from_slice(&u16::try_from(payload.len()).expect("short").to_le_bytes());
+        frame.extend_from_slice(payload);
+        frame
+    }
+
+    /// A frame under this client's own uid goes to the write unchanged, its
+    /// stamp kept, by the endpoints asked for.
+    #[test]
+    fn an_own_raw_frame_is_written_unchanged() {
+        let (remote, _, tap) = relaying(233);
+        let ping = ping_from(uid_n(233));
+        for (to, endpoints) in [
+            (RawEndpoints::Both, Endpoints::Both),
+            (RawEndpoints::Group, Endpoints::Multicast),
+        ] {
+            tap.clear();
+            lock(&remote.shared.tx).sent_on.clear();
+            assert!(matches!(
+                remote.send_own_raw(&ping, to),
+                Err(SendError::NotConnected)
+            ));
+            assert_eq!(tap.frames(), vec![ping.clone()], "{to:?}");
+            assert_eq!(lock(&remote.shared.tx).sent_on, vec![endpoints], "{to:?}");
+        }
+    }
+
+    /// An own raw frame is refused before the write when a unit would not
+    /// take it, another sender sent it, or it is a hello or a frame
+    /// authentication frame.
+    #[test]
+    fn an_own_raw_frame_that_is_not_plainly_this_clients_is_refused() {
+        let (remote, _, tap) = relaying(234);
+        let own = uid_n(234);
+        let mut padded = ping_from(own);
+        padded.push(0);
+        let other = ping_from(uid_n(235));
+        let hello = hello_datagram(own, "driver", "EP0006");
+        let auth = frame_from(own, 0x5A, &[0; 20]);
+        for frame in [padded, other, hello, auth] {
+            assert!(matches!(
+                remote.send_own_raw(&frame, RawEndpoints::Both),
                 Err(SendError::InvalidFrame)
             ));
         }
