@@ -141,7 +141,14 @@ impl Remote {
     /// client's mesh endpoints as [`Remote::send_raw`] puts one. With the
     /// `auth` feature, a mesh whose mode signs gets it signed in this
     /// client's own session and counter, as every frame this client builds;
-    /// one too long to sign is refused with [`SendError::PayloadTooLong`].
+    #[cfg_attr(
+        feature = "auth",
+        doc = "one too long to sign is refused with [`SendError::PayloadTooLong`]."
+    )]
+    #[cfg_attr(
+        not(feature = "auth"),
+        doc = "one too long to sign is refused with `SendError::PayloadTooLong`."
+    )]
     ///
     /// None of the checks this client's typed senders pass apply: no
     /// protocol floor, no capability test, and nothing written back to the

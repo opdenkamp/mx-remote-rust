@@ -351,7 +351,14 @@ pub struct Config {
     /// mesh's mode says. [`EventHandler::on_auth`] reports what changes.
     ///
     /// While frames are authenticated, a payload is at most 1420 bytes.
-    /// [`Remote::new`] refuses it beside [`Config::proxy`].
+    #[cfg_attr(
+        feature = "proxy",
+        doc = "[`Remote::new`] refuses it beside [`Config::proxy`]."
+    )]
+    #[cfg_attr(
+        not(feature = "proxy"),
+        doc = "[`Remote::new`] refuses it beside `Config::proxy`."
+    )]
     #[cfg(feature = "auth")]
     pub auth: Option<Arc<dyn crate::AuthStore>>,
 }
