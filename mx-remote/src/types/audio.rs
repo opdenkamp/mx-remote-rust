@@ -78,8 +78,18 @@ impl Aes67Flags {
     pub const EXPORT: Self = Self(1 << 0);
     /// The unit's AES67 flow is running.
     pub const FLOW: Self = Self(1 << 1);
-    /// The flow goes out unencrypted now.
+    /// The flow goes out unencrypted now. Only a running flow does, and only
+    /// while either export mark is set and the source's own privacy allows;
+    /// the unit follows a mark within about a second.
     pub const CLEAR: Self = Self(1 << 2);
+    /// The mesh controller marked the unit's AES67 flow for an exported
+    /// output. The unit holds this mark in memory only, and drops it when it
+    /// restarts or its controller changes.
+    pub const OUTPUT_EXPORT: Self = Self(1 << 3);
+    /// The unit takes the mesh controller's mark
+    /// ([`OUTPUT_EXPORT`](Self::OUTPUT_EXPORT)). A unit without it has only
+    /// the installer's mark ([`EXPORT`](Self::EXPORT)).
+    pub const OUTPUT_EXPORT_SUPPORTED: Self = Self(1 << 4);
 
     /// Wraps the raw wire bits, including ones this library has no name for.
     pub const fn from_bits(bits: u32) -> Self {
@@ -96,10 +106,11 @@ impl Aes67Flags {
         self.0 & other.0 == other.0
     }
 
-    /// Reports whether the flow is marked and goes out unencrypted: the only
-    /// state in which a receiver outside the mesh can play it.
+    /// Reports whether the flow carries either export mark and goes out
+    /// unencrypted: the only state in which a receiver outside the mesh can
+    /// play it.
     pub const fn is_exported(self) -> bool {
-        self.has(Self(Self::EXPORT.0 | Self::CLEAR.0))
+        self.0 & (Self::EXPORT.0 | Self::OUTPUT_EXPORT.0) != 0 && self.has(Self::CLEAR)
     }
 }
 

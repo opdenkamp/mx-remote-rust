@@ -793,6 +793,29 @@ fn tree_with_aes67(flags: u32, offset_us: u32) -> Vec<u8> {
     p
 }
 
+/// A flow is exported under either mark once it goes out unencrypted, and
+/// under neither mark it is not, whatever else is set.
+#[test]
+fn an_aes67_flow_is_exported_under_either_mark() {
+    // Bits written out: EXPORT 1, FLOW 2, CLEAR 4, OUTPUT_EXPORT 8.
+    for (bits, exported) in [
+        (0b0101, true),
+        (0b1100, true),
+        (0b1101, true),
+        (0b1000, false),
+        (0b0001, false),
+        (0b0110, false),
+        (0b1_0110, false),
+    ] {
+        assert_eq!(
+            crate::Aes67Flags::from_bits(bits).is_exported(),
+            exported,
+            "{bits:#b}"
+        );
+    }
+    assert_eq!(crate::Aes67Flags::OUTPUT_EXPORT.bits(), 0b1000);
+}
+
 /// A unit's AES67 export is read from its own entry, a report without one
 /// holds none, and a change to it alone is still a change.
 #[test]

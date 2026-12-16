@@ -7733,6 +7733,74 @@ fn an_aes67_command_goes_only_to_a_unit_that_reports_an_export() {
     assert_eq!(held().flags.bits(), 0, "the unmark was not held");
 }
 
+/// The output export goes out on sub-opcode 9 about the device itself, only
+/// to a unit that reports it takes one, and its mark is held beside the
+/// installer's without touching it.
+#[test]
+fn an_aes67_output_export_sets_the_controllers_mark_alone() {
+    let f = Fixture::new();
+    let uid = uid_n(65);
+    f.everything(uid, 0x2B, "AE0004");
+    let without = uid_n(66);
+    f.everything(without, 0x2B, "AE0005");
+    let unreported = uid_n(67);
+    f.everything(unreported, 0x2B, "AE0006");
+    let older = uid_n(68);
+    f.everything(older, 0x2B, "AE0007");
+    // OUTPUT_EXPORT_SUPPORTED is bit 4, written out.
+    report_aes67_tree(&f, uid, Some(0b1_0001));
+    report_aes67_tree(&f, without, None);
+    report_aes67_tree(&f, older, Some(0b0001));
+    f.connect();
+
+    f.tap.clear();
+    for refused in [without, older] {
+        assert!(matches!(
+            f.remote.set_aes67_output_export(refused, true),
+            Err(ControlError::Unsupported(_))
+        ));
+    }
+    f.remote
+        .set_aes67_export(older, true)
+        .expect("the installer's mark needs no support bit");
+    f.tap.clear();
+    assert!(matches!(
+        f.remote.set_aes67_output_export(unreported, true),
+        Err(ControlError::NotReported(_))
+    ));
+    assert!(f.tap.frames().is_empty(), "a refused command was sent");
+
+    let held = || {
+        f.remote
+            .audio_endpoints(uid)
+            .and_then(|e| e.aes67())
+            .expect("an export")
+            .flags
+            .bits()
+    };
+    f.remote
+        .set_aes67_output_export(uid, true)
+        .expect("the unit reports an export");
+    let frame = f.tap.frames().pop().expect("nothing reached the gate");
+    let p = &frame[HEADER_LEN..];
+    assert_eq!(p.len(), 28);
+    assert_eq!(&p[..4], &[9, 0, 0, 0], "the AES67_OUTPUT_EXPORT sub-opcode");
+    assert_eq!(&p[4..20], uid.as_bytes());
+    assert_eq!(&p[20..28], &[0xFF, 0, 0, 0, 1, 0, 0, 0]);
+    assert_eq!(
+        held(),
+        0b1_1001,
+        "the mark was not held beside the installer's"
+    );
+
+    f.remote
+        .set_aes67_output_export(uid, false)
+        .expect("the unit reports an export");
+    let frame = f.tap.frames().pop().expect("nothing reached the gate");
+    assert_eq!(&frame[HEADER_LEN + 24..HEADER_LEN + 28], &[0, 0, 0, 0]);
+    assert_eq!(held(), 0b1_0001, "the unmark touched the installer's mark");
+}
+
 /// The payload of the one frame a call built, after checking it was sent
 /// rather than refused and that it carries `opcode`.
 fn sent_payload(f: &Fixture, opcode: Opcode, call: Result<(), ControlError>) -> Vec<u8> {

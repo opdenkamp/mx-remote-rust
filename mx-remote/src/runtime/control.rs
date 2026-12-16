@@ -1352,19 +1352,63 @@ impl Remote {
     /// export, which a unit without the feature never does. Once the frame is
     /// away, that export reads the new mark until the unit reports again.
     pub fn set_aes67_export(&self, device: DeviceUid, export: bool) -> Result<(), ControlError> {
-        self.aes67_command(
+        self.aes67_mark(
             device,
             audio_sub::AES67_EXPORT,
-            u32::from(export),
-            move |held| {
-                let flags = if export {
-                    held.flags.bits() | Aes67Flags::EXPORT.bits()
-                } else {
-                    held.flags.bits() & !Aes67Flags::EXPORT.bits()
-                };
-                held.flags = Aes67Flags::from_bits(flags);
-            },
+            Aes67Flags::EXPORT,
+            Aes67Flags::default(),
+            export,
         )
+    }
+
+    /// Marks or unmarks a unit's AES67 flow for an exported output: the mesh
+    /// controller's mark, beside the installer's
+    /// ([`Remote::set_aes67_export`]). Either mark has the unit send the flow
+    /// unencrypted.
+    ///
+    /// The unit holds this mark in memory only and drops it when it restarts
+    /// or its controller changes, so a controller sends it again whenever
+    /// [`Aes67Flags::OUTPUT_EXPORT`](crate::Aes67Flags::OUTPUT_EXPORT) reads
+    /// other than it wants.
+    ///
+    /// Refused as for [`Remote::set_aes67_export`], and unless the export
+    /// reports
+    /// [`Aes67Flags::OUTPUT_EXPORT_SUPPORTED`](crate::Aes67Flags::OUTPUT_EXPORT_SUPPORTED):
+    /// a unit without it ignores the request. Once the frame is away, the
+    /// export reads the new mark until the unit reports again.
+    pub fn set_aes67_output_export(
+        &self,
+        device: DeviceUid,
+        export: bool,
+    ) -> Result<(), ControlError> {
+        self.aes67_mark(
+            device,
+            audio_sub::AES67_OUTPUT_EXPORT,
+            Aes67Flags::OUTPUT_EXPORT,
+            Aes67Flags::OUTPUT_EXPORT_SUPPORTED,
+            export,
+        )
+    }
+
+    /// Sends the AES67 command `sub` setting or clearing `mark`, and holds
+    /// the mark until the unit reports again. Refused unless the export
+    /// reports every bit of `requires`.
+    fn aes67_mark(
+        &self,
+        device: DeviceUid,
+        sub: u16,
+        mark: Aes67Flags,
+        requires: Aes67Flags,
+        on: bool,
+    ) -> Result<(), ControlError> {
+        self.aes67_command(device, sub, requires, u32::from(on), move |held| {
+            let flags = if on {
+                held.flags.bits() | mark.bits()
+            } else {
+                held.flags.bits() & !mark.bits()
+            };
+            held.flags = Aes67Flags::from_bits(flags);
+        })
     }
 
     /// Sets the play-out offset a unit announces for its AES67 flow, in
@@ -1380,20 +1424,28 @@ impl Remote {
                 "an AES67 offset is 0 or 1000 to 20000 microseconds",
             ));
         }
-        self.aes67_command(device, audio_sub::AES67_OFFSET, offset_us, move |held| {
-            held.offset_us = offset_us;
-        })
+        self.aes67_command(
+            device,
+            audio_sub::AES67_OFFSET,
+            Aes67Flags::default(),
+            offset_us,
+            move |held| {
+                held.offset_us = offset_us;
+            },
+        )
     }
 
     /// The endpoint id an audio command about the device itself names.
     const AUDIO_DEVICE_ENDPOINT: u16 = 0xFF;
 
     /// Sends an AES67 command about the device itself, and holds `apply` on
-    /// its reported export once the frame is away.
+    /// its reported export once the frame is away. Refused unless that
+    /// export reports every bit of `requires`.
     fn aes67_command(
         &self,
         device: DeviceUid,
         sub: u16,
+        requires: Aes67Flags,
         param: u32,
         apply: impl FnOnce(&mut Aes67Export) + Send + 'static,
     ) -> Result<(), ControlError> {
@@ -1407,6 +1459,11 @@ impl Remote {
                     "the device reports no AES67 export",
                 ));
             };
+            if !held.flags.has(requires) {
+                return Err(ControlError::Unsupported(
+                    "the device does not take this AES67 command",
+                ));
+            }
             apply(&mut held);
             let mut payload = audio_cmd_header(sub, d.uid);
             payload.extend_from_slice(&audio_param(Self::AUDIO_DEVICE_ENDPOINT, param));

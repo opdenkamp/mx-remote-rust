@@ -243,6 +243,7 @@ pub(crate) mod audio_sub {
     pub(crate) const LOCK: u16 = 6;
     pub(crate) const AES67_EXPORT: u16 = 7;
     pub(crate) const AES67_OFFSET: u16 = 8;
+    pub(crate) const AES67_OUTPUT_EXPORT: u16 = 9;
 }
 
 /// Sub-opcodes of `V2IP_MULTIVIEWER` (0x42), on the byte at payload offset 16.
