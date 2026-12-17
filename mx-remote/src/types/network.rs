@@ -158,8 +158,10 @@ impl MeshOperation {
     }
 
     /// `unit` joins the mesh of `controller`, holding `token` as its
-    /// membership token. A unit already in that mesh takes it as a repeat
-    /// and holds the token.
+    /// membership token. A unit already in that mesh takes it as a repeat.
+    /// One already holding another token may keep that one, depending on
+    /// its firmware, so answering every mismatched report with a fresh
+    /// token can repeat without end.
     pub const fn register_with_token(unit: DeviceUid, controller: DeviceUid, token: u32) -> Self {
         let mut op = Self::register(unit, controller);
         op.token = token;
