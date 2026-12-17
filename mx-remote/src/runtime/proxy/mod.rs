@@ -102,7 +102,9 @@ impl ProxyResult {
 ///
 /// While not joined, the client joins again: at once after a session ends,
 /// and 10, 20, 40 and then every 60 s after a join to the same address
-/// failed.
+/// failed. A join to the controller's new address, started by its hello
+/// while a session holds, reports only its success: anyone can send that
+/// hello.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ProxyJoinStatus {

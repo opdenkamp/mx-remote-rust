@@ -456,3 +456,34 @@ fn a_refusal_from_elsewhere_is_not_taken() {
     let _ = l.receive(AT, &hex(RESULT_0), now);
     assert!(l.joined(), "the join was abandoned");
 }
+
+/// A join to a new address that a hello started fails quietly while the
+/// session holds, refused or unanswered, and is reported once none does.
+#[test]
+fn a_followed_join_fails_quietly_while_a_session_holds() {
+    let now = Instant::now();
+    let refusal = proxy(UC, &[4, 1, 0, 60]);
+    let mut l = joined(now);
+    let _ = l.overheard(MOVED, &hello_from(UC), now, fixed);
+    assert_eq!(l.receive(MOVED, &refusal, now), vec![], "refused");
+    let later = now + Duration::from_secs(10);
+    assert_eq!(
+        l.overheard(MOVED, &hello_from(UC), later, fixed),
+        vec![Out::Send(MOVED, hex(JOIN))]
+    );
+    assert_eq!(
+        l.tick(later + JOIN_TIMEOUT - Duration::from_millis(1), fixed),
+        vec![]
+    );
+    assert_eq!(l.tick(later + JOIN_TIMEOUT, fixed), vec![], "unanswered");
+    assert!(l.joined());
+
+    let mut l = link();
+    let _ = l.overheard(MOVED, &hello_from(UC), now, fixed);
+    assert_eq!(
+        l.receive(MOVED, &refusal, now),
+        vec![Out::Status(ProxyJoinStatus::Refused(
+            ProxyResult::BAD_PROOF
+        ))]
+    );
+}

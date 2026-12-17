@@ -205,6 +205,15 @@ impl Link {
         }
     }
 
+    /// Reports a join that failed, unless a session still holds: a hello
+    /// from anyone can start a join to another address, and its failure
+    /// says nothing about the session.
+    fn report_failed_join(&self, why: ProxyJoinStatus, out: &mut Vec<Out>) {
+        if self.session.is_none() {
+            out.push(Out::Status(why));
+        }
+    }
+
     /// Ends the session, reporting why.
     fn drop_session(&mut self, why: ProxyJoinStatus, out: &mut Vec<Out>) {
         if self.session.take().is_some() {
@@ -228,7 +237,7 @@ impl Link {
             .is_some_and(|p| now.saturating_duration_since(p.sent) >= JOIN_TIMEOUT)
         {
             self.fail_join(now);
-            out.push(Out::Status(ProxyJoinStatus::NoAnswer));
+            self.report_failed_join(ProxyJoinStatus::NoAnswer, &mut out);
         }
         if self
             .session
@@ -325,7 +334,7 @@ impl Link {
         }
         if pending_here {
             self.fail_join(now);
-            out.push(Out::Status(ProxyJoinStatus::Refused(status)));
+            self.report_failed_join(ProxyJoinStatus::Refused(status), out);
         } else if self.session.as_ref().is_some_and(|s| s.address == from) {
             self.drop_session(ProxyJoinStatus::Refused(status), out);
         }
