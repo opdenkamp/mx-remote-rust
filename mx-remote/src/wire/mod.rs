@@ -30,6 +30,7 @@ mod netif;
 mod opcode;
 mod osd;
 mod payload;
+mod signed;
 mod tx;
 mod uid;
 
@@ -69,6 +70,9 @@ pub(crate) use netif::{address_of, broadcast_address, host_addresses};
 pub(crate) use opcode::{audio_sub, mv_sub, op, Opcode};
 pub(crate) use osd::*;
 pub(crate) use payload::*;
+pub(crate) use signed::unsigned;
+#[cfg(feature = "auth")]
+pub(crate) use signed::{FLAG_AUTH, FLAG_SEALED, STAMP_MASK, TRAILER_LEN};
 #[cfg(feature = "proxy")]
 pub(crate) use tx::Wrap;
 pub(crate) use tx::{Addressee, Endpoints, ProtocolTarget, Sent, Tx};

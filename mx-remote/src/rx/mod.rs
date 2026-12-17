@@ -143,9 +143,10 @@ pub(crate) fn process_frame_on(
     timestamp: Instant,
 ) -> Vec<Event> {
     // A signed frame is checked, and handled as it would have arrived
-    // unsigned; a frame authentication drops goes no further.
-    #[cfg(feature = "auth")]
-    let unsigned;
+    // unsigned; a frame authentication drops goes no further. Without
+    // authentication, a signed frame is read as a member without its key
+    // reads it: unchecked when not sealed, dropped when sealed.
+    let unsigned: std::borrow::Cow<'_, [u8]>;
     #[cfg(feature = "auth")]
     let (data, verified, authority) = match state.auth.clone() {
         Some(auth) => {
@@ -160,15 +161,27 @@ pub(crate) fn process_frame_on(
                     authority,
                 } => {
                     state.auth_passed = Some((frame.clone(), verified));
-                    unsigned = frame;
+                    unsigned = std::borrow::Cow::Owned(frame);
                     (&unsigned[..], verified, authority)
                 }
             }
         }
-        None => (data, false, true),
+        None => {
+            let Some(frame) = crate::wire::unsigned(data) else {
+                return Vec::new();
+            };
+            unsigned = frame;
+            (&unsigned[..], false, true)
+        }
     };
     #[cfg(not(feature = "auth"))]
-    let (verified, authority) = (false, true);
+    let (data, verified, authority) = {
+        let Some(frame) = crate::wire::unsigned(data) else {
+            return Vec::new();
+        };
+        unsigned = frame;
+        (&unsigned[..], false, true)
+    };
     let Some(frame) = accepted_under(data, state.ceiling()) else {
         return Vec::new();
     };

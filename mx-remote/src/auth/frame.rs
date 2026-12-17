@@ -14,17 +14,8 @@
 //! `len` stays the payload length, so a signed datagram is `24 + len + 28`.
 
 use super::crypto::{ct_eq, EpochKeys, FRAME_TAG_LEN};
-use crate::wire::{DeviceUid, HEADER_LEN, UID_LEN};
-
-/// Set in a signed frame's protocol field.
-pub(crate) const FLAG_AUTH: u16 = 0x8000;
-/// Set, besides [`FLAG_AUTH`], in a sealed frame's protocol field.
-pub(crate) const FLAG_SEALED: u16 = 0x4000;
-/// The bits of the protocol field that carry the opcode's stamp.
-pub(crate) const STAMP_MASK: u16 = 0x3FFF;
-
-/// Width of the trailer that follows a signed frame's payload.
-pub(crate) const TRAILER_LEN: usize = 28;
+use crate::wire::{unsigned, DeviceUid, HEADER_LEN, UID_LEN};
+pub(crate) use crate::wire::{FLAG_AUTH, FLAG_SEALED, STAMP_MASK, TRAILER_LEN};
 
 /// The largest payload any frame carries while authentication is on, signed or
 /// not: frames are built before it is known whether they will be signed.
@@ -150,11 +141,6 @@ impl<'a> Signed<'a> {
     /// The frame unsigned without unsealing: for a frame under a key this unit
     /// does not hold, which is taken as plain only when it is not sealed.
     pub(crate) fn strip_unsealed(&self) -> Option<Vec<u8>> {
-        if self.sealed() {
-            return None;
-        }
-        let mut out = self.data[..self.trailer_at()].to_vec();
-        out[2..4].copy_from_slice(&self.stamp().to_le_bytes());
-        Some(out)
+        unsigned(self.data).map(std::borrow::Cow::into_owned)
     }
 }

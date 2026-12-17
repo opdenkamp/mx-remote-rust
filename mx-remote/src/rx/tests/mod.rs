@@ -15,6 +15,7 @@ mod paths;
 mod privacy;
 mod proto28;
 mod proxy;
+mod signed;
 mod state;
 mod subsystems;
 mod third_party;
