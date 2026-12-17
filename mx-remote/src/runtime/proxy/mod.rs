@@ -12,18 +12,19 @@
 
 mod crypto;
 mod link;
+mod socket;
 
 use std::io;
-use std::net::{Ipv4Addr, SocketAddrV4, UdpSocket};
+use std::net::Ipv4Addr;
+use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
-
-use socket2::{Domain, Protocol, SockAddr, Socket, Type};
 
 use crate::raw::FrameHeader;
 use crate::wire::{DeviceUid, SendError, Wrap, PROXY_PORT};
 
 use self::link::{Link, Out};
+use self::socket::{Datagram, ProxySocket};
 use super::{lock, Shared};
 
 /// How a client reaches a mesh through a OneIP controller's driver proxy
@@ -128,26 +129,22 @@ fn nonce() -> Option<crypto::JoinNonce> {
     Some(n)
 }
 
-/// The proxy side of a running client: its socket and its link.
+/// The proxy side of a running client: its hold on the proxy socket, what
+/// arrives there, and its link.
 pub(super) struct Peer {
-    socket: UdpSocket,
-    port: u16,
+    socket: ProxySocket,
+    inbox: Mutex<Receiver<Datagram>>,
     link: Mutex<Link>,
 }
 
 impl Peer {
-    /// Opens the proxy port for `config`, as `driver`.
+    /// Opens the proxy port for `config`, as `driver`, sharing it with the
+    /// process's other peers on that port.
     pub(super) fn open(config: &ProxyConfig, driver: DeviceUid) -> io::Result<Self> {
-        let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
-        socket.set_reuse_address(true)?;
-        socket.bind(&SockAddr::from(SocketAddrV4::new(
-            Ipv4Addr::UNSPECIFIED,
-            config.port,
-        )))?;
-        socket.set_read_timeout(Some(Duration::from_millis(500)))?;
+        let (socket, inbox) = ProxySocket::open(config.port)?;
         Ok(Self {
-            socket: socket.into(),
-            port: config.port,
+            socket,
+            inbox: Mutex::new(inbox),
             link: Mutex::new(Link::new(
                 config.key,
                 driver,
@@ -171,9 +168,7 @@ impl Peer {
     pub(super) fn leave(&self) {
         let leave = lock(&self.link).leave();
         if let Some((address, datagram)) = leave {
-            let _ = self
-                .socket
-                .send_to(&datagram, SocketAddrV4::new(address, self.port));
+            let _ = self.socket.send_to(&datagram, address);
         }
     }
 }
@@ -182,9 +177,7 @@ impl Wrap for Peer {
     /// Seals a frame for the controller and sends it there.
     fn send(&self, frame: &[u8]) -> Result<usize, SendError> {
         let (address, datagram) = lock(&self.link).seal(frame)?;
-        Ok(self
-            .socket
-            .send_to(&datagram, SocketAddrV4::new(address, self.port))?)
+        Ok(self.socket.send_to(&datagram, address)?)
     }
 }
 
@@ -195,9 +188,7 @@ impl Shared {
         for out in outs {
             match out {
                 Out::Send(address, datagram) => {
-                    let _ = peer
-                        .socket
-                        .send_to(&datagram, SocketAddrV4::new(address, peer.port));
+                    let _ = peer.socket.send_to(&datagram, address);
                 }
                 Out::Status(status) => {
                     joined |= matches!(status, ProxyJoinStatus::Joined { .. });
@@ -216,22 +207,17 @@ impl Shared {
         }
     }
 
-    /// Reads the proxy port until the client is closing.
+    /// Takes what arrives on the proxy socket until the client is closing.
     pub(super) fn proxy_loop(&self, peer: &Peer) {
-        let mut buf = vec![0u8; 65535];
+        let inbox = lock(&peer.inbox);
         while !self.closing.load(std::sync::atomic::Ordering::SeqCst) {
-            match peer.socket.recv_from(&mut buf) {
-                Ok((n, std::net::SocketAddr::V4(from))) => {
-                    let outs = lock(&peer.link).receive(*from.ip(), &buf[..n], Instant::now());
+            match inbox.recv_timeout(Duration::from_millis(500)) {
+                Ok((from, datagram)) => {
+                    let outs = lock(&peer.link).receive(from, &datagram, Instant::now());
                     self.carry_out(peer, outs);
                 }
-                Ok(_) => {}
-                Err(e)
-                    if matches!(
-                        e.kind(),
-                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-                    ) => {}
-                Err(_) => break,
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => break,
             }
         }
     }

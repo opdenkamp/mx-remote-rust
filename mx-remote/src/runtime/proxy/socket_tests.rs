@@ -4,9 +4,9 @@
 //! Peer mode over real sockets, against a stand-in controller on loopback:
 //! the join, a frame each way, `INFO`, and `LEAVE` on close.
 //!
-//! The stand-in binds 127.0.0.2 on the proxy port and the client every
-//! address on it, so each takes only what is sent to it. Linux-only: other
-//! hosts give no 127.0.0.2.
+//! Each stand-in binds its own loopback address on the proxy port and the
+//! clients every address on it, so each takes only what is sent to it.
+//! Linux-only: other hosts give no 127.0.0.2.
 
 use std::net::{Ipv4Addr, SocketAddrV4, UdpSocket};
 use std::sync::{Arc, Mutex};
@@ -56,30 +56,33 @@ fn next(socket: &UdpSocket) -> Option<(Vec<u8>, SocketAddrV4)> {
     }
 }
 
-/// The stand-in's socket, sharing the port as the client's does.
-fn stand_in() -> Option<UdpSocket> {
+/// A stand-in controller's socket at `address` on `port`, sharing the port
+/// as the clients' does.
+fn stand_in(address: Ipv4Addr, port: u16) -> Option<UdpSocket> {
     use socket2::{Domain, Protocol, SockAddr, Socket, Type};
     let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP)).ok()?;
     socket.set_reuse_address(true).ok()?;
     socket
-        .bind(&SockAddr::from(SocketAddrV4::new(CONTROLLER, PORT)))
+        .bind(&SockAddr::from(SocketAddrV4::new(address, port)))
         .ok()?;
-    Some(socket.into())
-}
-
-#[test]
-fn a_peer_joins_and_trades_frames_with_its_controller() {
-    let Some(controller) = stand_in() else {
-        eprintln!("skipped: 127.0.0.2 cannot be bound");
-        return;
-    };
-    controller
+    let socket: UdpSocket = socket.into();
+    socket
         .set_read_timeout(Some(Duration::from_secs(2)))
         .expect("a timeout");
-    let (driver, uplink, mesh, unit) = (uid_n(250), uid_n(251), uid_n(252), uid_n(253));
+    Some(socket)
+}
+
+/// A started peer, as `driver`, of the controller `uplink` at `address` on
+/// `port`.
+fn peer(
+    driver: DeviceUid,
+    uplink: DeviceUid,
+    address: Ipv4Addr,
+    port: u16,
+) -> (Remote, Arc<Statuses>) {
     let statuses = Arc::new(Statuses::default());
-    let mut config = ProxyConfig::new(CONTROLLER, uplink, KEY);
-    config.port = PORT;
+    let mut config = ProxyConfig::new(address, uplink, KEY);
+    config.port = port;
     let remote = Remote::new(
         Config {
             uid: Some(driver),
@@ -89,14 +92,21 @@ fn a_peer_joins_and_trades_frames_with_its_controller() {
         Arc::clone(&statuses) as Arc<dyn EventHandler>,
     )
     .expect("a peer");
-    if let Err(e) = remote.start() {
-        eprintln!("skipped: the mesh ports cannot be opened to listen on: {e}");
-        return;
-    }
+    remote.start().expect("the peer starts");
+    (remote, statuses)
+}
 
-    // JOIN, from the proxy port.
-    let (join, peer) = next(&controller).expect("no JOIN");
-    assert_eq!(peer.port(), PORT, "the JOIN came from another port");
+/// Takes the `JOIN` that reached `controller` from `driver`, asserting it
+/// came from the proxy port, and answers it through to a `RESULT 0` with a
+/// 60 s lease, as `uplink`. Returns where the client is and the nonces.
+fn accept_join(
+    controller: &UdpSocket,
+    port: u16,
+    driver: DeviceUid,
+    uplink: DeviceUid,
+) -> (SocketAddrV4, [u8; 16], [u8; 16]) {
+    let (join, peer) = next(controller).expect("no JOIN");
+    assert_eq!(peer.port(), port, "the JOIN came from another port");
     assert_eq!(&join[24..26], &[1, 1], "not a JOIN");
     let nd: [u8; 16] = join[26..42].try_into().expect("a nonce");
     let nc = [0x3C; 16];
@@ -107,8 +117,7 @@ fn a_peer_joins_and_trades_frames_with_its_controller() {
         .send_to(&proxy(uplink, &challenge), peer)
         .expect("sent");
 
-    // PROOF.
-    let (proof, _) = next(&controller).expect("no PROOF");
+    let (proof, _) = next(controller).expect("no PROOF");
     assert_eq!(
         &proof[24 + 33..24 + 65],
         &driver_proof(&KEY, &nd, &nc, driver, uplink)[..]
@@ -120,6 +129,42 @@ fn a_peer_joins_and_trades_frames_with_its_controller() {
     controller
         .send_to(&proxy(uplink, &result), peer)
         .expect("sent");
+    (peer, nd, nc)
+}
+
+/// `inner` as the controller `uplink` seals it for `driver` at `counter`.
+fn sealed(
+    driver: DeviceUid,
+    uplink: DeviceUid,
+    (nd, nc): ([u8; 16], [u8; 16]),
+    counter: u64,
+    inner: &[u8],
+) -> Vec<u8> {
+    let c2d = session_key(&KEY, &nd, &nc, driver, uplink, b"c2d");
+    let mut f = proxy(uplink, &[0; 9]);
+    f[22..24].copy_from_slice(&((9 + inner.len() + 16) as u16).to_le_bytes());
+    f[24] = 6;
+    f[25..33].copy_from_slice(&counter.to_be_bytes());
+    let s = seal(&c2d, counter, &f, inner);
+    f.extend_from_slice(&s);
+    f
+}
+
+/// Waits up to two seconds for `done`.
+fn wait_for(done: impl Fn() -> bool) -> bool {
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while std::time::Instant::now() < deadline && !done() {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    done()
+}
+
+#[test]
+fn a_peer_joins_and_trades_frames_with_its_controller() {
+    let controller = stand_in(CONTROLLER, PORT).expect("127.0.0.2 binds");
+    let (driver, uplink, mesh, unit) = (uid_n(250), uid_n(251), uid_n(252), uid_n(253));
+    let (remote, statuses) = peer(driver, uplink, CONTROLLER, PORT);
+    let (peer, nd, nc) = accept_join(&controller, PORT, driver, uplink);
 
     // The client's hello and a discover, sealed, follow the join at once:
     // the discover at start went nowhere, and the next is a minute off.
@@ -213,4 +258,56 @@ fn a_peer_joins_and_trades_frames_with_its_controller() {
     );
     assert_eq!(mesh_uid, Some(mesh));
     assert!(left, "no LEAVE on close");
+}
+
+/// Clients in one process, each joining its own controller on the same
+/// port, all join, and one closing leaves the others receiving: the
+/// controllers answer the proxy port, and every client hears what arrives
+/// there.
+#[test]
+fn peers_in_one_process_share_the_proxy_port() {
+    const PORT: u16 = 18831;
+    let addresses = [2, 3, 4].map(|n| Ipv4Addr::new(127, 0, 0, n));
+    let controllers = addresses.map(|a| stand_in(a, PORT).expect("a loopback address binds"));
+    let uids = [(240, 241), (242, 243), (244, 245)].map(|(d, u)| (uid_n(d), uid_n(u)));
+    let peers: Vec<_> = (0..3)
+        .map(|i| peer(uids[i].0, uids[i].1, addresses[i], PORT))
+        .collect();
+    let joins: Vec<_> = (0..3)
+        .map(|i| accept_join(&controllers[i], PORT, uids[i].0, uids[i].1))
+        .collect();
+    assert!(
+        wait_for(|| peers.iter().all(|(r, _)| r.proxy_joined())),
+        "not all joined"
+    );
+    for (_, statuses) in &peers {
+        assert_eq!(
+            statuses.0.lock().expect("read").first(),
+            Some(&ProxyJoinStatus::Joined {
+                lease: Duration::from_secs(60)
+            })
+        );
+    }
+
+    peers[0].0.close();
+    let unit = uid_n(246);
+    let (driver, uplink) = uids[1];
+    let (to, nd, nc) = joins[1];
+    controllers[1]
+        .send_to(
+            &sealed(
+                driver,
+                uplink,
+                (nd, nc),
+                1,
+                &hello_datagram(unit, "unit", "EP0246"),
+            ),
+            to,
+        )
+        .expect("sent");
+    let heard = wait_for(|| peers[1].0.device(unit).is_some());
+    for (remote, _) in &peers {
+        remote.close();
+    }
+    assert!(heard, "a peer stopped hearing when another closed");
 }
