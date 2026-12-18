@@ -224,8 +224,7 @@ impl MeshPort {
 ///
 /// A key is 1 to [`PORT_METADATA_KEY_MAX`] characters of `A-Z`, `a-z`,
 /// `0-9`, `_` and `-`. A value is 1 to [`PORT_METADATA_VALUE_MAX`]
-/// characters of printable Latin-1 (U+0020 to U+007E, U+00A0 to U+00FF),
-/// with no `"` or `\`.
+/// characters of printable Latin-1 (U+0020 to U+007E, U+00A0 to U+00FF).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct PortMetadataField {
     /// The key.

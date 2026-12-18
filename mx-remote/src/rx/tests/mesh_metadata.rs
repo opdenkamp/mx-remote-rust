@@ -167,7 +167,7 @@ fn metadata_a_unit_refuses_is_dropped() {
     bad_crc[8] ^= 1;
     let unterminated = metadata_frame(port, b"device_type\0PS4");
     let bad_key = metadata_frame(port, b"device type\0PS4\0");
-    let quote = metadata_frame(port, b"k\0a\"b\0");
+    let c1 = metadata_frame(port, b"k\0a\x85b\0");
     let empty_value = metadata_frame(port, b"k\0\0");
     let control = metadata_frame(port, b"k\0a\x01b\0");
     let long_key = metadata_frame(port, &[&[b'k'; 32][..], b"\0v\0"].concat());
@@ -176,7 +176,7 @@ fn metadata_a_unit_refuses_is_dropped() {
         bad_crc,
         unterminated,
         bad_key,
-        quote,
+        c1,
         empty_value,
         control,
         long_key,
@@ -184,16 +184,17 @@ fn metadata_a_unit_refuses_is_dropped() {
         h.feed_as(controller, op::MESH_CONFIG, &frame);
     }
     assert_eq!(h.state.metadata.get(port), None);
-    // 31 characters, a value of 255 bytes, and a key twice are taken.
+    // 31 characters, a value of 255 bytes, a key twice, and a quote and a
+    // backslash are taken.
     let edge = [
         &[b'k'; 31][..],
         b"\0",
         &[b'v'; 255][..],
-        b"\0k\0one\0k\0two\0",
+        b"\0k\0one\0k\0two\0q\0a\"b\\c\0",
     ]
     .concat();
     h.feed_as(controller, op::MESH_CONFIG, &metadata_frame(port, &edge));
-    assert_eq!(h.state.metadata.get(port).map(|f| f.len()), Some(3));
+    assert_eq!(h.state.metadata.get(port).map(|f| f.len()), Some(4));
 }
 
 #[test]

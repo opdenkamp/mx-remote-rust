@@ -358,13 +358,10 @@ pub(crate) fn valid_metadata_key(key: &str) -> bool {
 }
 
 /// Whether `value` is a value a unit takes for port metadata: 1 to
-/// [`PORT_METADATA_VALUE_MAX`] characters of printable Latin-1 ([`latin1`]),
-/// with no `"` or `\`.
+/// [`PORT_METADATA_VALUE_MAX`] characters of printable Latin-1 ([`latin1`]).
 pub(crate) fn valid_metadata_value(value: &str) -> bool {
     (1..=PORT_METADATA_VALUE_MAX).contains(&value.chars().count())
-        && value
-            .chars()
-            .all(|c| latin1(c).is_some() && c != '"' && c != '\\')
+        && value.chars().all(|c| latin1(c).is_some())
 }
 
 /// Encodes a port's metadata as a unit carries it: each field its key, a
@@ -714,13 +711,14 @@ mod tests {
             ("a.b", "v"),
             ("k", ""),
             ("k", &"v".repeat(256)[..]),
-            ("k", "a\"b"),
-            ("k", r"a\b"),
             ("k", "a\nb"),
             ("k", "a\x7Fb"),
         ] {
             assert!(encode_port_metadata(&f(k, v)).is_none(), "{k:?}={v:?}");
         }
+        let quoted = f("k", r#"a "b" \c"#);
+        let encoded = encode_port_metadata(&quoted).expect("a quote and a backslash");
+        assert_eq!(decode_port_metadata(&encoded), Some(quoted));
         let many = vec![PortMetadataField::new("k", "v"); 17];
         assert!(encode_port_metadata(&many).is_none());
         assert!(encode_port_metadata(&many[..16]).is_some());

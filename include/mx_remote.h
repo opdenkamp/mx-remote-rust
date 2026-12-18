@@ -4063,8 +4063,7 @@ typedef struct {
  *
  * A key is 1 to 31 characters of `A-Z`, `a-z`, `0-9`, `_` and `-`. A value
  * is UTF-8 here, and 1 to 255 characters of printable Latin-1 (U+0020 to
- * U+007E, U+00A0 to U+00FF) with no `"` or `\`, which the mesh carries one
- * byte each.
+ * U+007E, U+00A0 to U+00FF), which the mesh carries one byte each.
  */
 typedef struct {
   /**
