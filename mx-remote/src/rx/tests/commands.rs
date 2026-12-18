@@ -3706,6 +3706,26 @@ fn a_sink_sdp_report_is_read_field_by_field() {
     assert_eq!(s.layout, "l".repeat(7));
 }
 
+/// A session name is Latin-1, or UTF-8 when the unit took it from a third
+/// party's announcement.
+#[test]
+fn a_sink_sdp_name_reads_latin1_and_utf8() {
+    let mut h = command_device(133);
+    let sender = h.sender;
+    let mut report = sink_sdp_report(sender);
+    report[44..92].fill(0);
+    report[44..54].copy_from_slice(b"S\xE9ance \xC3\xA9t");
+    report[92..100].copy_from_slice(b"\xC3\xA9\xE9\0\0\0\0\0");
+    h.feed_proto(op::V2IP_SINK_SDP, 0x2E, &report);
+    let s = h
+        .device()
+        .v2ip_sink_sdp
+        .clone()
+        .expect("no status was read");
+    assert_eq!(s.name, "S\u{e9}ance \u{e9}t");
+    assert_eq!(s.layout, "\u{e9}\u{e9}");
+}
+
 /// A command for an output is no report about anyone, and a short report is
 /// read as far as it goes.
 #[test]

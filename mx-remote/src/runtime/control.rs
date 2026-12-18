@@ -56,15 +56,15 @@ use crate::wire::{
     build_v2ip_manual_source_switch, build_v2ip_scaling, build_v2ip_settings_all,
     build_v2ip_source_frames, build_v2ip_source_switch, build_v2ip_testcard, build_v2ip_vlan,
     build_video_wall, mv_cmd_payload, mv_sub, op, osd_kind, sdp_type, testcard_part, testcard_type,
-    Addressee, AmpTestTone, BayUid, DeviceFeature, DeviceUid, EdidProfile, MultiviewerAspectRatio,
-    MultiviewerEdidTemplate, MultiviewerHdcpMode, MultiviewerItcMode, MultiviewerOutputMode,
-    MultiviewerPipPosition, MultiviewerPipSize, MultiviewerSource, MultiviewerViewMode,
-    MxrSignalType, Opcode, OsdMessageFlag, OsdMessagePriority, RcAction, RcKey, SendError,
-    StreamAddr, UnitCommandFlag, UnitCommandKind, UnitFlag, V2ipDeviceSetting, V2ipFpgaFeature,
-    V2ipPowerSaveLevel, V2ipPtpMode, V2ipStreams, V2ipTestPattern, V2ipToneMode, V2ipVlanFlag,
-    AMP_UNIT_PROTOCOL, DEVICE_NAME_LEN, TIME_ZONE_NAME_LEN, TIME_ZONE_RULE_LEN, UNIT_LINK_NAME_LEN,
-    UNIT_STATUS_MESSAGE_LEN, V2IP_DSCP_MAX, V2IP_IR_PROFILE_MAX, V2IP_IR_PROFILE_NOT_SET,
-    V2IP_LOCALE_MAX, V2IP_PORT_ANC, V2IP_PORT_AUDIO, V2IP_PORT_VIDEO,
+    to_latin1, Addressee, AmpTestTone, BayUid, DeviceFeature, DeviceUid, EdidProfile,
+    MultiviewerAspectRatio, MultiviewerEdidTemplate, MultiviewerHdcpMode, MultiviewerItcMode,
+    MultiviewerOutputMode, MultiviewerPipPosition, MultiviewerPipSize, MultiviewerSource,
+    MultiviewerViewMode, MxrSignalType, Opcode, OsdMessageFlag, OsdMessagePriority, RcAction,
+    RcKey, SendError, StreamAddr, UnitCommandFlag, UnitCommandKind, UnitFlag, V2ipDeviceSetting,
+    V2ipFpgaFeature, V2ipPowerSaveLevel, V2ipPtpMode, V2ipStreams, V2ipTestPattern, V2ipToneMode,
+    V2ipVlanFlag, AMP_UNIT_PROTOCOL, DEVICE_NAME_LEN, TIME_ZONE_NAME_LEN, TIME_ZONE_RULE_LEN,
+    UNIT_LINK_NAME_LEN, UNIT_STATUS_MESSAGE_LEN, V2IP_DSCP_MAX, V2IP_IR_PROFILE_MAX,
+    V2IP_IR_PROFILE_NOT_SET, V2IP_LOCALE_MAX, V2IP_PORT_ANC, V2IP_PORT_AUDIO, V2IP_PORT_VIDEO,
 };
 
 use super::{Remote, Shared};
@@ -588,15 +588,15 @@ const AUDIO_LAYOUT_SINCE: u16 = 0x27;
 /// The protocol from which a unit applies a scaling write from management.
 const SCALING_WRITE_PROTOCOL: u16 = 0x2F;
 
-/// The name as the device will store it. A unit keeps 15 bytes of the
-/// [`DEVICE_NAME_LEN`]-byte field, the last being its terminator, so a longer
-/// name is cut there, before any character that would not fit whole.
+/// The name as the device will store it. A unit keeps 15 characters of the
+/// [`DEVICE_NAME_LEN`]-byte Latin-1 field, the last byte being its
+/// terminator, so a longer name is cut there, and a character with no
+/// printable Latin-1 byte goes out as `?`.
 fn stored_name(name: &str) -> String {
-    let mut end = name.len().min(DEVICE_NAME_LEN - 1);
-    while !name.is_char_boundary(end) {
-        end -= 1;
-    }
-    name[..end].to_owned()
+    to_latin1(name)
+        .take(DEVICE_NAME_LEN - 1)
+        .map(char::from)
+        .collect()
 }
 
 impl Remote {
@@ -2003,12 +2003,13 @@ impl Remote {
     /// the change only from its mesh controller or a management application.
     /// Refused unless the unit is a known OneIP unit, the state fits
     /// [`RC_STATUS_MAX`](crate::RC_STATUS_MAX), and the text is at most
-    /// [`RC_STATUS_NAME_MAX`](crate::RC_STATUS_NAME_MAX) bytes without a NUL.
+    /// [`RC_STATUS_NAME_MAX`](crate::RC_STATUS_NAME_MAX) characters without
+    /// a NUL.
     /// What is held here is updated once the frame is away, as a unit
     /// controller does.
     pub fn set_rc_settings(&self, settings: &RcSettings) -> Result<(), ControlError> {
         if settings.rc_status > RC_STATUS_MAX
-            || settings.status_name.len() > RC_STATUS_NAME_MAX
+            || settings.status_name.chars().count() > RC_STATUS_NAME_MAX
             || settings.status_name.contains('\0')
         {
             return Err(ControlError::InvalidRequest(
@@ -2293,17 +2294,17 @@ impl Remote {
     ///
     /// Refused before anything is sent for more than
     /// [`UNIT_MAX_TEMPERATURES`](crate::UNIT_MAX_TEMPERATURES) temperatures,
-    /// and for a status message over 48 bytes or holding a NUL.
+    /// and for a status message over 48 characters or holding a NUL.
     pub fn send_unit_status(&self, status: &UnitStatus) -> Result<(), ControlError> {
         if status.temperatures.len() > UNIT_MAX_TEMPERATURES {
             return Err(ControlError::InvalidRequest(
                 "a unit reports at most 6 temperatures",
             ));
         }
-        let message = status.status_message.as_bytes();
-        if message.len() > UNIT_STATUS_MESSAGE_LEN || message.contains(&0) {
+        let message = &status.status_message;
+        if message.chars().count() > UNIT_STATUS_MESSAGE_LEN || message.contains('\0') {
             return Err(ControlError::InvalidRequest(
-                "a status message is at most 48 bytes, with no NUL",
+                "a status message is at most 48 characters, with no NUL",
             ));
         }
         let payload = build_unit_status(status);

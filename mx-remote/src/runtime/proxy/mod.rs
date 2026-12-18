@@ -23,7 +23,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use crate::raw::FrameHeader;
-use crate::wire::{DeviceUid, SendError, Wrap, PROXY_PORT};
+use crate::wire::{latin1, DeviceUid, SendError, Wrap, PROXY_PORT};
 
 use self::link::{Link, Out};
 use self::socket::{Datagram, ProxySocket};
@@ -154,13 +154,6 @@ impl ProxyConfig {
     pub(crate) fn valid_for(&self, driver: DeviceUid) -> bool {
         self.link(driver).is_some()
     }
-}
-
-/// `c` as its Latin-1 byte, `None` unless printable: C0 and C1 controls,
-/// DEL and anything past U+00FF have none.
-fn latin1(c: char) -> Option<u8> {
-    let b = u8::try_from(u32::from(c)).ok()?;
-    matches!(b, 0x20..=0x7E | 0xA0..=0xFF).then_some(b)
 }
 
 /// How a controller answered a pairing request (`PAIR_STATUS`), short of

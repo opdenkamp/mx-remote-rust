@@ -1179,8 +1179,8 @@ fn a_rename_carries_its_trailing_padding() {
     assert_eq!(&frame[HEADER_LEN + 18..HEADER_LEN + 25], b"Kitchen");
 }
 
-/// A unit keeps 15 bytes of a name, so that is what is sent and remembered,
-/// cut before a character that would not fit whole.
+/// A unit keeps 15 characters of a Latin-1 name, so that is what is sent
+/// and remembered, a character with no printable Latin-1 byte as `?`.
 #[test]
 fn a_rename_is_cut_to_what_a_unit_keeps() {
     let f = Fixture::new();
@@ -1188,18 +1188,22 @@ fn a_rename_is_cut_to_what_a_unit_keeps() {
     f.everything(device, 0x28, "BN0002");
     f.connect();
     let bay = BayUid::new(device, 2);
-    for (asked, kept) in [
-        ("Living Room Left", "Living Room Lef"),
-        ("Living Room Lé", "Living Room Lé"),
-        ("Living Room Lée", "Living Room Lé"),
-        ("Living Room Lfé", "Living Room Lf"),
+    for (asked, sent, kept) in [
+        (
+            "Living Room Left",
+            &b"Living Room Lef"[..],
+            "Living Room Lef",
+        ),
+        ("Living Room Lée", b"Living Room L\xE9e", "Living Room Lée"),
+        ("Living Room Léeé", b"Living Room L\xE9e", "Living Room Lée"),
+        ("Room \u{20ac}", b"Room ?", "Room ?"),
     ] {
         f.tap.clear();
         f.remote.set_bay_name(bay, asked).expect("sent");
         let frame = f.tap.frames().pop().expect("nothing reached the gate");
         let field = &frame[HEADER_LEN + 18..HEADER_LEN + 34];
-        let sent = &field[..field.iter().position(|&b| b == 0).unwrap_or(16)];
-        assert_eq!(sent, kept.as_bytes(), "{asked}");
+        let on_wire = &field[..field.iter().position(|&b| b == 0).unwrap_or(16)];
+        assert_eq!(on_wire, sent, "{asked}");
         assert_eq!(f.remote.bay(bay).expect("bay").user_name, kept, "{asked}");
     }
 }
@@ -6585,7 +6589,7 @@ fn this_client_s_unit_status_goes_out_as_a_unit_sends_its_own() {
         status: 3,
         net_revert_s: 17,
         temperatures: vec![41, -5],
-        status_message: "m".repeat(48),
+        status_message: "\u{e9}".repeat(48),
         power_save: [1, 3, 5, 7].map(crate::wire::UnitPowerSave::from_bits),
     };
     f.tap.clear();
@@ -6599,7 +6603,7 @@ fn this_client_s_unit_status_goes_out_as_a_unit_sends_its_own() {
     assert_eq!(&p[20..28], &[7, 6, 5, 0, 10, 1, 2, 3]);
     assert_eq!(&p[40..50], &[9, 9, 9, 10, 0x0B, 0x0A, 55, 3, 17, 2]);
     assert_eq!(&p[50..56], &[41, 251, 0, 0, 0, 0]);
-    assert_eq!(&p[56..104], &[b'm'; 48][..]);
+    assert_eq!(&p[56..104], &[0xE9; 48][..], "Latin-1");
     assert_eq!(&p[104..], &[1, 3, 5, 7, 0, 0, 0, 0]);
     let peer = uid_n(240);
     f.everything(peer, 0x2C, "US0001");
@@ -6887,7 +6891,7 @@ fn a_mesh_write_is_refused_before_it_is_sent() {
         (1 + crate::types::V2IP_SOURCE_FILTER_MAX) * 16
     );
     let mut rc = rc_settings_for(sink);
-    rc.status_name = "N".repeat(crate::types::RC_STATUS_NAME_MAX);
+    rc.status_name = "\u{e9}".repeat(crate::types::RC_STATUS_NAME_MAX);
     rc.rc_status = crate::types::RC_STATUS_MAX;
     f.tap.clear();
     let _ = f.remote.set_rc_settings(&rc);
@@ -7345,6 +7349,17 @@ fn a_list_of_replaceable_units_goes_in_frames_of_24() {
         f.remote.send_mesh_replaceable(to, false, &[named]),
         Err(ControlError::InvalidRequest(_))
     ));
+    let mut named = unit(1);
+    named.input_name = "\u{e9}".repeat(16);
+    f.tap.clear();
+    f.remote
+        .send_mesh_replaceable(to, false, &[named])
+        .expect("16 characters fit");
+    let frame = f.tap.frames().pop().expect("sent");
+    assert!(
+        frame.windows(16).any(|w| w == [0xE9; 16]),
+        "the name goes out in Latin-1"
+    );
 
     f.tap.clear();
     f.remote

@@ -198,13 +198,13 @@ impl Remote {
                 "a controller lists at most 32 units",
             ));
         }
-        let long = |name: &str| name.len() > MESH_REPLACE_NAME_MAX;
+        let long = |name: &str| name.chars().count() > MESH_REPLACE_NAME_MAX;
         if units
             .iter()
             .any(|u| long(&u.input_name) || long(&u.output_name))
         {
             return Err(ControlError::InvalidRequest(
-                "a replaceable unit's bay name is at most 16 bytes",
+                "a replaceable unit's bay name is at most 16 characters",
             ));
         }
         let frames = build_mesh_replace_units(units, offline_controller);

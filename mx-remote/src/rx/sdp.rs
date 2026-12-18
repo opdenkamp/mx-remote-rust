@@ -10,8 +10,8 @@ use crate::event::Event;
 use crate::state::{SdpPages, State};
 use crate::types::{V2ipSinkSdp, V2IP_SDP_MAX};
 use crate::wire::{
-    cstr, V2ipSdpClockMode, V2ipSdpClockState, V2ipSdpEncoding, V2ipSdpFlag, V2ipSdpMediaClock,
-    V2ipSdpRefClock, UID_LEN,
+    cstr_mixed, V2ipSdpClockMode, V2ipSdpClockState, V2ipSdpEncoding, V2ipSdpFlag,
+    V2ipSdpMediaClock, V2ipSdpRefClock, UID_LEN,
 };
 
 use super::handlers::{u16_at, u32_at};
@@ -75,9 +75,10 @@ pub(super) fn sink_sdp(state: &mut State, rx: &Rx<'_>, ev: &mut Vec<Event>) {
         media_clock_offset: u32_at(&s, 16),
         group: Ipv4Addr::new(s[20], s[21], s[22], s[23]),
         // The output terminates both strings in their last byte, so a name
-        // that fills its field stops one byte short of it.
-        name: cstr(&s[24..71]),
-        layout: cstr(&s[72..79]),
+        // that fills its field stops one byte short of it. A name the unit
+        // took from a third party's announcement can be UTF-8.
+        name: cstr_mixed(&s[24..71]),
+        layout: cstr_mixed(&s[72..79]),
     };
     if let Some(device) = state.device_mut(rx.sender()) {
         // A description is reported when a stream starts, so one that has

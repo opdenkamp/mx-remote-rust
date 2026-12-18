@@ -4,7 +4,7 @@
 //! The fixed-size bay descriptor carried by the bay-config frames.
 
 use super::enums::{BayFeatures, BayStatus, EdidProfile, MxrSignalType, RcType};
-use super::frame::cstr;
+use super::text::cstr;
 
 /// Width of one bay descriptor on the wire.
 pub(crate) const BAY_CONFIG_SIZE: usize = 61;

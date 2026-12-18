@@ -31,6 +31,7 @@ mod opcode;
 mod osd;
 mod payload;
 mod signed;
+mod text;
 mod tx;
 mod uid;
 
@@ -62,7 +63,7 @@ pub(crate) use bayconfig::{parse_bay_config, BayConfig, BAY_CONFIG_SIZE};
 pub(crate) use conn::arrived_on;
 pub(crate) use conn::{Announcer, Conn, Path, Reach};
 pub(crate) use controller::*;
-pub(crate) use frame::{cstr, Frame, DEVICE_NAME_LEN, FW_VERSION_LEN};
+pub(crate) use frame::{Frame, DEVICE_NAME_LEN, FW_VERSION_LEN};
 pub(crate) use frame::{HEADER_LEN, MAGIC};
 pub(crate) use link::{udp_in_ethernet, Capture};
 pub(crate) use mesh::*;
@@ -73,6 +74,9 @@ pub(crate) use payload::*;
 pub(crate) use signed::unsigned;
 #[cfg(feature = "auth")]
 pub(crate) use signed::{FLAG_AUTH, FLAG_SEALED, STAMP_MASK, TRAILER_LEN};
+#[cfg(feature = "proxy")]
+pub(crate) use text::latin1;
+pub(crate) use text::{cstr, cstr_mixed, to_latin1};
 #[cfg(feature = "proxy")]
 pub(crate) use tx::Wrap;
 pub(crate) use tx::{Addressee, Endpoints, ProtocolTarget, Sent, Tx};

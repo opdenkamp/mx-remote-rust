@@ -170,7 +170,7 @@ pub struct RcSettings {
 }
 
 /// The longest driver status text [`RcSettings::status_name`] carries, in
-/// bytes: its field is 16 bytes and ends in a NUL.
+/// characters: its Latin-1 field is 16 bytes and ends in a NUL.
 pub const RC_STATUS_NAME_MAX: usize = 15;
 
 /// The highest driver state [`RcSettings::rc_status`] has room for on the

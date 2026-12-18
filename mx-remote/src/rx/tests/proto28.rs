@@ -628,8 +628,8 @@ fn a_name_filling_its_field_stops_at_the_field_edge() {
 }
 
 #[test]
-fn a_non_ascii_byte_costs_one_character() {
-    assert_eq!(cstr(b"Zone \xff1"), "Zone \u{fffd}1");
+fn a_byte_past_ascii_is_its_latin1_character() {
+    assert_eq!(cstr(b"Zone \xff1"), "Zone \u{ff}1");
     assert_eq!(
         cstr(&[0u8; 16]),
         "",

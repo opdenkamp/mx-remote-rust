@@ -9,7 +9,7 @@ use crate::wire::{DeviceFeature, DeviceUid};
 /// keeps of every controller together.
 pub const MESH_REPLACE_UNITS_MAX: usize = 32;
 
-/// The most bytes of a bay name a replaceable unit's record carries.
+/// The most characters of a bay name a replaceable unit's record carries.
 pub const MESH_REPLACE_NAME_MAX: usize = 16;
 
 /// The most bytes a unit's kept settings take, as they are carried: each
@@ -31,9 +31,9 @@ pub struct MeshReplaceUnit {
     pub input: u16,
     /// Its first output bay on the controller, 0 when it has none.
     pub output: u16,
-    /// The name of that input, at most [`MESH_REPLACE_NAME_MAX`] bytes.
+    /// The name of that input, at most [`MESH_REPLACE_NAME_MAX`] characters.
     pub input_name: String,
-    /// The name of that output, at most [`MESH_REPLACE_NAME_MAX`] bytes.
+    /// The name of that output, at most [`MESH_REPLACE_NAME_MAX`] characters.
     pub output_name: String,
 }
 
@@ -181,15 +181,15 @@ pub const PORT_LONG_NAME_MIN: usize = BAY_NAME_WIRE_MAX + 1;
 /// The longest long name, in bytes.
 pub const PORT_LONG_NAME_MAX: usize = 32;
 
-/// The longest bay name the mesh's other frames carry, in bytes: a rename
-/// and a bay's status keep a longer one's first this many.
+/// The longest bay name the mesh's other frames carry, in characters: a
+/// rename and a bay's status keep a longer one's first this many.
 pub const BAY_NAME_WIRE_MAX: usize = 15;
 
 /// Whether `reported`, a bay name as a frame carried it, is the bay's long
 /// name `long`: equal to it, or exactly its first [`BAY_NAME_WIRE_MAX`]
-/// bytes.
+/// characters.
 pub fn port_name_matches(reported: &str, long: &str) -> bool {
-    reported == long || long.as_bytes().get(..BAY_NAME_WIRE_MAX) == Some(reported.as_bytes())
+    reported == long || long.chars().take(BAY_NAME_WIRE_MAX).eq(reported.chars())
 }
 
 /// Whether `key` is a system key, which an installer neither sees nor sets.
@@ -269,12 +269,15 @@ mod long_name_tests {
     use super::*;
 
     #[test]
-    fn a_reported_name_matches_whole_or_as_the_first_15_bytes() {
+    fn a_reported_name_matches_whole_or_as_the_first_15_characters() {
         let long = "Living Room Projector";
         assert!(port_name_matches(long, long));
         assert!(port_name_matches("Living Room Pro", long));
-        assert!(!port_name_matches("Living Room Pr", long), "14 bytes");
+        assert!(!port_name_matches("Living Room Pr", long), "14 characters");
         assert!(!port_name_matches("Living Room PrX", long));
         assert!(!port_name_matches("", long));
+        let long = "Séjour Projecteur";
+        assert!(port_name_matches("Séjour Projecte", long), "15 of them");
+        assert!(!port_name_matches("Séjour Project", long), "14 of them");
     }
 }

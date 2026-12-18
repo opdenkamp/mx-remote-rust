@@ -25,13 +25,15 @@ use super::enums::{
     V2ipDeviceSetting,
 };
 use super::opcode::audio_sub;
+use super::text::to_latin1;
 use super::uid::DeviceUid;
 
-/// Appends `value` as ASCII, truncated to `size` and NUL-padded to `size`.
+/// Appends `value` as Latin-1 ([`to_latin1`]), truncated to `size`
+/// characters and NUL-padded to `size` bytes.
 pub(crate) fn append_fixed_str(dst: &mut Vec<u8>, value: &str, size: usize) {
-    let taken = value.as_bytes().get(..size).unwrap_or(value.as_bytes());
-    dst.extend_from_slice(taken);
-    dst.resize(dst.len() + (size - taken.len()), 0);
+    let end = dst.len() + size;
+    dst.extend(to_latin1(value).take(size));
+    dst.resize(end, 0);
 }
 
 /// One multicast stream destination.
@@ -285,10 +287,8 @@ pub(crate) fn build_unit_link(
     p.push(u8::from(output));
     p.push(bay);
     for name in [linked_serial, linked_bay] {
-        let mut field = [0u8; UNIT_LINK_NAME_LEN];
-        let n = name.len().min(UNIT_LINK_NAME_LEN - 1);
-        field[..n].copy_from_slice(&name.as_bytes()[..n]);
-        p.extend_from_slice(&field);
+        append_fixed_str(&mut p, name, UNIT_LINK_NAME_LEN - 1);
+        p.push(0);
     }
     p
 }
@@ -348,11 +348,7 @@ pub(crate) fn build_unit_status(status: &UnitStatus) -> Vec<u8> {
         *slot = *t as u8;
     }
     p.extend_from_slice(&slots);
-    let message = status.status_message.as_bytes();
-    let mut text = [0u8; UNIT_STATUS_MESSAGE_LEN];
-    let len = message.len().min(UNIT_STATUS_MESSAGE_LEN);
-    text[..len].copy_from_slice(&message[..len]);
-    p.extend_from_slice(&text);
+    append_fixed_str(&mut p, &status.status_message, UNIT_STATUS_MESSAGE_LEN);
     p.extend(status.power_save.iter().map(|level| level.bits()));
     p.resize(UNIT_STATUS_LEN, 0);
     p

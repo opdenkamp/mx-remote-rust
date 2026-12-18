@@ -240,7 +240,9 @@ pub struct Config {
     /// has none. Naming the selected interface sends each hello there twice.
     /// [`Remote::set_announce_interfaces`] changes them while running.
     pub announce_interfaces: Vec<String>,
-    /// The name this client advertises. Unset means `MXR Rust`.
+    /// The name this client advertises: 16 characters of Latin-1, a longer
+    /// one cut there and a character with no printable Latin-1 byte sent as
+    /// `?`. Unset means `MXR Rust`.
     pub name: Option<String>,
     /// The serial number this client advertises, at most 15 bytes. Unset
     /// means `P9SN00000000`.

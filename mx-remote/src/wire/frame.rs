@@ -6,6 +6,7 @@
 use core::fmt;
 
 use super::opcode::Opcode;
+use super::text::cstr;
 use super::uid::{DeviceUid, UID_LEN};
 
 /// Width of the frame header.
@@ -158,7 +159,7 @@ impl<'a> Frame<'a> {
             .map(u32::from_le_bytes)
     }
 
-    /// Reads an ASCII string from a fixed-width field, cutting at the first NUL.
+    /// Reads a Latin-1 string from a fixed-width field, cutting at the first NUL.
     ///
     /// Exactly `len` bytes are taken, so a value filling its field never runs
     /// on into the next struct member.
@@ -174,7 +175,7 @@ impl<'a> Frame<'a> {
         field.get(..end).map(<[u8]>::to_vec)
     }
 
-    /// Reads an ASCII string running from `idx` to the end of the datagram.
+    /// Reads a Latin-1 string running from `idx` to the end of the datagram.
     pub(crate) fn str_to_end(&self, idx: usize) -> Option<String> {
         self.bytes_from(idx).map(cstr)
     }
@@ -191,26 +192,6 @@ impl<'a> Frame<'a> {
         let start = HEADER_LEN.checked_add(idx)?;
         self.data.get(start..)
     }
-}
-
-/// Decodes a fixed-width ASCII wire field: the bytes up to the first NUL, or
-/// all of `b` when the value fills the field and leaves no room for one.
-///
-/// A peer on older firmware can still put junk in such a field, so a non-ASCII
-/// byte costs one character rather than the whole name.
-pub(crate) fn cstr(b: &[u8]) -> String {
-    let end = b.iter().position(|&c| c == 0).unwrap_or(b.len());
-    b.get(..end)
-        .unwrap_or_default()
-        .iter()
-        .map(|&c| {
-            if c > 0x7F {
-                char::REPLACEMENT_CHARACTER
-            } else {
-                c as char
-            }
-        })
-        .collect()
 }
 
 /// Assembles a frame for transmission.
@@ -339,10 +320,5 @@ mod tests {
         let raw = build_frame(UID, op::CHANGE_BAY_NAME, 0x06, b"AB\0DEFGH");
         let f = Frame::parse(&raw).expect("a frame this library built must parse");
         assert_eq!(f.str(0, 8).as_deref(), Some("AB"));
-    }
-
-    #[test]
-    fn a_non_ascii_byte_costs_one_character_not_the_whole_field() {
-        assert_eq!(cstr(b"Ki\xFFchen"), "Ki\u{FFFD}chen");
     }
 }
