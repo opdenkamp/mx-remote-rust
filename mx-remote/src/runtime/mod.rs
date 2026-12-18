@@ -805,12 +805,15 @@ impl Remote {
         };
         // What a write to this client is judged against.
         lock(&self.shared.state).mesh_controller = controller;
-        // Leaving the mesh after its controller's UNREGISTER drops the keys.
         #[cfg(feature = "auth")]
-        if controller.is_zero() {
-            if let Some(auth) = &self.shared.auth {
-                crate::auth::lock(auth).left_mesh(std::time::Instant::now());
+        if let Some(auth) = &self.shared.auth {
+            let mut engine = crate::auth::lock(auth);
+            engine.set_mesh_controller(controller);
+            // Leaving the mesh after its controller's UNREGISTER drops the keys.
+            if controller.is_zero() {
+                engine.left_mesh(std::time::Instant::now());
             }
+            drop(engine);
             self.shared.deliver_auth_events();
         }
         if changed {
@@ -1824,6 +1827,11 @@ impl Shared {
         }
         self.send_controller_asks();
         self.send_metadata_outbox();
+        #[cfg(feature = "auth")]
+        if let Some(auth) = &self.auth {
+            crate::auth::lock(auth).expire_keys_lost(now);
+            self.deliver_auth_events();
+        }
         #[cfg(feature = "proxy")]
         if let Some(peer) = self.peer() {
             self.proxy_tick(&peer, now);

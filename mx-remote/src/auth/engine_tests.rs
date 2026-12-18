@@ -14,9 +14,9 @@ use super::cpace;
 use super::crypto::{pake_tag, EpochKeys, Key, KeyPair, Public};
 use super::engine::{
     pake_ci, AuthEvent, Engine, JoinFrom, MoveGrant, Outbound, Verdict, CONTROLLER_SILENT,
-    JOINS_MAX, JOIN_LISTED, JOIN_REJECTED, MOVE_LIFE, PAIRING_ATTEMPTS, PAIRING_LOCK,
-    PAKE_RUNS_MAX, PAKE_RUN_LIFE, PINNED_JOIN_AFTER_REGISTER, PRESENCE_AFTER, RELEASE_WITHIN,
-    SUCCESSION_AFTER,
+    JOINS_MAX, JOIN_LISTED, JOIN_REJECTED, KEYS_LOST_CLEARS, MOVE_LIFE, PAIRING_ATTEMPTS,
+    PAIRING_LOCK, PAKE_RUNS_MAX, PAKE_RUN_LIFE, PINNED_JOIN_AFTER_REGISTER, PRESENCE_AFTER,
+    RELEASE_WITHIN, SUCCESSION_AFTER,
 };
 use super::frame::{sign, Signed};
 use super::msg::{self, auth_op, AuthMsg, KeyFields, KEY_FLAG_ACTIVATE};
@@ -2564,4 +2564,207 @@ fn a_unit_ignores_a_move_grant() {
     m.auth(&auth(NEW, &msg::move_grant(ME, &g)));
     assert_eq!((m.sent(), m.engine.take_events()), (vec![], vec![]));
     assert_eq!(m.pinned_to(), Some(CTRL));
+}
+
+// ---- lost keys -----------------------------------------------------------
+
+fn lost_since(m: &Member, peer: DeviceUid) -> Option<(Instant, Instant)> {
+    m.engine.keys_lost(peer).map(|l| (l.since, l.last))
+}
+
+/// A keyed member that sends plain, a hello included, after a minute without
+/// a verified frame is marked; a 0x5A op plain by design never marks it.
+#[test]
+fn a_keyed_member_sending_plain_is_marked_keys_lost() {
+    let mut c = Controller::new();
+    let mut m = Member::paired(&mut c, AuthMode::Enforced);
+    m.become_key_controller();
+    m.engine.take_events();
+
+    // The engine's first minute: nothing has verified yet.
+    m.later(PRESENCE_AFTER - Duration::from_secs(1));
+    m.receive(&hello(OTHER));
+    m.receive(&ping(OTHER));
+    assert_eq!(lost_since(&m, OTHER), None, "first minute");
+
+    m.later(Duration::from_secs(1));
+    for op in (0..=auth_op::CARRY).filter(|op| ![auth_op::RESPONSE, auth_op::KEY_ACK].contains(op))
+    {
+        m.receive(&auth(OTHER, &[op, 0, 0, 0]));
+    }
+    assert_eq!(lost_since(&m, OTHER), None, "plain by design");
+    m.receive(&ping(STRANGER));
+    assert_eq!(m.engine.keys_lost_peers(), vec![], "not keyed");
+
+    m.receive(&hello(OTHER));
+    let since = m.now;
+    assert_eq!(lost_since(&m, OTHER), Some((since, since)));
+    m.later(Duration::from_secs(30));
+    m.receive(&ping(OTHER));
+    assert_eq!(lost_since(&m, OTHER), Some((since, m.now)));
+    assert_eq!(
+        m.engine.take_events(),
+        vec![AuthEvent::KeysLost { peer: OTHER }]
+    );
+    assert_eq!(
+        m.engine
+            .keys_lost_peers()
+            .iter()
+            .map(|(p, _)| *p)
+            .collect::<Vec<_>>(),
+        vec![OTHER]
+    );
+}
+
+/// Only the controller of the keys marks a peer.
+#[test]
+fn a_member_marks_no_peer_keys_lost() {
+    let mut c = Controller::new();
+    let mut m = Member::paired(&mut c, AuthMode::Enforced);
+    m.later(PRESENCE_AFTER);
+    m.receive(&hello(OTHER));
+    m.receive(&ping(OTHER));
+    assert_eq!(lost_since(&m, OTHER), None);
+}
+
+fn marked(c: &mut Controller) -> Member {
+    let mut m = Member::paired(c, AuthMode::Enforced);
+    m.become_key_controller();
+    m.later(PRESENCE_AFTER);
+    m.receive(&hello(OTHER));
+    assert!(lost_since(&m, OTHER).is_some());
+    m.engine.take_events();
+    m
+}
+
+#[test]
+fn a_verified_frame_clears_keys_lost() {
+    let mut c = Controller::new();
+    let mut m = marked(&mut c);
+    m.learn_from(&mut c, OTHER);
+    assert_eq!(lost_since(&m, OTHER), None);
+    assert_eq!(
+        m.engine.take_events(),
+        vec![
+            AuthEvent::KeysFound { peer: OTHER },
+            AuthEvent::Learnt { peer: OTHER }
+        ]
+    );
+}
+
+/// The mark clears 2 minutes after the last frame that set it.
+#[test]
+fn keys_lost_clears_two_minutes_after_the_last_plain_frame() {
+    let mut c = Controller::new();
+    let mut m = marked(&mut c);
+    m.later(Duration::from_secs(60));
+    m.receive(&ping(OTHER));
+    m.later(KEYS_LOST_CLEARS - Duration::from_secs(1));
+    m.engine.expire_keys_lost(m.now);
+    assert!(lost_since(&m, OTHER).is_some());
+    assert_eq!(m.engine.take_events(), vec![]);
+    m.later(Duration::from_secs(1));
+    m.engine.expire_keys_lost(m.now);
+    assert_eq!(lost_since(&m, OTHER), None);
+    assert_eq!(
+        m.engine.take_events(),
+        vec![AuthEvent::KeysFound { peer: OTHER }]
+    );
+}
+
+/// A peer paired again, under a new public key, or no longer keyed is no
+/// longer marked.
+#[test]
+fn keys_lost_clears_once_the_peer_is_keyed_anew() {
+    let mut c = Controller::new();
+    for new_public in [Some(*KeyPair::from_secret([0x53; 32]).public()), None] {
+        let mut m = marked(&mut c);
+        let mut rec = m.engine.record().clone();
+        rec.members.retain(|(u, _)| *u != OTHER);
+        if let Some(public) = new_public {
+            rec.members.push((OTHER, public));
+        }
+        m.engine.set_record(rec);
+        m.engine.take_events();
+        m.engine.expire_keys_lost(m.now);
+        assert_eq!(lost_since(&m, OTHER), None, "{new_public:?}");
+        assert_eq!(
+            m.engine.take_events(),
+            vec![AuthEvent::KeysFound { peer: OTHER }]
+        );
+    }
+}
+
+fn unkeyed(m: &Member) -> Option<(Instant, Instant)> {
+    m.engine.unkeyed().map(|l| (l.since, l.last))
+}
+
+/// An unpinned unit that hears its mesh controller sign under keys it does
+/// not hold is unkeyed; another sender, or none followed, leaves it as is.
+#[test]
+fn an_unpinned_unit_is_unkeyed_by_its_mesh_controller() {
+    let mut c = Controller::new();
+    let mut m = Member::new();
+    m.receive(&c.signed(&ping(CTRL), &MESH_KEY));
+    assert_eq!(unkeyed(&m), None, "no mesh controller");
+
+    m.engine.set_mesh_controller(CTRL);
+    m.receive(&c.signed(&ping(OTHER), &MESH_KEY));
+    assert_eq!(unkeyed(&m), None, "not the mesh controller");
+
+    m.receive(&c.signed(&ping(CTRL), &MESH_KEY));
+    let since = m.now;
+    m.later(Duration::from_secs(10));
+    m.receive(&c.signed(&ping(CTRL), &MESH_KEY));
+    assert_eq!(unkeyed(&m), Some((since, m.now)));
+    assert_eq!(
+        m.engine.take_events(),
+        vec![AuthEvent::Unkeyed { controller: CTRL }]
+    );
+
+    m.engine.set_mesh_controller(CTRL);
+    assert_eq!(m.engine.take_events(), vec![], "the same controller");
+    m.engine.set_mesh_controller(OTHER);
+    assert_eq!(unkeyed(&m), None, "another mesh controller");
+    assert_eq!(m.engine.take_events(), vec![AuthEvent::Keyed]);
+}
+
+#[test]
+fn unkeyed_ends_two_minutes_after_the_last_such_frame() {
+    let mut c = Controller::new();
+    let mut m = Member::new();
+    m.engine.set_mesh_controller(CTRL);
+    m.receive(&c.signed(&ping(CTRL), &MESH_KEY));
+    m.later(Duration::from_secs(60));
+    m.receive(&c.signed(&ping(CTRL), &MESH_KEY));
+    m.engine.take_events();
+    m.later(KEYS_LOST_CLEARS - Duration::from_secs(1));
+    m.engine.expire_keys_lost(m.now);
+    assert!(unkeyed(&m).is_some());
+    m.later(Duration::from_secs(1));
+    m.engine.expire_keys_lost(m.now);
+    assert_eq!(unkeyed(&m), None);
+    assert_eq!(m.engine.take_events(), vec![AuthEvent::Keyed]);
+}
+
+/// A unit pinned to a controller of the keys is never unkeyed, and pinning
+/// one ends it.
+#[test]
+fn a_pinned_unit_is_not_unkeyed() {
+    let mut c = Controller::new();
+    let mut m = Member::paired(&mut c, AuthMode::Signing);
+    m.engine.set_mesh_controller(CTRL);
+    m.receive(&c.signed(&ping(CTRL), &MESH_KEY_2));
+    assert_eq!(unkeyed(&m), None);
+
+    let mut m = Member::new();
+    m.engine.set_mesh_controller(CTRL);
+    m.receive(&c.signed(&ping(CTRL), &MESH_KEY));
+    assert!(unkeyed(&m).is_some());
+    let pinned = Member::paired(&mut c, AuthMode::Signing);
+    m.engine.set_record(pinned.engine.record().clone());
+    m.engine.take_events();
+    m.engine.expire_keys_lost(m.now);
+    assert_eq!(unkeyed(&m), None);
+    assert_eq!(m.engine.take_events(), vec![AuthEvent::Keyed]);
 }

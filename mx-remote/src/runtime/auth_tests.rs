@@ -1816,3 +1816,85 @@ fn a_preview_decrypts_under_the_mesh_key_it_names() {
         Err(ControlError::Unsupported(_))
     ));
 }
+
+/// A member that holds no keys sends its hello plain: once the controller
+/// of the keys has run a minute, it marks the member, and clears the mark 2
+/// minutes after its last plain frame.
+#[test]
+fn a_keyed_member_without_keys_is_marked_keys_lost() {
+    let store = Arc::new(MemStore::default());
+    let ctrl = Unit::with_store(10, Arc::clone(&store));
+    let member = Unit::new(30);
+    ctrl.knows(&member);
+    let ctrl_public = ctrl.remote.auth_public_key().expect("auth");
+    let member_public = member.remote.auth_public_key().expect("auth");
+    ctrl.remote
+        .auth_set_key_controller(&KeyControllerState::new(
+            (1, [0xC0; 32]),
+            AuthMode::Enforced,
+            vec![(ctrl.uid(), ctrl_public), (member.uid(), member_public)],
+        ))
+        .expect("auth");
+    // The controller's engine, started a minute ago from the same record.
+    let started = Instant::now()
+        .checked_sub(crate::auth::engine::PRESENCE_AFTER)
+        .expect("a minute since boot");
+    *crate::auth::lock(ctrl.remote.shared.auth.as_ref().expect("auth")) =
+        crate::auth::engine::Engine::new(
+            store,
+            ctrl.uid(),
+            crate::auth::engine::os_random,
+            started,
+        );
+    ctrl.events.take();
+
+    member.remote.shared.announce();
+    ctrl.hear(&member);
+    let lost = ctrl.remote.auth_keys_lost(member.uid()).expect("marked");
+    assert_eq!(
+        ctrl.remote.auth_keys_lost_peers(),
+        vec![(member.uid(), lost)]
+    );
+    assert_eq!(
+        ctrl.events.take(),
+        vec![AuthEvent::KeysLost { peer: member.uid() }]
+    );
+
+    ctrl.remote
+        .shared
+        .probe_once(lost.last + crate::auth::engine::KEYS_LOST_CLEARS);
+    assert_eq!(ctrl.remote.auth_keys_lost(member.uid()), None);
+    assert!(ctrl
+        .events
+        .take()
+        .contains(&AuthEvent::KeysFound { peer: member.uid() }));
+}
+
+/// A member pinned to no controller of the keys that hears its mesh
+/// controller sign is unkeyed, until it follows none or 2 minutes pass.
+#[test]
+fn a_member_without_keys_is_unkeyed() {
+    let (ctrl, member, _) = admission();
+    member.events.take();
+    ctrl.remote.shared.announce();
+    member.hear(&ctrl);
+    let unkeyed = member.remote.auth_unkeyed().expect("unkeyed");
+    assert!(member.events.take().contains(&AuthEvent::Unkeyed {
+        controller: ctrl.uid()
+    }));
+
+    member
+        .remote
+        .shared
+        .probe_once(unkeyed.last + crate::auth::engine::KEYS_LOST_CLEARS);
+    assert_eq!(member.remote.auth_unkeyed(), None);
+    assert!(member.events.take().contains(&AuthEvent::Keyed));
+
+    ctrl.remote.shared.announce();
+    member.hear(&ctrl);
+    assert!(member.remote.auth_unkeyed().is_some());
+    member.events.take();
+    member.remote.set_mesh_controller(DeviceUid::ZERO);
+    assert_eq!(member.remote.auth_unkeyed(), None);
+    assert_eq!(member.events.take(), vec![AuthEvent::Keyed]);
+}

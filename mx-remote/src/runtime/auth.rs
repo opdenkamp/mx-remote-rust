@@ -11,8 +11,8 @@ use crate::auth::engine::Outbound;
 use crate::auth::msg;
 use crate::auth::store::{Epoch, Pin};
 use crate::auth::{
-    lock, AuthMode, CarryFrame, ClaimCode, MeshLogin, MoveGrant, PairFlags, PairKey, PairingCode,
-    PasswordSalt, PreviewCipher,
+    lock, AuthMode, CarryFrame, ClaimCode, KeysLost, MeshLogin, MoveGrant, PairFlags, PairKey,
+    PairingCode, PasswordSalt, PreviewCipher,
 };
 use crate::wire::{op, Addressee, DeviceUid};
 
@@ -361,6 +361,46 @@ impl Remote {
             .auth
             .as_ref()
             .map_or((0, 0), |auth| lock(auth).plain_frames(peer, Instant::now()))
+    }
+
+    /// Since when `peer`, a keyed peer of this controller of the keys, has
+    /// lost its keys, `None` when it is not marked.
+    ///
+    /// A keyed peer is marked by a plain frame, a hello included, sent after
+    /// a minute without a verified frame of it; a 0x5A op that goes unsigned
+    /// by design does not mark it. Nothing of any peer has verified in this
+    /// client's first minute, so none is marked before. The mark clears when
+    /// a frame of it verifies, after 2 minutes without a frame that marks
+    /// it, and once it is no longer keyed or is keyed under another public
+    /// key. Whether it is still a member of the mesh is the caller's to
+    /// check: the member list of the mesh is kept outside this client.
+    /// [`AuthEvent::KeysLost`](crate::AuthEvent::KeysLost) and
+    /// [`AuthEvent::KeysFound`](crate::AuthEvent::KeysFound) report each
+    /// change.
+    pub fn auth_keys_lost(&self, peer: DeviceUid) -> Option<KeysLost> {
+        lock(self.shared.auth.as_ref()?).keys_lost(peer)
+    }
+
+    /// Every keyed peer marked as having lost its keys
+    /// ([`Remote::auth_keys_lost`]), ordered by uid.
+    pub fn auth_keys_lost_peers(&self) -> Vec<(DeviceUid, KeysLost)> {
+        self.shared
+            .auth
+            .as_ref()
+            .map_or_else(Vec::new, |auth| lock(auth).keys_lost_peers())
+    }
+
+    /// Since when this client is unkeyed, `None` when it is not: pinned to
+    /// no controller of the keys, it hears its mesh controller
+    /// ([`Remote::set_mesh_controller`]) sign under keys it does not hold.
+    /// That controller refuses what this client sends.
+    ///
+    /// It ends once this client pins a controller of the keys, follows
+    /// another mesh controller or none, or hears no such frame for 2 minutes.
+    /// [`AuthEvent::Unkeyed`](crate::AuthEvent::Unkeyed) and
+    /// [`AuthEvent::Keyed`](crate::AuthEvent::Keyed) report each change.
+    pub fn auth_unkeyed(&self) -> Option<KeysLost> {
+        lock(self.shared.auth.as_ref()?).unkeyed()
     }
 }
 

@@ -35,6 +35,10 @@ pub(crate) const PRESENCE_AFTER: Duration = Duration::from_secs(60);
 /// SUCCESSION.
 pub(crate) const SUCCESSION_AFTER: Duration = Duration::from_secs(600);
 
+/// How long a lost-keys mark or the unkeyed state outlives the last frame
+/// that showed it.
+pub(crate) const KEYS_LOST_CLEARS: Duration = Duration::from_secs(120);
+
 /// How often a keyed peer heard on a dropped key id is reported.
 const STALE_EPOCH_EVERY: Duration = Duration::from_secs(60);
 
@@ -266,6 +270,47 @@ pub enum AuthEvent {
         /// Its salt and iteration count.
         salt: PasswordSalt,
     },
+    /// This controller of the keys marked a keyed peer as having lost its
+    /// keys ([`Remote::auth_keys_lost`](crate::Remote::auth_keys_lost)).
+    KeysLost {
+        /// The peer.
+        peer: DeviceUid,
+    },
+    /// A keyed peer marked by [`AuthEvent::KeysLost`] is marked no longer.
+    KeysFound {
+        /// The peer.
+        peer: DeviceUid,
+    },
+    /// This unit, pinned to no controller of the keys, is unkeyed: its mesh
+    /// controller signs under keys it does not hold
+    /// ([`Remote::auth_unkeyed`](crate::Remote::auth_unkeyed)).
+    Unkeyed {
+        /// The mesh controller.
+        controller: DeviceUid,
+    },
+    /// This unit is no longer unkeyed.
+    Keyed,
+}
+
+/// How long a lost-keys or unkeyed state has lasted: from the first frame
+/// that showed it to the latest. A caller that reports it after 2 minutes
+/// counts from `since`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct KeysLost {
+    /// The first frame that showed it.
+    pub since: Instant,
+    /// The latest frame that showed it.
+    pub last: Instant,
+}
+
+impl KeysLost {
+    fn new(now: Instant) -> Self {
+        Self {
+            since: now,
+            last: now,
+        }
+    }
 }
 
 /// The old controller's approval of a unit's move, which only the unit can
@@ -419,6 +464,14 @@ pub(crate) struct Engine {
     pinned_heard: Option<Instant>,
     stale_reported: HashMap<(DeviceUid, u32), Instant>,
     plain: HashMap<DeviceUid, PlainCount>,
+    /// The keyed peers marked as having lost their keys, with the public key
+    /// each was keyed under.
+    keys_lost: HashMap<DeviceUid, (Public, KeysLost)>,
+    /// The mesh controller this unit follows, zero for none.
+    mesh_controller: DeviceUid,
+    /// The mesh controller that signs under keys this unpinned unit does not
+    /// hold.
+    unkeyed: Option<(DeviceUid, KeysLost)>,
     events: Vec<AuthEvent>,
     verified_frames: u64,
     /// Driver uids whose relayed frames this unit signs, and whose
@@ -578,6 +631,9 @@ impl Engine {
             pinned_heard: None,
             stale_reported: HashMap::new(),
             plain: HashMap::new(),
+            keys_lost: HashMap::new(),
+            mesh_controller: DeviceUid::ZERO,
+            unkeyed: None,
             events: Vec::new(),
             verified_frames: 0,
             signs_for: std::collections::HashSet::new(),
@@ -1215,6 +1271,9 @@ impl Engine {
             if self.is_member(sender) {
                 self.report_stale(sender, signed.key_id(), now);
             }
+            if self.rec.pin.is_none() && sender == self.mesh_controller {
+                self.mark_unkeyed(sender, now);
+            }
             let Some(frame) = signed.strip_unsealed() else {
                 return Verdict::Drop;
             };
@@ -1327,6 +1386,9 @@ impl Engine {
     fn heard_verified(&mut self, sender: DeviceUid, now: Instant) {
         self.verified_frames += 1;
         self.last_verified.insert(sender, now);
+        if self.keys_lost.remove(&sender).is_some() {
+            self.events.push(AuthEvent::KeysFound { peer: sender });
+        }
         if self.rec.pin.is_some_and(|p| p.uid == sender) {
             self.hear_pinned(now);
         }
@@ -1410,6 +1472,12 @@ impl Engine {
         if !plain_by_design && opcode != OP_HELLO && quiet {
             self.count_plain(sender, now);
         }
+        // `quiet` counts from this engine's start for a peer not verified
+        // since, so no peer is marked before this controller has run a
+        // minute: until then nothing of any peer has verified.
+        if !plain_by_design && quiet && self.key_controller() {
+            self.mark_keys_lost(sender, now);
+        }
         if plain_by_design || (opcode == OP_HELLO && quiet) {
             Verdict::Pass {
                 frame: Vec::new(),
@@ -1430,6 +1498,89 @@ impl Engine {
             c.hour = hour;
         }
         c.this = c.this.saturating_add(1);
+    }
+
+    fn mark_keys_lost(&mut self, peer: DeviceUid, now: Instant) {
+        let Some(public) = self.member_public(peer) else {
+            return;
+        };
+        match self.keys_lost.get_mut(&peer) {
+            Some((_, lost)) => lost.last = now,
+            None => {
+                self.keys_lost.insert(peer, (public, KeysLost::new(now)));
+                self.events.push(AuthEvent::KeysLost { peer });
+            }
+        }
+    }
+
+    fn mark_unkeyed(&mut self, controller: DeviceUid, now: Instant) {
+        match &mut self.unkeyed {
+            Some((_, lost)) => lost.last = now,
+            None => {
+                self.unkeyed = Some((controller, KeysLost::new(now)));
+                self.events.push(AuthEvent::Unkeyed { controller });
+            }
+        }
+    }
+
+    /// Sets the mesh controller this unit follows, zero for none. Another one
+    /// ends being unkeyed.
+    pub(crate) fn set_mesh_controller(&mut self, controller: DeviceUid) {
+        self.mesh_controller = controller;
+        if self.unkeyed.is_some_and(|(c, _)| c != controller) {
+            self.unkeyed = None;
+            self.events.push(AuthEvent::Keyed);
+        }
+    }
+
+    /// Clears the lost-keys marks and the unkeyed state that ended by `now`:
+    /// nothing that set one for [`KEYS_LOST_CLEARS`]; a peer no longer keyed,
+    /// or keyed under another public key since it was marked; this unit
+    /// pinned to a controller.
+    pub(crate) fn expire_keys_lost(&mut self, now: Instant) {
+        let ended = |lost: &KeysLost| now.saturating_duration_since(lost.last) >= KEYS_LOST_CLEARS;
+        let mut found: Vec<DeviceUid> = self
+            .keys_lost
+            .iter()
+            .filter(|(peer, (public, lost))| {
+                ended(lost) || self.member_public(**peer) != Some(*public)
+            })
+            .map(|(peer, _)| *peer)
+            .collect();
+        found.sort();
+        for peer in found {
+            self.keys_lost.remove(&peer);
+            self.events.push(AuthEvent::KeysFound { peer });
+        }
+        if self
+            .unkeyed
+            .is_some_and(|(_, lost)| ended(&lost) || self.rec.pin.is_some())
+        {
+            self.unkeyed = None;
+            self.events.push(AuthEvent::Keyed);
+        }
+    }
+
+    /// When `peer`, a keyed peer of this controller of the keys, was marked
+    /// as having lost its keys.
+    pub(crate) fn keys_lost(&self, peer: DeviceUid) -> Option<KeysLost> {
+        self.keys_lost.get(&peer).map(|(_, lost)| *lost)
+    }
+
+    /// Every keyed peer marked as having lost its keys.
+    pub(crate) fn keys_lost_peers(&self) -> Vec<(DeviceUid, KeysLost)> {
+        let mut all: Vec<_> = self
+            .keys_lost
+            .iter()
+            .map(|(peer, (_, lost))| (*peer, *lost))
+            .collect();
+        all.sort_by_key(|(peer, _)| *peer);
+        all
+    }
+
+    /// Since when this unit is unkeyed.
+    pub(crate) fn unkeyed(&self) -> Option<KeysLost> {
+        self.unkeyed.map(|(_, lost)| lost)
     }
 
     /// The plain frames a keyed peer sent while it had sent no verified frame

@@ -24,7 +24,7 @@ pub use claim::{
     PasswordSalt,
 };
 pub(crate) use engine::JoinFrom;
-pub use engine::{AuthEvent, CarryFrame, MoveGrant};
+pub use engine::{AuthEvent, CarryFrame, KeysLost, MoveGrant};
 pub use login::MeshLogin;
 pub use preview::PreviewCipher;
 
