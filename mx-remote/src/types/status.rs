@@ -352,7 +352,8 @@ impl fmt::Display for FirmwareVersion {
 /// The most bytes in a [`BayContentField::key`].
 pub const BAY_CONTENT_KEY_MAX: usize = 31;
 
-/// The most bytes in a [`BayContentField::value`].
+/// The most characters in a [`BayContentField::value`], all printable
+/// Latin-1.
 pub const BAY_CONTENT_VALUE_MAX: usize = 255;
 
 /// One thing an input's source is showing, such as its channel name.

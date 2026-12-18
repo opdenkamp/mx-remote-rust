@@ -74,9 +74,7 @@ pub(crate) use payload::*;
 pub(crate) use signed::unsigned;
 #[cfg(feature = "auth")]
 pub(crate) use signed::{FLAG_AUTH, FLAG_SEALED, STAMP_MASK, TRAILER_LEN};
-#[cfg(feature = "proxy")]
-pub(crate) use text::latin1;
-pub(crate) use text::{cstr, cstr_mixed, from_latin1, to_latin1};
+pub(crate) use text::{cstr, cstr_mixed, from_latin1, latin1, to_latin1};
 #[cfg(feature = "proxy")]
 pub(crate) use tx::Wrap;
 pub(crate) use tx::{Addressee, Endpoints, ProtocolTarget, Sent, Tx};

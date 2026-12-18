@@ -6,7 +6,7 @@
 use crate::event::Event;
 use crate::state::State;
 use crate::types::{BayContentField, BAY_CONTENT_KEY_MAX, BAY_CONTENT_VALUE_MAX};
-use crate::wire::BayUid;
+use crate::wire::{latin1, BayUid};
 
 use super::handlers::u16_at;
 use super::Rx;
@@ -58,35 +58,37 @@ pub(super) fn bay_content(state: &mut State, rx: &Rx<'_>, ev: &mut Vec<Event>) {
     }
 }
 
-/// Cleans a value as a unit does: control characters, `"` and `\` dropped,
-/// then every byte that is not part of a valid UTF-8 character, then the rest
-/// cut to [`BAY_CONTENT_VALUE_MAX`] bytes before a character that would not
-/// fit whole.
+/// Cleans a value as a unit does, into printable Latin-1 (U+0020 to
+/// U+007E, U+00A0 to U+00FF). A valid UTF-8 character up to U+00FF is that
+/// character and any other one `?`; a byte that starts no valid UTF-8
+/// character is Latin-1. Then every control character is dropped, and the
+/// rest cut to [`BAY_CONTENT_VALUE_MAX`] characters.
 fn clean_value(raw: &[u8]) -> String {
-    let kept: Vec<u8> = raw
-        .iter()
-        .copied()
-        .filter(|&b| b >= 0x20 && b != 0x7F && b != b'"' && b != b'\\')
-        .collect();
     let mut out = String::new();
-    let mut rest = &kept[..];
-    while !rest.is_empty() {
-        match std::str::from_utf8(rest) {
-            Ok(valid) => {
-                out.push_str(valid);
-                break;
-            }
-            Err(e) => {
-                let (valid, invalid) = rest.split_at(e.valid_up_to());
-                out.push_str(std::str::from_utf8(valid).unwrap_or_default());
-                rest = &invalid[e.error_len().unwrap_or(invalid.len())..];
-            }
+    let mut rest = raw;
+    while let Some(&b) = rest.first() {
+        let (c, used) = match utf8_char(rest) {
+            Some((c, n)) if u32::from(c) <= 0xFF => (c, n),
+            Some((_, n)) => ('?', n),
+            None => (char::from(b), 1),
+        };
+        rest = &rest[used..];
+        if latin1(c).is_some() {
+            out.push(c);
         }
     }
-    let mut end = out.len().min(BAY_CONTENT_VALUE_MAX);
-    while !out.is_char_boundary(end) {
-        end -= 1;
-    }
-    out.truncate(end);
-    out
+    out.chars().take(BAY_CONTENT_VALUE_MAX).collect()
+}
+
+/// The valid UTF-8 character `b` starts with, and its length in bytes.
+fn utf8_char(b: &[u8]) -> Option<(char, usize)> {
+    let len = match b.first()? {
+        0x00..=0x7F => 1,
+        0xC2..=0xDF => 2,
+        0xE0..=0xEF => 3,
+        0xF0..=0xF4 => 4,
+        _ => return None,
+    };
+    let c = std::str::from_utf8(b.get(..len)?).ok()?.chars().next()?;
+    Some((c, len))
 }

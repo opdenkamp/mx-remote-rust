@@ -1607,6 +1607,8 @@ fn bay_content_is_cleaned_as_a_unit_cleans_it() {
             (b"surrogate", b"\xED\xA0\x80z"),
             (b"short", b"\xE2\x82w"),
             (b"none", b"\xFF\xFE"),
+            (b"latin1", b"Entr\xE9e"),
+            (b"c1", b"\xC2\x85\x85"),
             (b"sub_id-2", b"kept"),
         ],
     );
@@ -1617,19 +1619,22 @@ fn bay_content_is_cleaned_as_a_unit_cleans_it() {
     let key31 = "K".repeat(31);
     let expected = [
         ("name", "BBC One".to_owned()),
-        ("ctl", "abcd".to_owned()),
+        ("ctl", "ab\"c\\d".to_owned()),
         (key31.as_str(), "long key".to_owned()),
         ("long", "v".repeat(255)),
-        ("cut2", "v".repeat(254)),
-        ("cut3", "v".repeat(253)),
-        ("cut4", "v".repeat(252)),
+        ("cut2", utf8(cut2.clone())),
+        ("cut3", format!("{}?", "v".repeat(253))),
+        ("cut4", format!("{}?", "v".repeat(252))),
         ("whole", utf8(whole.clone())),
-        // Each byte that is not part of a valid character is dropped.
-        ("bad", "ab".to_owned()),
+        // A byte that starts no valid UTF-8 character is Latin-1, and a C1
+        // control is dropped.
+        ("bad", "a\u{ff}b".to_owned()),
         ("stray", "x".to_owned()),
-        ("overlong", "y".to_owned()),
-        ("surrogate", "z".to_owned()),
-        ("short", "w".to_owned()),
+        ("overlong", "\u{c0}\u{af}y".to_owned()),
+        ("surrogate", "\u{ed}\u{a0}z".to_owned()),
+        ("short", "\u{e2}w".to_owned()),
+        ("none", "\u{ff}\u{fe}".to_owned()),
+        ("latin1", "Entr\u{e9}e".to_owned()),
         ("sub_id-2", "kept".to_owned()),
     ];
     let expected: Vec<(&str, &str)> = expected.iter().map(|(k, v)| (*k, v.as_str())).collect();
