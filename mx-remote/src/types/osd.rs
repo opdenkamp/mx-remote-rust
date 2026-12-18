@@ -205,8 +205,8 @@ pub const OSD_SETTINGS_ASKED: usize = 8;
 /// The longest caption font name, in bytes.
 pub const OSD_SYNC_FONT_MAX: usize = 31;
 
-/// The longest caption text a unit shows, in bytes. It cuts a longer one
-/// short.
+/// The longest caption text a unit shows, in characters of Latin-1. It
+/// cuts a longer one short.
 pub const OSD_SYNC_TEXT_MAX: usize = 360;
 
 /// The largest logo image a unit takes, in bytes.
@@ -293,5 +293,5 @@ pub struct OsdMessage {
     pub text: String,
 }
 
-/// The longest message text a unit takes, in bytes.
+/// The longest message text a unit takes, in characters of Latin-1.
 pub const OSD_MESSAGE_TEXT_MAX: usize = 255;

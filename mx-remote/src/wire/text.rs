@@ -25,11 +25,15 @@ fn until_nul(b: &[u8]) -> &[u8] {
     &b[..end]
 }
 
-/// Decodes a fixed-width Latin-1 wire field, cut at the first NUL. Every
-/// byte is one character, a control character included: a unit stores a
-/// name as it was sent.
+/// Decodes Latin-1: every byte is one character, a control character
+/// included, as a unit stores text as it was sent.
+pub(crate) fn from_latin1(b: &[u8]) -> String {
+    b.iter().map(|&c| char::from(c)).collect()
+}
+
+/// Decodes a fixed-width Latin-1 wire field, cut at the first NUL.
 pub(crate) fn cstr(b: &[u8]) -> String {
-    until_nul(b).iter().map(|&c| char::from(c)).collect()
+    from_latin1(until_nul(b))
 }
 
 /// Decodes a fixed-width field that holds Latin-1 or UTF-8, cut at the

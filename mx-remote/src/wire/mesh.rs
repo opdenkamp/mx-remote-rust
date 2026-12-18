@@ -21,6 +21,7 @@ use crate::types::{
 
 use super::enums::{DeviceFeature, MeshReplaceResult};
 use super::payload::append_fixed_str;
+use super::text::{from_latin1, latin1, to_latin1};
 use super::uid::DeviceUid;
 
 /// The payload version every `MESH_REPLACE` frame opens with; a unit drops
@@ -225,36 +226,36 @@ pub(crate) fn build_mesh_config_pages(
 }
 
 /// Encodes settings as a unit carries them: each a u8 name length, the name,
-/// a u8 value length and the value, none terminated.
+/// a u8 value length and the value, none terminated, all Latin-1
+/// ([`to_latin1`]).
 ///
-/// `None` for a name or value over 255 bytes, or one holding a NUL, which a
-/// unit cannot store, and for settings over
+/// `None` for a name or value over 255 characters, or one holding a NUL,
+/// which a unit cannot store, and for settings over
 /// [`MESH_CONFIG_MAX`](crate::MESH_CONFIG_MAX) bytes, which no unit takes.
 pub(crate) fn encode_mesh_settings(settings: &[MeshSetting]) -> Option<Vec<u8>> {
     let mut p = Vec::new();
     for setting in settings {
         for text in [&setting.name, &setting.value] {
-            let bytes = text.as_bytes();
-            if bytes.len() > usize::from(u8::MAX) || bytes.contains(&0) {
+            let bytes: Vec<u8> = to_latin1(text).collect();
+            if bytes.len() > usize::from(u8::MAX) || text.contains('\0') {
                 return None;
             }
             p.push(bytes.len() as u8);
-            p.extend_from_slice(bytes);
+            p.extend_from_slice(&bytes);
         }
     }
     (p.len() <= crate::types::MESH_CONFIG_MAX).then_some(p)
 }
 
 /// Reads settings as a unit carries them, `None` for bytes that end inside a
-/// pair. A name or value is read as UTF-8, and a sequence that is not is
-/// replaced.
+/// pair. A name or value is read as Latin-1.
 pub(crate) fn decode_mesh_settings(mut p: &[u8]) -> Option<Vec<MeshSetting>> {
     let mut settings = Vec::new();
     let take = |p: &mut &[u8]| -> Option<String> {
         let (&len, rest) = p.split_first()?;
         let text = rest.get(..usize::from(len))?;
         *p = &rest[usize::from(len)..];
-        Some(String::from_utf8_lossy(text).into_owned())
+        Some(from_latin1(text))
     };
     while !p.is_empty() {
         let name = take(&mut p)?;
@@ -357,13 +358,13 @@ pub(crate) fn valid_metadata_key(key: &str) -> bool {
 }
 
 /// Whether `value` is a value a unit takes for port metadata: 1 to
-/// [`PORT_METADATA_VALUE_MAX`] bytes of UTF-8, with no control character,
-/// `"` or `\`.
+/// [`PORT_METADATA_VALUE_MAX`] characters of printable Latin-1 ([`latin1`]),
+/// with no `"` or `\`.
 pub(crate) fn valid_metadata_value(value: &str) -> bool {
-    (1..=PORT_METADATA_VALUE_MAX).contains(&value.len())
+    (1..=PORT_METADATA_VALUE_MAX).contains(&value.chars().count())
         && value
-            .bytes()
-            .all(|b| b >= 0x20 && b != 0x7F && b != b'"' && b != b'\\')
+            .chars()
+            .all(|c| latin1(c).is_some() && c != '"' && c != '\\')
 }
 
 /// Encodes a port's metadata as a unit carries it: each field its key, a
@@ -384,7 +385,7 @@ pub(crate) fn encode_port_metadata(fields: &[PortMetadataField]) -> Option<Vec<u
         }
         p.extend_from_slice(field.key.as_bytes());
         p.push(0);
-        p.extend_from_slice(field.value.as_bytes());
+        p.extend(to_latin1(&field.value));
         p.push(0);
     }
     (p.len() <= PORT_METADATA_MAX).then_some(p)
@@ -406,8 +407,8 @@ pub(crate) fn decode_port_metadata(p: &[u8]) -> Option<Vec<PortMetadataField>> {
     while let Some(key) = parts.next() {
         let value = parts.next()?;
         let key = std::str::from_utf8(key).ok()?;
-        let value = std::str::from_utf8(value).ok()?;
-        if !valid_metadata_key(key) || !valid_metadata_value(value) {
+        let value = from_latin1(value);
+        if !valid_metadata_key(key) || !valid_metadata_value(&value) {
             return None;
         }
         fields.push(PortMetadataField::new(key, value));
@@ -586,6 +587,8 @@ mod tests {
         assert!(encode_mesh_settings(&[setting(&long, "")]).is_none());
         assert!(encode_mesh_settings(&[setting("a", &long)]).is_none());
         assert!(encode_mesh_settings(&[setting("a", &"x".repeat(255))]).is_some());
+        let latin1 = encode_mesh_settings(&[setting("a", &"\u{e9}".repeat(255))]);
+        assert_eq!(latin1.as_deref().map(|p| &p[2..4]), Some(&[255, 0xE9][..]));
         assert!(encode_mesh_settings(&[setting("a\0b", "")]).is_none());
         // 1984 bytes and no more: eight pairs of 248, then one of 0 too many.
         let fill = |n: usize| vec![setting("", &"v".repeat(246)); n];
@@ -593,6 +596,14 @@ mod tests {
         let mut over = fill(8);
         over.push(setting("", ""));
         assert!(encode_mesh_settings(&over).is_none());
+    }
+
+    #[test]
+    fn settings_are_read_as_latin1() {
+        assert_eq!(
+            decode_mesh_settings(b"\x01a\x02\xE9\xFF"),
+            Some(vec![setting("a", "\u{e9}\u{ff}")])
+        );
     }
 
     #[test]
@@ -668,9 +679,15 @@ mod tests {
         let fields = [
             PortMetadataField::new("logo", "http://x"),
             PortMetadataField::new("device_type", "PS4"),
+            PortMetadataField::new("room", "S\u{e9}jour"),
         ];
         let encoded = encode_port_metadata(&fields).unwrap();
-        assert_eq!(encoded, b"logo\0http://x\0device_type\0PS4\0");
+        assert_eq!(
+            encoded,
+            b"logo\0http://x\0device_type\0PS4\0room\0S\xE9jour\0"
+        );
+        let longest = PortMetadataField::new("k", "\u{e9}".repeat(255));
+        assert!(encode_port_metadata(&[longest]).is_some(), "255 characters");
         assert_eq!(decode_port_metadata(&encoded).unwrap(), fields);
         assert_eq!(encode_port_metadata(&[]).unwrap(), b"");
         let port = MeshPort::input(DeviceUid::from_array([0x5A; 16]));
@@ -718,7 +735,12 @@ mod tests {
         assert!(encode_port_metadata(&over).is_none());
         assert_eq!(decode_port_metadata(b"k\0v"), None);
         assert_eq!(decode_port_metadata(b"k\0"), None);
-        assert_eq!(decode_port_metadata(b"k\0\xFF\0"), None, "not UTF-8");
+        assert_eq!(decode_port_metadata(b"k\0\x80\0"), None, "a C1 control");
+        assert_eq!(
+            decode_port_metadata(b"k\0\xA0\xE9\xFF\0"),
+            Some(vec![PortMetadataField::new("k", "\u{a0}\u{e9}\u{ff}")]),
+            "Latin-1"
+        );
     }
 
     #[test]

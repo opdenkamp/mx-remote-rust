@@ -47,14 +47,14 @@ fn refused(refusal: MetadataRefusal) -> ControlError {
     ControlError::InvalidRequest(match refusal {
         MetadataRefusal::Invalid => {
             "port metadata is at most 16 fields of at most 1024 bytes together, each key \
-             1-31 characters of A-Z, a-z, 0-9, _ and -, each value 1-255 bytes of UTF-8 \
-             without control characters, \" or \\"
+             1-31 characters of A-Z, a-z, 0-9, _ and -, each value 1-255 characters of \
+             printable Latin-1 without \" or \\"
         }
         MetadataRefusal::Repeated => "a port listed twice",
         MetadataRefusal::RepeatedKey => "a port metadata key set twice",
         MetadataRefusal::Reserved => "a port metadata key starting with _ is the system's",
         MetadataRefusal::LongName => {
-            "a long name is 16-32 bytes of UTF-8 without control characters, \" or \\"
+            "a long name is 16-32 characters of printable Latin-1 without \" or \\"
         }
     })
 }

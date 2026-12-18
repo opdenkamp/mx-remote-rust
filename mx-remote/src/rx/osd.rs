@@ -13,8 +13,8 @@ use crate::types::{
     OsdSyncSlot, OsdSyncValue,
 };
 use crate::wire::{
-    cstr, osd_kind, osd_setting, DeviceFeature, DeviceUid, OsdCaptionAlign, OsdCaptionFormat,
-    OsdMessageFlag, OsdMessagePriority, OsdSyncSize, OsdSyncState, OsdSyncWhat,
+    cstr, from_latin1, osd_kind, osd_setting, DeviceFeature, DeviceUid, OsdCaptionAlign,
+    OsdCaptionFormat, OsdMessageFlag, OsdMessagePriority, OsdSyncSize, OsdSyncState, OsdSyncWhat,
     OSD_BACKGROUND_SIZE, OSD_CAPTION_SIZE, OSD_FONT_LEN, OSD_HEADER_SIZE, OSD_LOGO_SIZE,
     OSD_MESSAGE_SIZE, OSD_REPORT_SIZE, OSD_REQUEST_SIZE, OSD_REQUEST_SOURCE_AT,
     OSD_SETTING_BODY_AT, OSD_SYNC_SIZE, OSD_SYNC_SLOTS_AT, OSD_SYNC_SLOT_SIZE, OSD_SYNC_VERSION,
@@ -109,7 +109,7 @@ fn message(p: &[u8]) -> Option<OsdMessage> {
         flags: OsdMessageFlag::from_bits(p[20]),
         logo: p[21] as i8,
         priority: OsdMessagePriority::from_wire(p[22]),
-        text: String::from_utf8_lossy(text).into_owned(),
+        text: from_latin1(text),
     })
 }
 
@@ -233,7 +233,7 @@ fn setting(p: &[u8], seq: u16, target: DeviceUid) -> Option<OsdSyncSetting> {
                 align: OsdCaptionAlign::from_wire(body[40]),
                 format: OsdCaptionFormat::from_wire(body[41]),
                 colour: u32_at(body, 42),
-                text: String::from_utf8_lossy(&text[..len]).into_owned(),
+                text: from_latin1(&text[..len]),
             })
         }
         osd_setting::LOGO if body.len() >= OSD_LOGO_SIZE => OsdSyncValue::Logo(OsdLogo {

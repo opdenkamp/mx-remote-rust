@@ -59,10 +59,11 @@ pub(crate) const METADATA_INDEX_AFTER_CHANGE: Duration = Duration::from_secs(1);
 /// at most.
 pub(crate) const LONG_NAME_PUSH_EVERY: Duration = Duration::from_secs(10);
 
-/// Whether `name` is a long name: 16 to 32 bytes a port's metadata takes as
-/// a value.
+/// Whether `name` is a long name: 16 to 32 characters a port's metadata
+/// takes as a value.
 pub(crate) fn valid_long_name(name: &str) -> bool {
-    (PORT_LONG_NAME_MIN..=PORT_LONG_NAME_MAX).contains(&name.len()) && valid_metadata_value(name)
+    (PORT_LONG_NAME_MIN..=PORT_LONG_NAME_MAX).contains(&name.chars().count())
+        && valid_metadata_value(name)
 }
 
 /// The value of `_name` in `fields`, the first when it repeats.
@@ -629,5 +630,17 @@ impl State {
                 .extend(frames.into_iter().map(|f| (Some(controller), f)));
         }
         false
+    }
+}
+
+#[cfg(test)]
+mod long_name_tests {
+    use super::valid_long_name;
+
+    #[test]
+    fn a_long_name_counts_characters() {
+        assert!(valid_long_name(&"\u{e9}".repeat(32)));
+        assert!(!valid_long_name(&"\u{e9}".repeat(33)));
+        assert!(!valid_long_name(&"\u{e9}".repeat(15)));
     }
 }

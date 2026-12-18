@@ -387,8 +387,8 @@ impl Remote {
     ///
     /// Refused for content copying nothing, with more than
     /// [`OSD_SYNC_RECORDS_MAX`] settings, a caption font over
-    /// [`OSD_SYNC_FONT_MAX`] or text over [`OSD_SYNC_TEXT_MAX`] bytes, a logo
-    /// other than -1 to 4, or an image that is not a PNG within
+    /// [`OSD_SYNC_FONT_MAX`] bytes or text over [`OSD_SYNC_TEXT_MAX`]
+    /// characters, a logo other than -1 to 4, or an image that is not a PNG within
     /// [`OSD_SYNC_IMAGE_MAX`] bytes and [`OSD_SYNC_IMAGE_WIDTH_MAX`] by
     /// [`OSD_SYNC_IMAGE_HEIGHT_MAX`] pixels, shown at over
     /// [`OSD_SYNC_PERCENT_MAX`] percent. Refused content leaves the held sync
@@ -785,8 +785,8 @@ fn validate(content: &OsdSyncContent) -> Result<(), ControlError> {
             OsdSyncValue::Caption(c) if c.font.len() > OSD_SYNC_FONT_MAX => {
                 return invalid("a caption font of at most 31 bytes");
             }
-            OsdSyncValue::Caption(c) if c.text.len() > OSD_SYNC_TEXT_MAX => {
-                return invalid("a caption text of at most 360 bytes");
+            OsdSyncValue::Caption(c) if c.text.chars().count() > OSD_SYNC_TEXT_MAX => {
+                return invalid("a caption text of at most 360 characters");
             }
             OsdSyncValue::Logo(l) if !(-1..=4).contains(&l.logo) => {
                 return invalid("a logo of -1 to 4");

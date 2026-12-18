@@ -11,6 +11,7 @@ use crate::types::{OsdSyncEntry, OsdSyncReport, OsdSyncSlot, OsdSyncValue, OSD_S
 
 use super::enums::{OsdMessageFlag, OsdMessagePriority, OsdSyncWhat};
 use super::payload::append_fixed_str;
+use super::text::to_latin1;
 use super::uid::DeviceUid;
 
 /// The payload version every frame opens with but the two of a preview; a
@@ -189,18 +190,14 @@ pub(crate) fn build_osd_request(
     p
 }
 
-/// Builds a report from `target`, the unit taking the sync, its reason cut to
-/// 63 bytes at a character boundary and NUL padded.
+/// Builds a report from `target`, the unit taking the sync, its reason in
+/// Latin-1 cut to 63 characters and NUL padded.
 pub(crate) fn build_osd_report(target: DeviceUid, report: &OsdSyncReport) -> Vec<u8> {
     let mut p = header(osd_kind::REPORT, report.seq, target, OSD_REPORT_SIZE);
     p.extend_from_slice(&[report.state.to_wire(), 0]);
     p.extend_from_slice(&report.written.to_le_bytes());
     p.extend_from_slice(&report.refused.to_le_bytes());
-    let mut end = report.reason.len().min(OSD_REPORT_REASON_MAX);
-    while !report.reason.is_char_boundary(end) {
-        end -= 1;
-    }
-    p.extend_from_slice(&report.reason.as_bytes()[..end]);
+    p.extend(to_latin1(&report.reason).take(OSD_REPORT_REASON_MAX));
     p.resize(OSD_REPORT_SIZE, 0);
     p
 }
@@ -236,9 +233,9 @@ pub(crate) fn build_osd_setting(
             p.extend_from_slice(&c.wrap.to_le_bytes());
             p.extend_from_slice(&[c.align.to_wire(), c.format.to_wire()]);
             p.extend_from_slice(&c.colour.to_le_bytes());
-            let text = c.text.as_bytes();
+            let text: Vec<u8> = to_latin1(&c.text).collect();
             p.extend_from_slice(&(text.len() as u16).to_le_bytes());
-            p.extend_from_slice(text);
+            p.extend_from_slice(&text);
         }
         OsdSyncValue::Logo(l) => {
             p.extend_from_slice(&[l.logo as u8, 0]);
@@ -251,7 +248,7 @@ pub(crate) fn build_osd_setting(
 }
 
 /// Builds a message frame of `kind` for the output of `target`, the text
-/// written as given and not terminated.
+/// written in Latin-1 and not terminated.
 pub(crate) fn build_osd_message(
     kind: u8,
     target: DeviceUid,
@@ -260,10 +257,11 @@ pub(crate) fn build_osd_message(
     priority: OsdMessagePriority,
     text: &str,
 ) -> Vec<u8> {
+    let text: Vec<u8> = to_latin1(text).collect();
     let mut p = header(kind, 0, target, OSD_MESSAGE_SIZE + text.len());
     p.extend_from_slice(&[flags.bits(), logo as u8, priority.to_wire(), 0]);
     p.extend_from_slice(&(text.len() as u16).to_le_bytes());
-    p.extend_from_slice(text.as_bytes());
+    p.extend_from_slice(&text);
     p
 }
 
@@ -376,9 +374,9 @@ mod tests {
             align: OsdCaptionAlign::RIGHT,
             format: OsdCaptionFormat::MARKDOWN,
             colour: 0x00A1_B2C3,
-            text: "No signal on **Input 3**".to_owned(),
+            text: "Pas de signal sur **Entr\u{e9}e 3** \u{20ac}".to_owned(),
         };
-        let text = caption.text.clone();
+        let text = b"Pas de signal sur **Entr\xE9e 3** ?";
         let p = build_osd_setting(
             0xA1B2,
             target,
@@ -397,7 +395,7 @@ mod tests {
         assert_eq!(&body[40..42], &[2, 1]);
         assert_eq!(u32_at(body, 42), 0x00A1_B2C3);
         assert_eq!(usize::from(u16_at(body, 46)), text.len());
-        assert_eq!(&body[48..], text.as_bytes(), "the text has no terminator");
+        assert_eq!(&body[48..], text, "Latin-1, with no terminator");
     }
 
     #[test]

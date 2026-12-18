@@ -2182,8 +2182,9 @@ impl Remote {
     ///
     /// `logo` is shown with it: 0 the built-in logo, -1 none, 1 to 5 a logo
     /// slot. `text` is markup of at most
-    /// [`OSD_MESSAGE_TEXT_MAX`](crate::OSD_MESSAGE_TEXT_MAX) bytes, with no
-    /// control character; empty, the logo shows alone.
+    /// [`OSD_MESSAGE_TEXT_MAX`](crate::OSD_MESSAGE_TEXT_MAX) characters,
+    /// with no control character; empty, the logo shows alone. It goes out
+    /// in Latin-1, a character with no printable Latin-1 byte as `?`.
     ///
     /// The unit takes it from management, which this client announces itself
     /// as, and holds it until it restarts. It answers with the message it
@@ -2204,9 +2205,9 @@ impl Remote {
         if priority > OsdMessagePriority::TOP {
             return Err(ControlError::InvalidRequest("no such message priority"));
         }
-        if text.len() > OSD_MESSAGE_TEXT_MAX {
+        if text.chars().count() > OSD_MESSAGE_TEXT_MAX {
             return Err(ControlError::InvalidRequest(
-                "a message of at most 255 bytes",
+                "a message of at most 255 characters",
             ));
         }
         if text.bytes().any(|b| b < 0x20) {

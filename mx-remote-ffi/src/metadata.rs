@@ -37,7 +37,9 @@ const _: () = assert!(MXR_PORT_METADATA_VALUE_LEN == PORT_METADATA_VALUE_MAX + 1
 /// `Sony PlayStation 4`.
 ///
 /// A key is 1 to 31 characters of `A-Z`, `a-z`, `0-9`, `_` and `-`. A value
-/// is 1 to 255 bytes of UTF-8, with no control character, `"` or `\`.
+/// is UTF-8 here, and 1 to 255 characters of printable Latin-1 (U+0020 to
+/// U+007E, U+00A0 to U+00FF) with no `"` or `\`, which the mesh carries one
+/// byte each.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct mxr_port_metadata_field_t {

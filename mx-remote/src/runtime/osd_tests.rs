@@ -515,7 +515,7 @@ fn content_a_unit_would_refuse_is_refused() {
     let accepted = [
         content(128),
         caption_with(&|c| c.font = "f".repeat(31)),
-        caption_with(&|c| c.text = "t".repeat(360)),
+        caption_with(&|c| c.text = "\u{e9}".repeat(360)),
         logo(-1),
         logo(4),
         image(Vec::new(), 100),
@@ -667,7 +667,7 @@ fn a_resend_goes_only_to_a_unit_taking_overlay_syncs() {
 #[test]
 fn a_message_names_the_unit_it_is_for() {
     let m = mesh();
-    let text = "x".repeat(OSD_MESSAGE_TEXT_MAX);
+    let text = "\u{e9}".repeat(OSD_MESSAGE_TEXT_MAX);
     m.remote
         .show_osd_message(m.a, 5, OsdMessagePriority::NORMAL, &text)
         .expect("a message the unit takes");
@@ -687,7 +687,7 @@ fn a_message_names_the_unit_it_is_for() {
     };
     let mut show = head(5, m.a);
     show.extend_from_slice(&[1, 5, 1, 0, 255, 0]);
-    show.extend_from_slice(text.as_bytes());
+    show.extend_from_slice(&[0xE9; OSD_MESSAGE_TEXT_MAX]);
     assert_eq!(sent[0], show);
     let mut clear = head(5, m.b);
     clear.extend_from_slice(&[0; 6]);
@@ -774,7 +774,7 @@ fn a_report_goes_to_the_source_naming_this_client() {
                 state: crate::wire::OsdSyncState::FAILED,
                 written: 3,
                 refused: 1,
-                reason: format!("{}é", "x".repeat(62)),
+                reason: format!("{}é€zw", "x".repeat(60)),
             },
         )
         .expect("sent");
@@ -787,8 +787,9 @@ fn a_report_goes_to_the_source_naming_this_client() {
     assert_eq!(target(p), m.uid(), "the reporting unit");
     assert_eq!(p[20], 2);
     assert_eq!((u16_at(p, 22), u16_at(p, 24)), (3, 1));
-    assert_eq!(&p[26..88], "x".repeat(62).as_bytes());
-    assert_eq!(p[88..], [0, 0], "cut before the character that doesn't fit");
+    assert_eq!(&p[26..86], "x".repeat(60).as_bytes());
+    assert_eq!(&p[86..89], b"\xE9?z", "Latin-1, cut to 63 characters");
+    assert_eq!(p[89..], [0]);
     assert!(matches!(
         m.remote.send_osd_report(
             uid_n(0x7F),

@@ -231,7 +231,7 @@ fn a_setting_is_read_field_by_field() {
     h.feed_as(
         source,
         op::V2IP_OSD_SYNC,
-        &setting_frame(unit, 0, &caption_body(5, "h\u{e9}llo!".as_bytes())),
+        &setting_frame(unit, 0, &caption_body(5, b"h\xE9llo!")),
     );
     h.feed_as(
         source,
@@ -268,7 +268,7 @@ fn a_setting_is_read_field_by_field() {
     assert_eq!(c.format, OsdCaptionFormat::DEFAULT);
     assert_eq!(c.colour, 0x00AB_CDEF);
     // Five bytes of text, of the six that follow.
-    assert_eq!(c.text, "h\u{e9}ll");
+    assert_eq!(c.text, "h\u{e9}llo", "Latin-1");
     assert_eq!(
         seen[1].value,
         OsdSyncValue::Logo(crate::types::OsdLogo {
@@ -400,14 +400,14 @@ fn message_of(h: &Harness, unit: DeviceUid) -> Option<crate::types::OsdMessage> 
 #[test]
 fn a_message_is_read_field_by_field() {
     let (mut h, _, unit) = mesh();
-    let text = b"Input <b>3</b> is back";
+    let text = b"Entr\xE9e <b>3</b> is back";
     h.feed_as(unit, op::V2IP_OSD_SYNC, &message_frame(6, unit, text));
 
     let m = message_of(&h, unit).expect("no message was read");
     assert_eq!(m.flags, OsdMessageFlag::from_bits(0x07));
     assert_eq!(m.logo, -1);
     assert_eq!(m.priority, OsdMessagePriority::TOP);
-    assert_eq!(m.text.as_bytes(), text);
+    assert_eq!(m.text, "Entr\u{e9}e <b>3</b> is back", "Latin-1");
     let changes = |h: &Harness| {
         h.events
             .iter()

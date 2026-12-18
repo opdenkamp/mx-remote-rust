@@ -162,7 +162,7 @@ pub const PORT_METADATA_MAX: usize = 1024;
 /// The longest key of a port's metadata, in characters.
 pub const PORT_METADATA_KEY_MAX: usize = 31;
 
-/// The longest value of a port's metadata, in bytes of UTF-8.
+/// The longest value of a port's metadata, in characters of Latin-1.
 pub const PORT_METADATA_VALUE_MAX: usize = 255;
 
 /// The port metadata key holding a bay's long name.
@@ -174,11 +174,11 @@ pub const PORT_METADATA_VALUE_MAX: usize = 255;
 /// [`Remote::set_port_metadata`]: crate::Remote::set_port_metadata
 pub const PORT_LONG_NAME_KEY: &str = "_name";
 
-/// The shortest long name, in bytes: a name of up to
+/// The shortest long name, in characters: a name of up to
 /// [`BAY_NAME_WIRE_MAX`] is carried whole by every frame.
 pub const PORT_LONG_NAME_MIN: usize = BAY_NAME_WIRE_MAX + 1;
 
-/// The longest long name, in bytes.
+/// The longest long name, in characters.
 pub const PORT_LONG_NAME_MAX: usize = 32;
 
 /// The longest bay name the mesh's other frames carry, in characters: a
@@ -223,8 +223,9 @@ impl MeshPort {
 /// `device_type` set to `Sony PlayStation 4`.
 ///
 /// A key is 1 to [`PORT_METADATA_KEY_MAX`] characters of `A-Z`, `a-z`,
-/// `0-9`, `_` and `-`. A value is 1 to [`PORT_METADATA_VALUE_MAX`] bytes of
-/// UTF-8, with no control character, `"` or `\`.
+/// `0-9`, `_` and `-`. A value is 1 to [`PORT_METADATA_VALUE_MAX`]
+/// characters of printable Latin-1 (U+0020 to U+007E, U+00A0 to U+00FF),
+/// with no `"` or `\`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct PortMetadataField {
     /// The key.
