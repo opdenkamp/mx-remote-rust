@@ -1282,6 +1282,14 @@ impl Remote {
         self.shared.discover()
     }
 
+    /// Sends this client's hello now, as a discover from another device
+    /// does: for a frame this client sends on a device's behalf, such as a
+    /// driver's discover relayed under its own uid, which it never hears.
+    /// The scheduled hellos go on as before.
+    pub fn announce(&self) {
+        self.shared.announce();
+    }
+
     /// The uid of the controller this client joined through its driver
     /// proxy, as the controller is known on its mesh: one of the dedicated
     /// controllers among [`Remote::devices`]. `None` before the controller

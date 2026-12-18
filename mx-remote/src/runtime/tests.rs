@@ -182,6 +182,15 @@ fn a_ping_for_this_client_is_answered_with_a_hello() {
     assert_eq!(tap.opcodes(), vec![op::SYS_HELLO.0], "from a known device");
 }
 
+/// A caller asking for a hello gets one at once, as a discover would.
+#[test]
+fn a_hello_is_sent_on_request() {
+    let (remote, tap) = client(207);
+    tap.clear();
+    remote.announce();
+    assert_eq!(tap.opcodes(), vec![op::SYS_HELLO.0]);
+}
+
 /// A client must not decode its own frames back into the registry.
 #[test]
 fn a_clients_own_frame_is_not_taken_for_a_peers() {
