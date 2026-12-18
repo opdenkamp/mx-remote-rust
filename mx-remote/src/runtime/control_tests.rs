@@ -3660,6 +3660,16 @@ fn a_bay_link_names_both_ends() {
     assert_eq!(&p[22..56], &[0; 34], "empty names clear the link");
 }
 
+/// A linked name fits in 15 characters, however many bytes UTF-8 needs.
+#[test]
+fn a_link_name_counts_characters() {
+    use super::control::link_name_fits;
+    assert!(link_name_fits(&"\u{e9}".repeat(15)));
+    assert!(!link_name_fits(&"\u{e9}".repeat(16)));
+    assert!(!link_name_fits(""));
+    assert!(!link_name_fits("a\0b"));
+}
+
 /// A link goes only to a device that takes one, about a bay it has, and names
 /// only what the bay report can carry back.
 #[test]

@@ -390,6 +390,13 @@ fn unit_link_of(
     ))
 }
 
+/// Whether `name` fits a bay link: the unit's bay report holds a linked
+/// serial or bay name in 16 Latin-1 bytes, NUL included, so 1 to 15
+/// characters without a NUL.
+pub(super) fn link_name_fits(name: &str) -> bool {
+    !name.is_empty() && name.chars().count() < UNIT_LINK_NAME_LEN - 1 && !name.contains('\0')
+}
+
 /// The device behind `uid`, once it is known to be a multiviewer.
 fn multiviewer_of(state: &State, uid: DeviceUid) -> Result<&Device, ControlError> {
     let device = device_of(state, uid)?;
@@ -2469,10 +2476,7 @@ impl Remote {
         self.shared.command(move |state| {
             let (_, far) = bay_of(state, to)?;
             let serial = &device_of(state, to.device)?.hello.serial;
-            // The unit's bay report holds each in 16 bytes, NUL included.
-            let fits =
-                |s: &str| !s.is_empty() && s.len() < UNIT_LINK_NAME_LEN - 1 && !s.contains('\0');
-            if !fits(serial) || !fits(&far.port_name) {
+            if !link_name_fits(serial) || !link_name_fits(&far.port_name) {
                 return Err(ControlError::InvalidRequest(
                     "the linked device's serial or bay name does not fit the report",
                 ));
