@@ -841,3 +841,31 @@ fn a_followed_join_refused_as_not_paired_keeps_the_pairing() {
     let _ = l.receive(AT, &from_controller(2, &proxy(UC, &[5])), now);
     assert_eq!(l.tick(now, fixed), vec![Out::Send(AT, hex(JOIN))]);
 }
+
+/// An approval under a low-order controller key is dropped, even with the
+/// proof anyone can forge for it: the X25519 shared secret is then all
+/// zeros whatever the driver's secret, so the pairing key is public.
+#[test]
+fn an_approval_under_a_low_order_key_is_dropped() {
+    use hkdf::Hkdf;
+    use sha2::Sha256;
+
+    let pd = super::crypto::public_key(&secret());
+    let low = [0u8; 32];
+    let mut salt = pd.to_vec();
+    salt.extend_from_slice(&low);
+    let info = [&b"mxr-proxy-pair"[..], UD.as_bytes(), UC.as_bytes()].concat();
+    let mut public = [0u8; 32];
+    Hkdf::<Sha256>::new(Some(&salt), &[0u8; 32])
+        .expand(&info, &mut public)
+        .expect("32 bytes");
+    let mut approval = vec![9, 0];
+    approval.extend_from_slice(&low);
+    approval.extend_from_slice(&super::crypto::paired_proof(&public, UD, UC));
+
+    let now = Instant::now();
+    let mut l = unpaired();
+    let _ = l.tick(now, fixed);
+    assert_eq!(l.receive(AT, &proxy(UC, &approval), now), vec![]);
+    assert_eq!(l.controller_key(), None);
+}
