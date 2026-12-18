@@ -1,17 +1,16 @@
 // Author: Lars Op den Kamp (lars@opdenkamp-it.nl)
 // Copyright (c) 2026 Op den Kamp IT Solutions
 
-//! The link to a driver proxy, against the contract's published fixtures
-//! (§8) where they reach, and against frames sealed the same way where they
-//! do not.
+//! The link to a driver proxy, against the contract's test vectors where
+//! they reach, and against frames sealed the same way where they do not.
 
 use std::net::Ipv4Addr;
 use std::time::{Duration, Instant};
 
-use super::crypto::tests::{hex, key, nc, nd, UC, UD};
+use super::crypto::tests::{hex, key, nc, nd, pc, secret, UC, UD};
 use super::crypto::{seal, session_key};
 use super::link::{Link, Out, JOIN_TIMEOUT};
-use super::{ProxyJoinStatus, ProxyResult};
+use super::{ProxyConfig, ProxyJoinStatus, ProxyPairStatus, ProxyResult};
 use crate::raw::FrameHeader;
 use crate::wire::{DeviceUid, SendError};
 
@@ -19,24 +18,47 @@ const AT: Ipv4Addr = Ipv4Addr::new(192, 168, 1, 20);
 const MOVED: Ipv4Addr = Ipv4Addr::new(192, 168, 1, 21);
 const MESH: DeviceUid = DeviceUid::from_array([0xC1; 16]);
 
+/// The contract's frames, whole datagrams.
 const JOIN: &str =
-    "50383600d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0590012000101101112131415161718191a1b1c1d1e1f";
+    "50383600d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0590012000102101112131415161718191a1b1c1d1e1f";
 const CHALLENGE: &str = "50383600c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c05900210002101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f";
-const PROOF: &str = "50383600d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d05900410003101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2ff22e793df352fff4d76660875d67c080378813eb426ed89d739ac2eac0c6fa2b";
-const RESULT_0: &str = "50383600c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0590044000400003c101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2fe8dd2bdcf883b25ff4bf51be09abbd2a50cdf385707d5fea765b97767c54a528";
-const INFO_SEALED: &str = "50383600c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c05900430006000000000000000187cdcacbf3e79148c2806b8bdd922cee0af9d74226b7740fa86b1809e05f116a2e3724aeb335b5d4125614eb84803f2022b09e69d1f587e19e84";
-const HELLO_SEALED: &str = "50383600d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d059006700060000000000000001fa977a5a91314acac6ed75a026ef148dc8d95f229f50ed75c0f805dca743ccdbac5abdf7c6203e492ef318491a6b0b05b2b7916615fa247a06c18c9de9b2786b9fc757b80e45812cf36e08389fb623d68a9288a52a3a39d9471e90ad2b1e";
+const PROOF: &str = "50383600d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d05900410003101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2fc741ea4219e28b61acf6d769170f85e4bbb917cc6037e4b143cacfdb79498964";
+const RESULT_0: &str = "50383600c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0590044000400003c101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f5cc199dda79a3c1fe4f4035d99fb0750a80af5ff0c23b0700e562c1838d62c96";
+const INFO_SEALED: &str = "50383600c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c059004300060000000000000001ee171a7131fa91deab463785cf56520cdf24ead97a627562a2ee17a44e23e794a5e4bc81e2d8e803e47a73faa8fcebee40934e268401b35af8ff";
+const HELLO_SEALED: &str = "50383600d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0590067000600000000000000016aa101b4db47405bf52fb011548644769dacb26a56a082128daf9fdcad7931139f56a11e13f1afc877952d9d0c310bd9d6db2f5709a196abb9f89a63dde8902d892336b6088618b33e4e51a1504efba4591d070f75ae3b1b9aa14c45bf17";
+const PAIR_REQUEST: &str = "50383600d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0590055000802675dd574ed7789310b3d2e7681f3790b466c773b1521fecf36577958371ea52f0e486f6d6520417373697374616e740e686173732d6d782d72656d6f74650631352e302e300d686f6d65617373697374616e74";
+const APPROVED: &str = "50383600c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c059004200090079a631eede1bf9c98f12032cdeadd0e7a079398fc786b88cc846ec89af85a51ac276527dbfc9b4a6056d0fee05861570ee813946b50bc1826ab97c9e47ea0292";
+const ANNOUNCE: &str = "50383600c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c059002200000279a631eede1bf9c98f12032cdeadd0e7a079398fc786b88cc846ec89af85a51a";
+/// The driver's hello the contract seals as its first `DATA`.
+const DRIVER_HELLO: &str = "50380100d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d00000360000000000486f6d6520417373697374616e74000000000000000000000000000000000000000000000000000000000000000000000000";
+/// A hello, as the mesh relays one.
 const HELLO: &str = "50380100d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0000036003600486f6d65204173736973742e00000000000000000000000000000000000000000000000000000000000000000000000000000800";
 
+/// The configuration the fixtures were made for.
+fn config(controller_key: Option<[u8; 32]>) -> ProxyConfig {
+    let mut c = ProxyConfig::new(AT, UC, secret(), "Home Assistant");
+    "hass-mx-remote".clone_into(&mut c.application);
+    "15.0.0".clone_into(&mut c.version);
+    "homeassistant".clone_into(&mut c.host);
+    c.controller_key = controller_key;
+    c
+}
+
+/// A link paired with the fixtures' controller key.
 fn link() -> Link {
-    Link::new(key(), UD, UC, AT)
+    config(Some(pc())).link(UD).expect("a link")
+}
+
+/// A link with no controller key pinned.
+fn unpaired() -> Link {
+    config(None).link(UD).expect("a link")
 }
 
 fn fixed() -> Option<[u8; 16]> {
     Some(nd())
 }
 
-/// A link joined with the published nonces, as of `now`.
+/// A link joined with the fixed nonces, as of `now`.
 fn joined(now: Instant) -> Link {
     let mut l = link();
     let _ = l.tick(now, fixed);
@@ -84,10 +106,10 @@ fn hello_from(sender: DeviceUid) -> Vec<u8> {
     f
 }
 
-/// The published join, step by step: `JOIN`, the `PROOF` answering the
+/// The join, step by step: `JOIN`, the `PROOF` answering the
 /// `CHALLENGE`, and a `RESULT 0` taken with its proof.
 #[test]
-fn the_published_join_holds() {
+fn the_join_holds() {
     let now = Instant::now();
     let mut l = link();
     assert_eq!(l.tick(now, fixed), vec![Out::Send(AT, hex(JOIN))]);
@@ -100,20 +122,23 @@ fn the_published_join_holds() {
     assert!(l.joined());
 }
 
-/// The published `INFO` opens, and names the controller on its mesh.
+/// The contract's `INFO` opens, and names the controller on its mesh.
 #[test]
-fn the_published_info_opens() {
+fn the_info_opens() {
     let now = Instant::now();
     let mut l = joined(now);
     assert_eq!(l.receive(AT, &hex(INFO_SEALED), now), vec![]);
     assert_eq!(l.mesh_uid(), Some(MESH));
 }
 
-/// The first frame this client sends seals to the published `DATA`.
+/// The driver's hello seals to the contract's first `DATA`.
 #[test]
-fn the_published_hello_seals() {
+fn the_hello_seals() {
     let mut l = joined(Instant::now());
-    assert_eq!(l.seal(&hex(HELLO)).ok(), Some((AT, hex(HELLO_SEALED))));
+    assert_eq!(
+        l.seal(&hex(DRIVER_HELLO)).ok(),
+        Some((AT, hex(HELLO_SEALED)))
+    );
 }
 
 /// A payload of 1420 bytes is sealed and one of 1421 refused, before it
@@ -140,7 +165,10 @@ fn a_payload_the_controller_would_drop_is_refused() {
             max: 1420
         })
     ));
-    assert_eq!(l.seal(&hex(HELLO)).ok(), Some((AT, hex(HELLO_SEALED))));
+    assert_eq!(
+        l.seal(&hex(DRIVER_HELLO)).ok(),
+        Some((AT, hex(HELLO_SEALED)))
+    );
     assert!(l.seal(&frame(1420)).is_ok());
 }
 
@@ -323,11 +351,11 @@ fn the_controller_ends_a_session() {
 fn other_proxy_frames_inside_data_are_ignored() {
     let now = Instant::now();
     let mut l = joined(now);
-    let mut info_from_other = proxy(uid(9), &[7, 1]);
+    let mut info_from_other = proxy(uid(9), &[7, 2]);
     info_from_other.extend_from_slice(&[0xEE; 16]);
     info_from_other[22..24].copy_from_slice(&18u16.to_le_bytes());
     let leave_from_other = proxy(uid(9), &[5]);
-    let announce = proxy(UC, &[0, 1]);
+    let announce = proxy(UC, &[0, 2]);
     for (i, inner) in [info_from_other, leave_from_other, announce]
         .into_iter()
         .enumerate()
@@ -435,10 +463,10 @@ fn a_join_that_succeeds_clears_the_backoff() {
 
 /// An `INFO` of another version is not read.
 #[test]
-fn only_a_version_1_info_is_read() {
+fn only_a_version_2_info_is_read() {
     let now = Instant::now();
     let mut l = joined(now);
-    let mut info = proxy(UC, &[7, 2]);
+    let mut info = proxy(UC, &[7, 1]);
     info.extend_from_slice(MESH.as_bytes());
     info[22..24].copy_from_slice(&18u16.to_le_bytes());
     let _ = l.receive(AT, &from_controller(2, &info), now);
@@ -486,4 +514,330 @@ fn a_followed_join_fails_quietly_while_a_session_holds() {
             ProxyResult::BAD_PROOF
         ))]
     );
+}
+
+/// What the controller says to a pairing request: `09`, then the status.
+fn pair_status(status: u8) -> Vec<u8> {
+    proxy(UC, &[9, status])
+}
+
+/// An unpaired link asks to pair, with the fixed request, and does not join.
+#[test]
+fn an_unpaired_link_asks_to_pair() {
+    let now = Instant::now();
+    let mut l = unpaired();
+    assert_eq!(l.tick(now, fixed), vec![Out::Send(AT, hex(PAIR_REQUEST))]);
+    assert_eq!(l.controller_key(), None);
+}
+
+/// Requests go every 5 s, every 60 s after the controller refused one, and
+/// every 5 s again while it says it waits.
+#[test]
+fn pairing_requests_are_paced() {
+    let now = Instant::now();
+    let at = |s: u64| now + Duration::from_secs(s);
+    let ask = vec![Out::Send(AT, hex(PAIR_REQUEST))];
+    let mut l = unpaired();
+    let _ = l.tick(now, fixed);
+    assert_eq!(l.tick(at(4), fixed), vec![]);
+    assert_eq!(l.tick(at(5), fixed), ask);
+    assert_eq!(
+        l.receive(AT, &pair_status(2), at(6)),
+        vec![Out::Status(ProxyJoinStatus::Pairing(
+            ProxyPairStatus::REJECTED
+        ))]
+    );
+    assert_eq!(l.tick(at(65), fixed), vec![]);
+    assert_eq!(l.tick(at(66), fixed), ask);
+    let _ = l.receive(AT, &pair_status(1), at(67));
+    assert_eq!(l.tick(at(71), fixed), vec![]);
+    assert_eq!(l.tick(at(72), fixed), ask);
+    assert_eq!(l.tick(at(77), fixed), ask);
+}
+
+/// Each answer is reported once until it changes.
+#[test]
+fn a_pairing_answer_is_reported_once() {
+    let now = Instant::now();
+    let mut l = unpaired();
+    let _ = l.tick(now, fixed);
+    let waiting = vec![Out::Status(ProxyJoinStatus::Pairing(
+        ProxyPairStatus::WAITING,
+    ))];
+    assert_eq!(l.receive(AT, &pair_status(1), now), waiting);
+    assert_eq!(l.receive(AT, &pair_status(1), now), vec![]);
+    let _ = l.receive(AT, &pair_status(3), now);
+    assert_eq!(l.receive(AT, &pair_status(1), now), waiting);
+}
+
+/// A controller silent for 10 s after the first request is reported once.
+#[test]
+fn a_silent_pairing_is_reported_once() {
+    let now = Instant::now();
+    let mut l = unpaired();
+    let _ = l.tick(now, fixed);
+    assert_eq!(
+        l.tick(now + JOIN_TIMEOUT, fixed),
+        vec![
+            Out::Status(ProxyJoinStatus::NoAnswer),
+            Out::Send(AT, hex(PAIR_REQUEST))
+        ]
+    );
+    assert_eq!(
+        l.tick(now + JOIN_TIMEOUT + Duration::from_secs(5), fixed),
+        vec![Out::Send(AT, hex(PAIR_REQUEST))]
+    );
+}
+
+/// Pairing stops unapproved after 10 minutes, and asks again only when told.
+#[test]
+fn pairing_stops_after_ten_minutes() {
+    let now = Instant::now();
+    let mut l = unpaired();
+    let _ = l.tick(now, fixed);
+    let _ = l.receive(AT, &pair_status(1), now);
+    let end = now + Duration::from_secs(600);
+    assert_eq!(
+        l.tick(end - Duration::from_secs(5), fixed),
+        vec![Out::Send(AT, hex(PAIR_REQUEST))]
+    );
+    assert_eq!(
+        l.tick(end, fixed),
+        vec![Out::Status(ProxyJoinStatus::PairingExpired)]
+    );
+    assert_eq!(l.tick(end + Duration::from_secs(60), fixed), vec![]);
+    assert_eq!(
+        l.receive(AT, &hex(APPROVED), end),
+        vec![],
+        "approved after it stopped"
+    );
+    l.pair_again(end);
+    assert_eq!(l.tick(end, fixed), vec![Out::Send(AT, hex(PAIR_REQUEST))]);
+}
+
+/// A controller that speaks another version stops pairing at once.
+#[test]
+fn an_unknown_version_stops_pairing() {
+    let now = Instant::now();
+    let mut l = unpaired();
+    let _ = l.tick(now, fixed);
+    let _ = l.receive(AT, &pair_status(5), now);
+    assert_eq!(l.tick(now + Duration::from_secs(120), fixed), vec![]);
+}
+
+/// An approval with the controller's proof pins its key and joins.
+#[test]
+fn an_approval_pins_the_key_and_joins() {
+    let now = Instant::now();
+    let mut l = unpaired();
+    let _ = l.tick(now, fixed);
+    assert_eq!(
+        l.receive(AT, &hex(APPROVED), now),
+        vec![Out::Status(ProxyJoinStatus::Paired {
+            controller_key: pc()
+        })]
+    );
+    assert_eq!(l.controller_key(), Some(pc()));
+    assert_eq!(l.tick(now, fixed), vec![Out::Send(AT, hex(JOIN))]);
+    assert_eq!(
+        l.receive(AT, &hex(CHALLENGE), now),
+        vec![Out::Send(AT, hex(PROOF))]
+    );
+    let _ = l.receive(AT, &hex(RESULT_0), now);
+    assert!(l.joined());
+}
+
+/// An approval is not taken with a wrong proof, from elsewhere, or cut
+/// short or long.
+#[test]
+fn an_approval_is_taken_only_with_its_proof() {
+    let now = Instant::now();
+    let mut forged = hex(APPROVED);
+    let last = forged.len() - 1;
+    forged[last] ^= 1;
+    let approved = &hex(APPROVED)[FrameHeader::LEN..];
+    let short = proxy(UC, &approved[..approved.len() - 1]);
+    let long = proxy(UC, &[approved, &[0]].concat());
+    let stub = proxy(UC, &[9, 0, 1, 2]);
+    for (from, data) in [
+        (AT, forged),
+        (MOVED, hex(APPROVED)),
+        (AT, short),
+        (AT, long),
+        (AT, stub),
+    ] {
+        let mut l = unpaired();
+        let _ = l.tick(now, fixed);
+        assert_eq!(l.receive(from, &data, now), vec![], "{from}");
+        assert_eq!(l.controller_key(), None);
+    }
+}
+
+/// An approval is not taken while paired.
+#[test]
+fn an_approval_is_not_taken_while_paired() {
+    let now = Instant::now();
+    let mut l = link();
+    let _ = l.tick(now, fixed);
+    assert_eq!(l.receive(AT, &hex(APPROVED), now), vec![]);
+}
+
+/// A revoked pairing asks again with the same key, and takes an approval
+/// only for the pinned controller key, reporting another once.
+#[test]
+fn a_revoked_pairing_asks_again_for_the_pinned_key() {
+    let now = Instant::now();
+    let mut l = joined(now);
+    assert_eq!(
+        l.receive(AT, &proxy(UC, &[4, 6, 0, 0]), now),
+        vec![Out::Status(ProxyJoinStatus::Refused(
+            ProxyResult::NOT_PAIRED
+        ))]
+    );
+    assert_eq!(l.tick(now, fixed), vec![Out::Send(AT, hex(PAIR_REQUEST))]);
+
+    let other = [0x42u8; 32];
+    let mut approval = proxy(UC, &[9, 0]);
+    approval.extend_from_slice(&other);
+    approval.extend_from_slice(&[0; 32]);
+    approval[22..24].copy_from_slice(&66u16.to_le_bytes());
+    let mismatch = vec![Out::Status(ProxyJoinStatus::KeyMismatch {
+        controller_key: other,
+    })];
+    assert_eq!(l.receive(AT, &approval, now), mismatch);
+    assert_eq!(l.receive(AT, &approval, now), vec![], "reported again");
+    assert_eq!(l.controller_key(), Some(pc()));
+
+    let _ = l.receive(AT, &hex(APPROVED), now);
+    assert_eq!(l.tick(now, fixed), vec![Out::Send(AT, hex(JOIN))]);
+}
+
+/// A join refused as not paired starts pairing, with a fresh 10 minutes.
+#[test]
+fn a_join_refused_as_not_paired_starts_pairing() {
+    let now = Instant::now();
+    let mut l = link();
+    let _ = l.tick(now, fixed);
+    let _ = l.receive(AT, &proxy(UC, &[4, 6, 0, 0]), now);
+    assert_eq!(l.tick(now, fixed), vec![Out::Send(AT, hex(PAIR_REQUEST))]);
+}
+
+/// A controller full of joined drivers is joined again after 60 s.
+#[test]
+fn a_full_controller_is_joined_again_after_a_minute() {
+    let now = Instant::now();
+    let mut l = link();
+    let _ = l.tick(now, fixed);
+    let _ = l.receive(AT, &hex(CHALLENGE), now);
+    assert_eq!(
+        l.receive(AT, &proxy(UC, &[4, 7, 0, 0]), now),
+        vec![Out::Status(ProxyJoinStatus::Refused(ProxyResult::FULL))]
+    );
+    assert_eq!(l.tick(now + Duration::from_secs(59), fixed), vec![]);
+    assert_eq!(
+        l.tick(now + Duration::from_secs(60), fixed),
+        vec![Out::Send(AT, hex(JOIN))]
+    );
+}
+
+/// The controller's announcement on the mesh ports says its key, and is
+/// taken only from its uid and address.
+#[test]
+fn the_announcement_says_the_controllers_key() {
+    let now = Instant::now();
+    let mut l = unpaired();
+    assert_eq!(l.overheard(MOVED, &hex(ANNOUNCE), now, fixed), vec![]);
+    let mut other = hex(ANNOUNCE);
+    other[4] ^= 1;
+    assert_eq!(l.overheard(AT, &other, now, fixed), vec![]);
+    assert_eq!(l.controller_key(), None);
+    assert_eq!(l.overheard(AT, &hex(ANNOUNCE), now, fixed), vec![]);
+    assert_eq!(l.controller_key(), Some(pc()));
+}
+
+/// An announcement of another key while one is pinned is reported once and
+/// never taken.
+#[test]
+fn an_announced_key_never_replaces_the_pinned_one() {
+    let now = Instant::now();
+    let mut l = link();
+    let mut announce = proxy(UC, &[0, 2]);
+    announce.extend_from_slice(&[0x42; 32]);
+    announce[22..24].copy_from_slice(&34u16.to_le_bytes());
+    assert_eq!(
+        l.overheard(AT, &announce, now, fixed),
+        vec![Out::Status(ProxyJoinStatus::KeyMismatch {
+            controller_key: [0x42; 32]
+        })]
+    );
+    assert_eq!(l.overheard(AT, &announce, now, fixed), vec![]);
+    assert_eq!(l.controller_key(), Some(pc()));
+}
+
+/// A controller announcing another version of the proxy is reported once
+/// as outdated.
+#[test]
+fn an_outdated_controller_is_reported_once() {
+    let now = Instant::now();
+    let mut l = unpaired();
+    let v1 = proxy(UC, &[0, 1]);
+    assert_eq!(
+        l.overheard(AT, &v1, now, fixed),
+        vec![Out::Status(ProxyJoinStatus::Outdated)]
+    );
+    assert_eq!(l.overheard(AT, &v1, now, fixed), vec![]);
+}
+
+/// A pinned key that makes no pairing key makes no link.
+#[test]
+fn a_low_order_pinned_key_makes_no_link() {
+    assert!(config(Some([0; 32])).link(UD).is_none());
+}
+
+/// A pairing request out of its bounds makes no link.
+#[test]
+fn a_request_out_of_bounds_makes_no_link() {
+    let cases: [fn(&mut ProxyConfig); 6] = [
+        |c| c.name = String::new(),
+        |c| c.name = "n".repeat(33),
+        |c| c.application = "a".repeat(33),
+        |c| c.version = "v".repeat(17),
+        |c| c.host = "h".repeat(33),
+        |c| "dri\nver".clone_into(&mut c.name),
+    ];
+    for (i, change) in cases.iter().enumerate() {
+        let mut c = config(None);
+        change(&mut c);
+        assert!(c.link(UD).is_none(), "case {i}");
+    }
+    let mut c = config(None);
+    c.name = "n".repeat(32);
+    c.version = "v".repeat(16);
+    assert!(c.link(UD).is_some(), "at the bounds");
+}
+
+/// Asking to pair again does nothing while paired or while pairing asks.
+#[test]
+fn pairing_again_waits_for_pairing_to_stop() {
+    let now = Instant::now();
+    let mut l = link();
+    l.pair_again(now);
+    assert_eq!(l.tick(now, fixed), vec![Out::Send(AT, hex(JOIN))]);
+
+    let mut l = unpaired();
+    let _ = l.tick(now, fixed);
+    l.pair_again(now + Duration::from_secs(1));
+    assert_eq!(l.tick(now + Duration::from_secs(1), fixed), vec![]);
+}
+
+/// A followed join refused as not paired while the session holds does not
+/// start pairing: anyone can send that hello, and that refusal.
+#[test]
+fn a_followed_join_refused_as_not_paired_keeps_the_pairing() {
+    let now = Instant::now();
+    let mut l = joined(now);
+    let _ = l.overheard(MOVED, &hello_from(UC), now, fixed);
+    assert_eq!(l.receive(MOVED, &proxy(UC, &[4, 6, 0, 0]), now), vec![]);
+    let _ = l.receive(AT, &from_controller(2, &proxy(UC, &[5])), now);
+    assert_eq!(l.tick(now, fixed), vec![Out::Send(AT, hex(JOIN))]);
 }

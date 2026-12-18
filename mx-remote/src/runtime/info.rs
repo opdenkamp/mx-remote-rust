@@ -60,6 +60,11 @@ pub struct DeviceInfo {
     /// complete from its hello. Anyone can announce under any uid, so this
     /// proves nothing; a join does.
     pub proxy_controller: bool,
+    /// The public key the device's last proxy announcement carried, whose
+    /// fingerprint an installer compares before approving a driver. `None`
+    /// before any, and from a controller announcing a version of the proxy
+    /// a driver of this crate cannot join: it needs an update.
+    pub proxy_key: Option<[u8; 32]>,
     /// The address the device was last heard from.
     pub address: Option<Ipv4Addr>,
     /// Online, offline, booting or rebooting.
@@ -168,6 +173,7 @@ impl DeviceInfo {
             features: device.hello.features,
             dedicated_controller: device.controller_hello.is_some(),
             proxy_controller: device.proxy_controller,
+            proxy_key: device.proxy_key,
             address: device.hello.address,
             status: device.status(now),
             online: device.is_online(now),

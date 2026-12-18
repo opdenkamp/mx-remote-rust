@@ -1,8 +1,8 @@
 // Author: Lars Op den Kamp (lars@opdenkamp-it.nl)
 // Copyright (c) 2026 Op den Kamp IT Solutions
 
-//! A driver's link to a OneIP controller's proxy: the join, the session it
-//! makes, and following the controller to a new address.
+//! A driver's link to a OneIP controller's proxy: pairing, the join, the
+//! session it makes, and following the controller to a new address.
 //!
 //! Nothing here touches a socket or a clock. It takes what arrived and the
 //! time, and says what to send and what to report, so every step of the
@@ -21,10 +21,10 @@ use crate::wire::{DeviceUid, SendError};
 pub(crate) const RELAY_PAYLOAD_MAX: usize = 1420;
 
 use super::crypto::{
-    controller_proof, driver_proof, open, proofs_match, seal, session_key, JoinNonce, Key, Proof,
-    Replay, TAG_LEN,
+    controller_proof, driver_proof, open, paired_proof, pairing_key, proofs_match, seal,
+    session_key, JoinNonce, Key, Proof, Replay, TAG_LEN, X25519,
 };
-use super::{ProxyJoinStatus, ProxyResult};
+use super::{ProxyJoinStatus, ProxyPairStatus, ProxyResult};
 
 /// The `PROXY` opcode.
 const OP_PROXY: u16 = 0x59;
@@ -33,11 +33,11 @@ const PROXY_STAMP: u16 = 0x36;
 /// The opcode of a hello.
 const OP_HELLO: u16 = 0x00;
 /// The proxy's protocol version this client speaks.
-const VERSION: u8 = 1;
+pub(super) const VERSION: u8 = 2;
 
-/// The `PROXY` sub-ops this client sends or takes. Sub-op 0, the
-/// announcement, it takes as a flat client does.
-mod sub {
+/// The `PROXY` sub-ops this client sends or takes.
+pub(super) mod sub {
+    pub(super) const ANNOUNCE: u8 = 0;
     pub(super) const JOIN: u8 = 1;
     pub(super) const CHALLENGE: u8 = 2;
     pub(super) const PROOF: u8 = 3;
@@ -45,6 +45,8 @@ mod sub {
     pub(super) const LEAVE: u8 = 5;
     pub(super) const DATA: u8 = 6;
     pub(super) const INFO: u8 = 7;
+    pub(in super::super) const PAIR_REQUEST: u8 = 8;
+    pub(super) const PAIR_STATUS: u8 = 9;
 }
 
 /// How long a join waits for the controller's answer, from `JOIN` to
@@ -59,6 +61,16 @@ const BACKOFF: [Duration; 4] = [
     Duration::from_secs(40),
     Duration::from_secs(60),
 ];
+
+/// How often a pairing request goes while the controller has not refused
+/// one, and how often once it has.
+const PAIR_FAST: Duration = Duration::from_secs(5);
+const PAIR_SLOW: Duration = Duration::from_secs(60);
+/// How long pairing asks before it stops unapproved: a driver left
+/// unattended does not ask forever.
+const PAIR_FOR: Duration = Duration::from_secs(600);
+/// How long a join waits after the controller said it is full.
+const FULL_WAIT: Duration = Duration::from_secs(60);
 
 /// Where the `DATA` counter sits in a `PROXY` frame, after the header and
 /// the sub-op, and where the sealed part starts.
@@ -101,6 +113,20 @@ struct Session {
     heard: Instant,
 }
 
+/// Pairing under way: asking the controller to approve this driver's key.
+#[derive(Debug)]
+struct Pairing {
+    started: Instant,
+    /// When the next request goes.
+    next: Instant,
+    /// The controller's last answer, reported once each time it changes.
+    answer: Option<ProxyPairStatus>,
+    /// Whether no answer was reported.
+    silence_reported: bool,
+    /// Whether pairing stopped unapproved, until asked to start again.
+    stopped: bool,
+}
+
 /// Failed joins to one address, and when the next may go.
 #[derive(Clone, Copy, Debug)]
 struct Backoff {
@@ -111,7 +137,23 @@ struct Backoff {
 /// The link.
 #[derive(Debug)]
 pub(crate) struct Link {
-    key: Key,
+    /// This driver's X25519 secret.
+    secret: X25519,
+    /// The `PAIR_REQUEST` payload this driver sends.
+    request: Vec<u8>,
+    /// The controller's public key, pinned once paired.
+    pinned: Option<X25519>,
+    /// The pairing key, while one is pinned.
+    key: Option<Key>,
+    /// The controller's public key as its announcement last gave it.
+    announced: Option<X25519>,
+    /// The last key under the controller's uid that was not the pinned
+    /// one, reported once.
+    mismatch: Option<X25519>,
+    /// Whether the controller announced a proxy version this client does
+    /// not speak, reported once.
+    outdated: bool,
+    pairing: Option<Pairing>,
     /// This client's uid, the driver's.
     driver: DeviceUid,
     /// The controller's uplink uid, pinned.
@@ -144,16 +186,30 @@ fn nonce_at(payload: &[u8], at: usize) -> Option<JoinNonce> {
 }
 
 impl Link {
-    /// A link to the controller `controller` at `address`, joined with
-    /// `key` as `driver`.
+    /// A link to the controller `controller` at `address`, as `driver`
+    /// holding `secret`, paired with the controller key `pinned` or pairing
+    /// with `request`. `None` for a pinned key that makes no pairing key.
     pub(crate) fn new(
-        key: Key,
+        secret: X25519,
+        pinned: Option<X25519>,
+        request: Vec<u8>,
         driver: DeviceUid,
         controller: DeviceUid,
         address: Ipv4Addr,
-    ) -> Self {
-        Self {
+    ) -> Option<Self> {
+        let key = match pinned {
+            Some(pc) => Some(pairing_key(&secret, &pc, driver, controller)?),
+            None => None,
+        };
+        Some(Self {
+            secret,
+            request,
+            pinned,
             key,
+            announced: None,
+            mismatch: None,
+            outdated: false,
+            pairing: None,
             driver,
             controller,
             address,
@@ -161,7 +217,13 @@ impl Link {
             pending: None,
             backoff: HashMap::new(),
             mesh_uid: None,
-        }
+        })
+    }
+
+    /// The controller's public key: the pinned one, or else the one its
+    /// announcement gave.
+    pub(crate) fn controller_key(&self) -> Option<X25519> {
+        self.pinned.or(self.announced)
     }
 
     /// Whether a session is up.
@@ -176,7 +238,62 @@ impl Link {
 
     /// Whether a join to `address` may go at `now`.
     fn may_join(&self, address: Ipv4Addr, now: Instant) -> bool {
-        self.pending.is_none() && self.backoff.get(&address).map_or(true, |b| now >= b.next)
+        self.paired()
+            && self.pending.is_none()
+            && self.backoff.get(&address).map_or(true, |b| now >= b.next)
+    }
+
+    /// Whether a key is pinned and the controller has not revoked it.
+    fn paired(&self) -> bool {
+        self.key.is_some() && self.pairing.is_none()
+    }
+
+    /// Starts pairing at `now`, keeping any key pinned.
+    fn start_pairing(&mut self, now: Instant) {
+        self.pairing = Some(Pairing {
+            started: now,
+            next: now,
+            answer: None,
+            silence_reported: false,
+            stopped: false,
+        });
+    }
+
+    /// Starts pairing again after it stopped unapproved. Nothing while
+    /// paired or while pairing still asks.
+    pub(crate) fn pair_again(&mut self, now: Instant) {
+        if self.pairing.as_ref().is_some_and(|p| p.stopped) {
+            self.start_pairing(now);
+        }
+    }
+
+    /// Sends a pairing request if one is due, and reports a controller
+    /// silent for [`JOIN_TIMEOUT`] since pairing started.
+    fn pair(&mut self, now: Instant, out: &mut Vec<Out>) {
+        let Some(p) = self.pairing.as_mut().filter(|p| !p.stopped) else {
+            return;
+        };
+        if now.saturating_duration_since(p.started) >= PAIR_FOR {
+            p.stopped = true;
+            out.push(Out::Status(ProxyJoinStatus::PairingExpired));
+            return;
+        }
+        if p.answer.is_none()
+            && !p.silence_reported
+            && now.saturating_duration_since(p.started) >= JOIN_TIMEOUT
+        {
+            p.silence_reported = true;
+            out.push(Out::Status(ProxyJoinStatus::NoAnswer));
+        }
+        if now < p.next {
+            return;
+        }
+        let fast = matches!(p.answer, None | Some(ProxyPairStatus::WAITING));
+        p.next = now + if fast { PAIR_FAST } else { PAIR_SLOW };
+        out.push(Out::Send(
+            self.address,
+            proxy_frame(self.driver, &self.request),
+        ));
     }
 
     /// Starts a join to `address` with the fresh nonce `nd`.
@@ -193,14 +310,14 @@ impl Link {
     }
 
     /// Ends the join under way as failed, holding off the next one to its
-    /// address.
-    fn fail_join(&mut self, now: Instant) {
+    /// address for at least `wait`.
+    fn fail_join(&mut self, now: Instant, wait: Duration) {
         if let Some(p) = self.pending.take() {
             let b = self.backoff.entry(p.address).or_insert(Backoff {
                 failures: 0,
                 next: now,
             });
-            b.next = now + BACKOFF[b.failures.min(BACKOFF.len() - 1)];
+            b.next = now + BACKOFF[b.failures.min(BACKOFF.len() - 1)].max(wait);
             b.failures += 1;
         }
     }
@@ -222,8 +339,9 @@ impl Link {
     }
 
     /// What is due at `now`: a join that went unanswered fails, a lease
-    /// with nothing from the controller expires, and a link with no session
-    /// joins again, as the backoff allows. `nd` makes a fresh nonce, or
+    /// with nothing from the controller expires, a link with no key pinned
+    /// or its key revoked asks to pair, and one paired with no session joins
+    /// again, as the backoff allows. `nd` makes a fresh nonce, or
     /// none when the host has no entropy to give, and then no join goes.
     pub(crate) fn tick(
         &mut self,
@@ -236,7 +354,7 @@ impl Link {
             .as_ref()
             .is_some_and(|p| now.saturating_duration_since(p.sent) >= JOIN_TIMEOUT)
         {
-            self.fail_join(now);
+            self.fail_join(now, Duration::ZERO);
             self.report_failed_join(ProxyJoinStatus::NoAnswer, &mut out);
         }
         if self
@@ -245,6 +363,12 @@ impl Link {
             .is_some_and(|s| now.saturating_duration_since(s.heard) >= s.lease)
         {
             self.drop_session(ProxyJoinStatus::LeaseExpired, &mut out);
+        }
+        if self.key.is_none() && self.pairing.is_none() {
+            self.start_pairing(now);
+        }
+        if self.session.is_none() {
+            self.pair(now, &mut out);
         }
         if self.session.is_none() && self.may_join(self.address, now) {
             if let Some(nd) = nd() {
@@ -268,14 +392,115 @@ impl Link {
             Some(sub::CHALLENGE) => self.challenge(from, payload, &mut out),
             Some(sub::RESULT) => self.result(from, payload, now, &mut out),
             Some(sub::DATA) => self.data(from, data, now, &mut out),
+            Some(sub::PAIR_STATUS) => self.pair_status(from, payload, now, &mut out),
             _ => {}
         }
         out
     }
 
-    /// Takes a hello or announcement heard on the mesh ports from `from`: a
-    /// hello from the pinned controller at another address starts a join
-    /// there, as the backoff allows, keeping the session until it succeeds.
+    /// The controller's announcement from `from`, which it sends only to the
+    /// mesh ports: its proxy version, and in this version its public key,
+    /// shown before pairing. A key other than
+    /// the pinned one is reported and never taken; so is another version.
+    fn announce(&mut self, from: Ipv4Addr, payload: &[u8], out: &mut Vec<Out>) {
+        if from != self.address {
+            return;
+        }
+        match payload {
+            [sub::ANNOUNCE, VERSION, pc @ ..] => {
+                let Ok(pc) = X25519::try_from(pc) else {
+                    return;
+                };
+                self.announced = Some(pc);
+                self.outdated = false;
+                self.check_pinned(pc, out);
+            }
+            [sub::ANNOUNCE, _, ..] if !self.outdated => {
+                self.outdated = true;
+                out.push(Out::Status(ProxyJoinStatus::Outdated));
+            }
+            _ => {}
+        }
+    }
+
+    /// Whether `pc` is the pinned key, or none is pinned. Another is reported
+    /// once.
+    fn check_pinned(&mut self, pc: X25519, out: &mut Vec<Out>) -> bool {
+        match self.pinned {
+            Some(pinned) if pinned != pc => {
+                if self.mismatch != Some(pc) {
+                    self.mismatch = Some(pc);
+                    out.push(Out::Status(ProxyJoinStatus::KeyMismatch {
+                        controller_key: pc,
+                    }));
+                }
+                false
+            }
+            _ => true,
+        }
+    }
+
+    /// The controller's answer to a pairing request, taken only while
+    /// pairing and only from the address asked.
+    fn pair_status(&mut self, from: Ipv4Addr, payload: &[u8], now: Instant, out: &mut Vec<Out>) {
+        if from != self.address || !self.pairing.as_ref().is_some_and(|p| !p.stopped) {
+            return;
+        }
+        match payload {
+            [sub::PAIR_STATUS, 0, rest @ ..] => {
+                self.approved(rest, out);
+            }
+            &[sub::PAIR_STATUS, status @ 1..=5] => {
+                let status = ProxyPairStatus(status);
+                let Some(p) = self.pairing.as_mut() else {
+                    return;
+                };
+                // A controller that needs another version will not approve
+                // this one however often it is asked.
+                p.stopped = status == ProxyPairStatus::UNKNOWN_VERSION;
+                p.next = if status == ProxyPairStatus::WAITING {
+                    p.next.min(now + PAIR_FAST)
+                } else {
+                    p.next.max(now + PAIR_SLOW)
+                };
+                if p.answer != Some(status) {
+                    p.answer = Some(status);
+                    out.push(Out::Status(ProxyJoinStatus::Pairing(status)));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// An approving `PAIR_STATUS`: the controller's key and its proof that
+    /// it derived the same pairing key. Taken only with that proof, and
+    /// only for the pinned key when one is.
+    fn approved(&mut self, rest: &[u8], out: &mut Vec<Out>) {
+        let pc = rest.get(..32).and_then(|b| X25519::try_from(b).ok());
+        let proof = rest.get(32..).and_then(|b| Proof::try_from(b).ok());
+        let (Some(pc), Some(proof)) = (pc, proof) else {
+            return;
+        };
+        if !self.check_pinned(pc, out) {
+            return;
+        }
+        let Some(key) = pairing_key(&self.secret, &pc, self.driver, self.controller) else {
+            return;
+        };
+        if !proofs_match(&proof, &paired_proof(&key, self.driver, self.controller)) {
+            return;
+        }
+        self.pinned = Some(pc);
+        self.key = Some(key);
+        self.pairing = None;
+        self.backoff.remove(&self.address);
+        out.push(Out::Status(ProxyJoinStatus::Paired { controller_key: pc }));
+    }
+
+    /// Takes a hello or announcement heard on the mesh ports from `from`. A
+    /// hello from the controller at another address starts a join there,
+    /// once paired and as the backoff allows, keeping the session until it
+    /// succeeds. An announcement says the controller's key and version.
     pub(crate) fn overheard(
         &mut self,
         from: Ipv4Addr,
@@ -284,9 +509,17 @@ impl Link {
         nd: impl FnOnce() -> Option<JoinNonce>,
     ) -> Vec<Out> {
         let mut out = Vec::new();
-        let moved = FrameHeader::parse_accepted(data).is_some_and(|h| {
-            h.sender == self.controller && h.opcode == OP_HELLO && from != self.address
-        });
+        let Some(header) = FrameHeader::parse_accepted(data) else {
+            return out;
+        };
+        if header.sender != self.controller {
+            return out;
+        }
+        if header.opcode == OP_PROXY {
+            self.announce(from, &data[FrameHeader::LEN..], &mut out);
+            return out;
+        }
+        let moved = header.opcode == OP_HELLO && from != self.address;
         if moved && self.may_join(from, now) {
             if let Some(nd) = nd() {
                 self.join(from, nd, now, &mut out);
@@ -306,7 +539,10 @@ impl Link {
             return;
         };
         p.nc = Some(nc);
-        let proof = driver_proof(&self.key, &p.nd, &nc, self.driver, self.controller);
+        let Some(key) = self.key else {
+            return;
+        };
+        let proof = driver_proof(&key, &p.nd, &nc, self.driver, self.controller);
         let mut reply = vec![sub::PROOF];
         reply.extend_from_slice(&p.nd);
         reply.extend_from_slice(&nc);
@@ -332,11 +568,22 @@ impl Link {
             }
             return;
         }
+        let wait = if status == ProxyResult::FULL {
+            FULL_WAIT
+        } else {
+            Duration::ZERO
+        };
         if pending_here {
-            self.fail_join(now);
+            self.fail_join(now, wait);
             self.report_failed_join(ProxyJoinStatus::Refused(status), out);
         } else if self.session.as_ref().is_some_and(|s| s.address == from) {
             self.drop_session(ProxyJoinStatus::Refused(status), out);
+        } else {
+            return;
+        }
+        // The controller revoked the pairing: ask again with the same key.
+        if status == ProxyResult::NOT_PAIRED && self.session.is_none() {
+            self.start_pairing(now);
         }
     }
 
@@ -345,11 +592,11 @@ impl Link {
         let Some(p) = self.pending.as_ref() else {
             return;
         };
-        let Some(nc) = p.nc else {
+        let (Some(nc), Some(key)) = (p.nc, self.key) else {
             return;
         };
         let proof: Option<Proof> = payload.get(36..68).and_then(|b| b.try_into().ok());
-        let expected = controller_proof(&self.key, &p.nd, &nc, self.driver, self.controller, lease);
+        let expected = controller_proof(&key, &p.nd, &nc, self.driver, self.controller, lease);
         let valid = nonce_at(payload, 4) == Some(p.nd)
             && nonce_at(payload, 20) == Some(nc)
             && proof.is_some_and(|proof| proofs_match(&proof, &expected));
@@ -359,8 +606,7 @@ impl Link {
         let (address, nd) = (p.address, p.nd);
         self.pending = None;
         self.backoff.remove(&address);
-        let key =
-            |direction| session_key(&self.key, &nd, &nc, self.driver, self.controller, direction);
+        let key = |direction| session_key(&key, &nd, &nc, self.driver, self.controller, direction);
         let lease = Duration::from_secs(u64::from(lease));
         self.session = Some(Session {
             address,

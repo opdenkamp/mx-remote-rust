@@ -194,6 +194,9 @@ pub(crate) struct Device {
     /// Whether the device counts as a proxy controller: it announced a
     /// driver proxy within [`PROXY_ANNOUNCE_WINDOW`].
     pub(crate) proxy_controller: bool,
+    /// The public key the device's last announcement carried, `None` for
+    /// an announcement of another version of the proxy.
+    pub(crate) proxy_key: Option<[u8; 32]>,
     /// The units the device last listed as replaceable, and when its last
     /// frame of that list arrived.
     pub(crate) mesh_replace_units: Option<(MeshReplaceUnits, Instant)>,
@@ -302,6 +305,7 @@ impl Device {
             osd_message_reported: None,
             proxy_announced_at: None,
             proxy_controller: false,
+            proxy_key: None,
             mesh_replace_units: None,
             mesh_config_digest: None,
             controller_hello: None,
@@ -920,10 +924,16 @@ impl Device {
         self.check_online(now, ev);
     }
 
-    /// Takes a driver proxy announcement made at `at`, marking the device a
-    /// proxy controller.
-    pub(crate) fn proxy_announced(&mut self, at: Instant, ev: &mut Vec<Event>) {
+    /// Takes a driver proxy announcement made at `at` carrying `key`,
+    /// marking the device a proxy controller.
+    pub(crate) fn proxy_announced(
+        &mut self,
+        at: Instant,
+        key: Option<[u8; 32]>,
+        ev: &mut Vec<Event>,
+    ) {
         self.proxy_announced_at = Some(at);
+        self.proxy_key = key;
         if !self.proxy_controller {
             self.proxy_controller = true;
             ev.push(Event::ProxyControllerChanged {

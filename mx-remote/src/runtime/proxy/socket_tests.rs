@@ -2,7 +2,7 @@
 // Copyright (c) 2026 Op den Kamp IT Solutions
 
 //! Peer mode over real sockets, against a stand-in controller on loopback:
-//! the join, a frame each way, `INFO`, and `LEAVE` on close.
+//! pairing, the join, a frame each way, `INFO`, and `LEAVE` on close.
 //!
 //! Each stand-in binds its own loopback address on the proxy port and the
 //! clients every address on it, so each takes only what is sent to it.
@@ -12,7 +12,10 @@ use std::net::{Ipv4Addr, SocketAddrV4, UdpSocket};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use super::crypto::{controller_proof, driver_proof, open, seal, session_key};
+use super::crypto::{
+    controller_proof, driver_proof, open, paired_proof, pairing_key, public_key, seal, session_key,
+    Key,
+};
 use super::{ProxyConfig, ProxyJoinStatus};
 use crate::raw::FrameHeader;
 use crate::runtime::tests::hello_datagram;
@@ -22,7 +25,19 @@ use crate::{Config, EventHandler, Remote};
 
 const CONTROLLER: Ipv4Addr = Ipv4Addr::new(127, 0, 0, 2);
 const PORT: u16 = 18830;
-const KEY: [u8; 32] = [0x5C; 32];
+/// The drivers' X25519 secret, and the stand-in controller's.
+const SECRET: [u8; 32] = [0x5C; 32];
+const CONTROLLER_SECRET: [u8; 32] = [0x3A; 32];
+
+/// The stand-in controller's public key.
+fn pc() -> [u8; 32] {
+    public_key(&CONTROLLER_SECRET)
+}
+
+/// The pairing key of `driver` with the stand-in controller `uplink`.
+fn key(driver: DeviceUid, uplink: DeviceUid) -> Key {
+    pairing_key(&SECRET, &pc(), driver, uplink).expect("a pairing key")
+}
 
 #[derive(Default)]
 struct Statuses(Mutex<Vec<ProxyJoinStatus>>);
@@ -73,15 +88,28 @@ fn stand_in(address: Ipv4Addr, port: u16) -> Option<UdpSocket> {
 }
 
 /// A started peer, as `driver`, of the controller `uplink` at `address` on
-/// `port`.
+/// `port`, paired with it.
 fn peer(
     driver: DeviceUid,
     uplink: DeviceUid,
     address: Ipv4Addr,
     port: u16,
 ) -> (Remote, Arc<Statuses>) {
+    peer_pinning(driver, uplink, address, port, Some(pc()))
+}
+
+/// A started peer, as `driver`, of the controller `uplink` at `address` on
+/// `port`, with `controller_key` pinned.
+fn peer_pinning(
+    driver: DeviceUid,
+    uplink: DeviceUid,
+    address: Ipv4Addr,
+    port: u16,
+    controller_key: Option<[u8; 32]>,
+) -> (Remote, Arc<Statuses>) {
     let statuses = Arc::new(Statuses::default());
-    let mut config = ProxyConfig::new(address, uplink, KEY);
+    let mut config = ProxyConfig::new(address, uplink, SECRET, "driver");
+    config.controller_key = controller_key;
     config.port = port;
     let remote = Remote::new(
         Config {
@@ -107,7 +135,7 @@ fn accept_join(
 ) -> (SocketAddrV4, [u8; 16], [u8; 16]) {
     let (join, peer) = next(controller).expect("no JOIN");
     assert_eq!(peer.port(), port, "the JOIN came from another port");
-    assert_eq!(&join[24..26], &[1, 1], "not a JOIN");
+    assert_eq!(&join[24..26], &[1, 2], "not a JOIN");
     let nd: [u8; 16] = join[26..42].try_into().expect("a nonce");
     let nc = [0x3C; 16];
     let mut challenge = vec![2];
@@ -120,12 +148,19 @@ fn accept_join(
     let (proof, _) = next(controller).expect("no PROOF");
     assert_eq!(
         &proof[24 + 33..24 + 65],
-        &driver_proof(&KEY, &nd, &nc, driver, uplink)[..]
+        &driver_proof(&key(driver, uplink), &nd, &nc, driver, uplink)[..]
     );
     let mut result = vec![4, 0, 0, 60];
     result.extend_from_slice(&nd);
     result.extend_from_slice(&nc);
-    result.extend_from_slice(&controller_proof(&KEY, &nd, &nc, driver, uplink, 60));
+    result.extend_from_slice(&controller_proof(
+        &key(driver, uplink),
+        &nd,
+        &nc,
+        driver,
+        uplink,
+        60,
+    ));
     controller
         .send_to(&proxy(uplink, &result), peer)
         .expect("sent");
@@ -140,7 +175,7 @@ fn sealed(
     counter: u64,
     inner: &[u8],
 ) -> Vec<u8> {
-    let c2d = session_key(&KEY, &nd, &nc, driver, uplink, b"c2d");
+    let c2d = session_key(&key(driver, uplink), &nd, &nc, driver, uplink, b"c2d");
     let mut f = proxy(uplink, &[0; 9]);
     f[22..24].copy_from_slice(&((9 + inner.len() + 16) as u16).to_le_bytes());
     f[24] = 6;
@@ -168,7 +203,7 @@ fn a_peer_joins_and_trades_frames_with_its_controller() {
 
     // The client's hello and a discover, sealed, follow the join at once:
     // the discover at start went nowhere, and the next is a minute off.
-    let d2c = session_key(&KEY, &nd, &nc, driver, uplink, b"d2c");
+    let d2c = session_key(&key(driver, uplink), &nd, &nc, driver, uplink, b"d2c");
     let joined_at = std::time::Instant::now();
     let mut hello = None;
     let mut discover = None;
@@ -203,7 +238,7 @@ fn a_peer_joins_and_trades_frames_with_its_controller() {
     );
 
     // The controller relays INFO and a unit's hello.
-    let c2d = session_key(&KEY, &nd, &nc, driver, uplink, b"c2d");
+    let c2d = session_key(&key(driver, uplink), &nd, &nc, driver, uplink, b"c2d");
     let sealed = |counter: u64, inner: &[u8]| {
         let mut f = proxy(uplink, &[0; 9]);
         f[22..24].copy_from_slice(&((9 + inner.len() + 16) as u16).to_le_bytes());
@@ -213,7 +248,7 @@ fn a_peer_joins_and_trades_frames_with_its_controller() {
         f.extend_from_slice(&s);
         f
     };
-    let mut info = proxy(uplink, &[7, 1]);
+    let mut info = proxy(uplink, &[7, 2]);
     info.extend_from_slice(mesh.as_bytes());
     info[22..24].copy_from_slice(&18u16.to_le_bytes());
     controller.send_to(&sealed(1, &info), peer).expect("sent");
@@ -310,4 +345,46 @@ fn peers_in_one_process_share_the_proxy_port() {
         remote.close();
     }
     assert!(heard, "a peer stopped hearing when another closed");
+}
+
+/// An unpaired peer asks to pair from the proxy port, takes the stand-in's
+/// approval, reports the key to keep, and joins with it.
+#[test]
+fn an_unpaired_peer_pairs_and_joins() {
+    const PORT: u16 = 18832;
+    let address = Ipv4Addr::new(127, 0, 0, 5);
+    let controller = stand_in(address, PORT).expect("a loopback address binds");
+    let (driver, uplink) = (uid_n(247), uid_n(248));
+    let (remote, statuses) = peer_pinning(driver, uplink, address, PORT, None);
+
+    let (request, from) = next(&controller).expect("no PAIR_REQUEST");
+    assert_eq!(from.port(), PORT, "the request came from another port");
+    assert_eq!(&request[24..26], &[8, 2], "not a PAIR_REQUEST");
+    assert_eq!(&request[26..58], &public_key(&SECRET)[..]);
+    let mut approval = vec![9, 0];
+    approval.extend_from_slice(&pc());
+    approval.extend_from_slice(&paired_proof(&key(driver, uplink), driver, uplink));
+    controller
+        .send_to(&proxy(uplink, &approval), from)
+        .expect("sent");
+
+    // Requests may still be in flight; the JOIN follows them.
+    let mut join = None;
+    while let Some((frame, from)) = next(&controller) {
+        if frame[24] == 1 {
+            join = Some((frame, from));
+            break;
+        }
+    }
+    let (join, from) = join.expect("no JOIN after the approval");
+    assert_eq!(&join[24..26], &[1, 2], "not a JOIN");
+    let paired = statuses.0.lock().expect("read").clone();
+    remote.close();
+    assert_eq!(
+        paired.first(),
+        Some(&ProxyJoinStatus::Paired {
+            controller_key: pc()
+        })
+    );
+    assert_eq!(from.port(), PORT);
 }

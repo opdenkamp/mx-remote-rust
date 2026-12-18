@@ -3,12 +3,14 @@
 
 //! Peer mode: reaching a mesh through a OneIP controller's driver proxy.
 //!
-//! The controller relays its mesh to one driver on the customer network over
-//! unicast UDP on [`PROXY_PORT`](crate::PROXY_PORT). The driver joins by
-//! proving the driver key the controller's web interface shows, the
-//! controller proves it back, and every frame after that is sealed with
-//! AES-256-GCM, a key per direction. The controller relays each frame
-//! unchanged, by an allow-list towards the mesh.
+//! The controller relays its mesh to drivers on the customer network over
+//! unicast UDP on [`PROXY_PORT`](crate::PROXY_PORT). A driver pairs once:
+//! it sends its X25519 public key, an installer approves it on the
+//! controller, and both derive a pairing key from the two keys. The driver
+//! then joins by proving that key, the controller proves it back, and every
+//! frame after that is sealed with ChaCha20-Poly1305, a key per direction.
+//! The controller relays each frame unchanged, by an allow-list towards the
+//! mesh.
 
 mod crypto;
 mod link;
@@ -41,38 +43,129 @@ pub struct ProxyConfig {
     /// [`on_proxy_controller_changed`](crate::EventHandler::on_proxy_controller_changed)
     /// named. It is pinned, and frames under any other are not taken.
     pub uplink_uid: DeviceUid,
-    /// The driver key, as the controller's web interface shows it.
-    pub key: [u8; 32],
+    /// This driver's X25519 secret key, from
+    /// [`generate_secret`](Self::generate_secret). Keep it: the controller
+    /// approves its public key, and a new one has to be approved again.
+    pub secret: [u8; 32],
+    /// The controller's public key this driver is paired with, as
+    /// [`ProxyJoinStatus::Paired`] gave it, or `None` to pair. Keep it with
+    /// the controller's uplink uid: a controller showing another key under
+    /// that uid is refused.
+    pub controller_key: Option<[u8; 32]>,
+    /// The name the installer sees in the pairing request: 1 to 32 bytes.
+    pub name: String,
+    /// The application asking to pair: up to 32 bytes.
+    pub application: String,
+    /// The application's version: up to 16 bytes.
+    pub version: String,
+    /// The host the application runs on: up to 32 bytes.
+    pub host: String,
     /// The port of the proxy, on both sides:
     /// [`PROXY_PORT`](crate::PROXY_PORT) but for tests and development.
     pub port: u16,
 }
 
 impl ProxyConfig {
-    /// The proxy of the controller `uplink_uid` at `controller`, joined
-    /// with `key`, on [`PROXY_PORT`](crate::PROXY_PORT).
-    pub fn new(controller: Ipv4Addr, uplink_uid: DeviceUid, key: [u8; 32]) -> Self {
+    /// The proxy of the controller `uplink_uid` at `controller`, paired
+    /// with `secret` under `name`, on [`PROXY_PORT`](crate::PROXY_PORT).
+    /// No controller key is pinned yet, and the request names no
+    /// application, version or host.
+    pub fn new(
+        controller: Ipv4Addr,
+        uplink_uid: DeviceUid,
+        secret: [u8; 32],
+        name: impl Into<String>,
+    ) -> Self {
         Self {
             controller,
             uplink_uid,
-            key,
+            secret,
+            controller_key: None,
+            name: name.into(),
+            application: String::new(),
+            version: String::new(),
+            host: String::new(),
             port: PROXY_PORT,
         }
     }
 
-    /// Reads a driver key as the controller's web interface shows it: 64
-    /// hex digits. `None` for anything else.
-    pub fn parse_key(hex: &str) -> Option<[u8; 32]> {
-        let hex = hex.trim();
-        if hex.len() != 64 || !hex.is_ascii() {
-            return None;
-        }
-        let mut key = [0u8; 32];
-        for (i, byte) in key.iter_mut().enumerate() {
-            *byte = u8::from_str_radix(hex.get(2 * i..2 * i + 2)?, 16).ok()?;
-        }
-        Some(key)
+    /// A fresh X25519 secret key for [`secret`](Self::secret), from the
+    /// host's entropy source.
+    pub fn generate_secret() -> io::Result<[u8; 32]> {
+        let mut secret = [0u8; 32];
+        getrandom::getrandom(&mut secret).map_err(|e| io::Error::other(e.to_string()))?;
+        Ok(secret)
     }
+
+    /// This driver's public key, which the controller approves.
+    pub fn public_key(&self) -> [u8; 32] {
+        crypto::public_key(&self.secret)
+    }
+
+    /// A public key's fingerprint, as both sides show it for an installer
+    /// to compare: the first 8 bytes of its SHA-256 as four groups of four
+    /// lowercase hex digits, such as `"67ca 2ffd 6fe9 efab"`.
+    pub fn fingerprint(key: &[u8; 32]) -> String {
+        crypto::fingerprint(key)
+    }
+
+    /// The `PAIR_REQUEST` payload, `None` when a field is out of its
+    /// bounds or holds a control character.
+    fn pair_request(&self) -> Option<Vec<u8>> {
+        let fields = [
+            (&self.name, 1, 32),
+            (&self.application, 0, 32),
+            (&self.version, 0, 16),
+            (&self.host, 0, 32),
+        ];
+        let mut payload = vec![link::sub::PAIR_REQUEST, link::VERSION];
+        payload.extend_from_slice(&self.public_key());
+        for (field, min, max) in fields {
+            if !(min..=max).contains(&field.len()) || field.chars().any(char::is_control) {
+                return None;
+            }
+            payload.push(field.len() as u8);
+            payload.extend_from_slice(field.as_bytes());
+        }
+        Some(payload)
+    }
+
+    /// The link this configuration makes for `driver`, `None` when the
+    /// pairing request is invalid or the pinned key makes no pairing key.
+    fn link(&self, driver: DeviceUid) -> Option<Link> {
+        Link::new(
+            self.secret,
+            self.controller_key,
+            self.pair_request()?,
+            driver,
+            self.uplink_uid,
+            self.controller,
+        )
+    }
+
+    /// Whether this configuration makes a link for `driver`.
+    pub(crate) fn valid_for(&self, driver: DeviceUid) -> bool {
+        self.link(driver).is_some()
+    }
+}
+
+/// How a controller answered a pairing request (`PAIR_STATUS`), short of
+/// approving it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ProxyPairStatus(pub u8);
+
+impl ProxyPairStatus {
+    /// Waiting for an installer to approve it on the controller.
+    pub const WAITING: Self = Self(1);
+    /// An installer rejected it. The controller ignores this key for an
+    /// hour.
+    pub const REJECTED: Self = Self(2);
+    /// The controller's proxy is switched off.
+    pub const PROXY_OFF: Self = Self(3);
+    /// The controller holds as many pairings as it can.
+    pub const FULL: Self = Self(4);
+    /// The controller speaks another version of the proxy. Pairing stops.
+    pub const UNKNOWN_VERSION: Self = Self(5);
 }
 
 /// How a controller answered a join (`RESULT`).
@@ -82,7 +175,7 @@ pub struct ProxyResult(pub u8);
 impl ProxyResult {
     /// Joined.
     pub const JOINED: Self = Self(0);
-    /// The proof was wrong: the driver key is not the controller's.
+    /// The proof was wrong: the pairing key is not the controller's.
     pub const BAD_PROOF: Self = Self(1);
     /// The controller's proxy is switched off.
     pub const PROXY_OFF: Self = Self(2);
@@ -95,16 +188,27 @@ impl ProxyResult {
     pub const NOT_JOINED: Self = Self(4);
     /// The controller speaks another version of the proxy.
     pub const UNKNOWN_VERSION: Self = Self(5);
+    /// The controller has no pairing with this driver's key, or revoked
+    /// it. The client asks to pair again with the same key.
+    pub const NOT_PAIRED: Self = Self(6);
+    /// The controller holds as many drivers joined as it can. The client
+    /// joins again after 60 s.
+    pub const FULL: Self = Self(7);
 }
 
 /// Where a client's join to a controller's driver proxy stands
 /// ([`EventHandler::on_proxy_join_status`](crate::EventHandler::on_proxy_join_status)).
 ///
-/// While not joined, the client joins again: at once after a session ends,
-/// and 10, 20, 40 and then every 60 s after a join to the same address
-/// failed. A join to the controller's new address, started by its hello
-/// while a session holds, reports only its success: anyone can send that
-/// hello.
+/// Until a controller key is pinned, or after the controller revoked the
+/// pairing, the client asks to pair: every 5 s, every 60 s once the
+/// controller refused, and for 10 minutes at most
+/// ([`Remote::proxy_pair`](crate::Remote::proxy_pair) asks again).
+///
+/// Paired but not joined, the client joins again: at once after a session
+/// ends, and 10, 20, 40 and then every 60 s after a join to the same
+/// address failed. A join to the controller's new address, started by its
+/// hello while a session holds, reports only its success: anyone can send
+/// that hello.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ProxyJoinStatus {
@@ -116,12 +220,36 @@ pub enum ProxyJoinStatus {
     },
     /// The controller refused the join, or ended the session.
     Refused(ProxyResult),
-    /// The controller did not answer a join within 10 s.
+    /// The controller did not answer a join, or a first pairing request,
+    /// within 10 s.
     NoAnswer,
     /// Nothing came from the controller for the lease: the session is over.
     LeaseExpired,
     /// The controller ended the session (`LEAVE`).
     Left,
+    /// The controller answered a pairing request without approving it.
+    Pairing(ProxyPairStatus),
+    /// The controller approved this driver's key. Keep `controller_key` as
+    /// [`ProxyConfig::controller_key`]: the client joins with it now, and
+    /// from then on.
+    Paired {
+        /// The controller's public key.
+        controller_key: [u8; 32],
+    },
+    /// Pairing stopped unapproved: after 10 minutes, or on
+    /// [`ProxyPairStatus::UNKNOWN_VERSION`].
+    PairingExpired,
+    /// A key under the controller's uplink uid that is not the pinned one,
+    /// in its announcement or in an approval, which is not taken. A
+    /// controller reset to its factory settings has a new key, and pairing
+    /// with it needs the pinned one cleared.
+    KeyMismatch {
+        /// The key the controller showed.
+        controller_key: [u8; 32],
+    },
+    /// The controller announced a version of the proxy this client does not
+    /// speak: it needs an update.
+    Outdated,
 }
 
 /// A fresh join nonce, `None` when the host has no entropy to give.
@@ -143,17 +271,26 @@ impl Peer {
     /// Opens the proxy port for `config`, as `driver`, sharing it with the
     /// process's other peers on that port.
     pub(super) fn open(config: &ProxyConfig, driver: DeviceUid) -> io::Result<Self> {
+        let link = config
+            .link(driver)
+            .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
         let (socket, inbox) = ProxySocket::open(config.port)?;
         Ok(Self {
             socket,
             inbox: Mutex::new(inbox),
-            link: Mutex::new(Link::new(
-                config.key,
-                driver,
-                config.uplink_uid,
-                config.controller,
-            )),
+            link: Mutex::new(link),
         })
+    }
+
+    /// The controller's public key: the pinned one, or else the one its
+    /// announcement gave.
+    pub(super) fn controller_key(&self) -> Option<[u8; 32]> {
+        lock(&self.link).controller_key()
+    }
+
+    /// Starts pairing again after it stopped unapproved.
+    pub(super) fn pair_again(&self) {
+        lock(&self.link).pair_again(Instant::now());
     }
 
     /// The controller's uid on its mesh, once it has said.
@@ -231,7 +368,7 @@ impl Shared {
     }
 
     /// Takes a datagram the mesh ports overheard: only a hello from the
-    /// pinned controller, which may say it moved.
+    /// pinned controller, which may say it moved, and its announcement.
     pub(super) fn proxy_overheard(&self, peer: &Peer, data: &[u8], from: Ipv4Addr) {
         if FrameHeader::parse(data).is_none() {
             return;

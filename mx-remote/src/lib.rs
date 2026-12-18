@@ -103,7 +103,7 @@ pub use runtime::{
     BayInfo, BayLinkRecord, Config, ControlError, DeviceInfo, DeviceTreeEntry, Remote,
 };
 #[cfg(feature = "proxy")]
-pub use runtime::{ProxyConfig, ProxyJoinStatus, ProxyResult};
+pub use runtime::{ProxyConfig, ProxyJoinStatus, ProxyPairStatus, ProxyResult};
 pub use rx::{lookup_svd, Svd};
 pub use types::*;
 pub use wire::*;

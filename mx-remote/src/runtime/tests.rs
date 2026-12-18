@@ -1783,6 +1783,7 @@ fn peer_config() -> Config {
             Ipv4Addr::new(192, 168, 1, 20),
             uid_n(241),
             [7; 32],
+            "driver",
         )),
         ..Config::default()
     }
@@ -1802,6 +1803,26 @@ fn peer_mode_is_a_driver_alone() {
         |c| c.dedicated_controller = true,
         |c| c.osd_sync = true,
         |c| c.uid = Some(uid_n(241)),
+    ];
+    for (i, change) in refused.iter().enumerate() {
+        let mut config = peer_config();
+        change(&mut config);
+        assert_eq!(
+            Remote::new(config, Arc::new(())).err().map(|e| e.kind()),
+            Some(std::io::ErrorKind::InvalidInput),
+            "case {i}"
+        );
+    }
+}
+
+/// A pairing request out of its bounds, or a pinned controller key that
+/// makes no pairing key, is refused.
+#[cfg(feature = "proxy")]
+#[test]
+fn peer_mode_refuses_an_unusable_pairing() {
+    let refused: [fn(&mut Config); 2] = [
+        |c| c.proxy.as_mut().expect("a proxy").name = String::new(),
+        |c| c.proxy.as_mut().expect("a proxy").controller_key = Some([0; 32]),
     ];
     for (i, change) in refused.iter().enumerate() {
         let mut config = peer_config();

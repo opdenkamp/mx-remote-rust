@@ -13,11 +13,13 @@ use crate::wire::{op, DeviceFeature, DeviceUid};
 
 use super::Harness;
 
-/// The controller's uplink uid in the driver proxy's published fixtures.
+/// The controller's uplink uid.
 const UPLINK: DeviceUid = DeviceUid::from_array([0xC0; 16]);
 
-/// The published `ANNOUNCE`, a whole datagram under [`UPLINK`].
-const ANNOUNCE: &str = "50383600c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0590002000001";
+/// The proxy contract's `ANNOUNCE`, a whole datagram under [`UPLINK`], and the
+/// public key it carries.
+const ANNOUNCE: &str = "50383600c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c059002200000279a631eede1bf9c98f12032cdeadd0e7a079398fc786b88cc846ec89af85a51a";
+const KEY: &str = "79a631eede1bf9c98f12032cdeadd0e7a079398fc786b88cc846ec89af85a51a";
 
 fn hex(s: &str) -> Vec<u8> {
     (0..s.len())
@@ -128,4 +130,21 @@ fn an_announcement_is_no_keep_alive() {
     let before = h.device().last_ping;
     announce(&mut h, Instant::now() + Duration::from_secs(5));
     assert_eq!(h.device().last_ping, before);
+}
+
+/// A version 2 announcement carries the controller's key. Any other
+/// version, or one cut short, still marks a proxy controller, with no key.
+#[test]
+fn an_announcement_carries_the_controllers_key() {
+    let mut h = controller();
+    announce(&mut h, Instant::now());
+    assert_eq!(h.device().proxy_key.map(|k| k.to_vec()), Some(hex(KEY)));
+    let short = &hex(ANNOUNCE)[24..][..33];
+    let mut v1 = hex(ANNOUNCE)[24..].to_vec();
+    v1[1] = 1;
+    for payload in [&[0u8, 1][..], short, &v1] {
+        h.feed(op::PROXY, payload);
+        assert!(h.device().proxy_controller);
+        assert_eq!(h.device().proxy_key, None, "{payload:02x?}");
+    }
 }

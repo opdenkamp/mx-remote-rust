@@ -58,7 +58,7 @@ pub use control::ControlError;
 pub use info::{BayInfo, BayLinkRecord, DeviceInfo, DeviceTreeEntry};
 use osd::OsdSender;
 #[cfg(feature = "proxy")]
-pub use proxy::{ProxyConfig, ProxyJoinStatus, ProxyResult};
+pub use proxy::{ProxyConfig, ProxyJoinStatus, ProxyPairStatus, ProxyResult};
 use schedule::Schedule;
 
 /// The name this client advertises when the caller sets none.
@@ -321,22 +321,25 @@ pub struct Config {
     /// Reach a mesh through a OneIP controller's driver proxy instead of its
     /// endpoints: peer mode.
     ///
-    /// This client joins the controller on [`ProxyConfig::port`] with the
-    /// driver key, and from then on every frame either way goes sealed
-    /// between the two, the controller relaying the mesh to this client and
-    /// this client's frames to the mesh. The join's progress arrives at
-    /// [`EventHandler::on_proxy_join_status`]. Every device then reads the
+    /// This client pairs with the controller on [`ProxyConfig::port`]
+    /// unless [`ProxyConfig::controller_key`] says it is paired, then joins
+    /// it, and from then on every frame either way goes sealed between the
+    /// two, the controller relaying the mesh to this client and this
+    /// client's frames to the mesh. Pairing's and the join's progress
+    /// arrive at [`EventHandler::on_proxy_join_status`]. Every device then reads the
     /// controller's address as its own
     /// ([`DeviceInfo::address`](crate::DeviceInfo::address)), and the
     /// controller itself, on its mesh, is [`Remote::proxy_mesh_uid`].
     ///
-    /// The mesh ports only listen, for a hello from the controller at
-    /// another address. Nothing heard there reaches the registry.
+    /// The mesh ports only listen, for the controller's announcement and
+    /// for its hello from another address. Nothing heard there reaches the
+    /// registry.
     ///
     /// [`Remote::new`] refuses it beside [`Config::target_ip`],
     /// [`Config::announce_interfaces`], [`Config::mesh_device`],
     /// [`Config::dedicated_controller`] or [`Config::osd_sync`], and under
-    /// the controller's own uid. Overlay syncs and previews are refused:
+    /// the controller's own uid, and with a pairing request out of the
+    /// bounds [`ProxyConfig`] sets. Overlay syncs and previews are refused:
     /// the controller is the mesh's overlay source and drops them. Overlay
     /// messages pass.
     #[cfg(feature = "proxy")]
@@ -567,6 +570,12 @@ impl Remote {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidInput,
                         "peer mode reaches a mesh as a driver alone",
+                    ));
+                }
+                if !proxy.valid_for(uid) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "the pairing request is out of bounds, or the controller key is unusable",
                     ));
                 }
                 true
@@ -1287,6 +1296,25 @@ impl Remote {
     #[cfg(feature = "proxy")]
     pub fn proxy_joined(&self) -> bool {
         self.shared.peer().is_some_and(|p| p.joined())
+    }
+
+    /// The public key of the controller this client pairs or is paired
+    /// with ([`Config::proxy`]): the pinned one, or else the one the
+    /// controller's announcement gave, for an installer to compare its
+    /// [`ProxyConfig::fingerprint`] before approving.
+    #[cfg(feature = "proxy")]
+    pub fn proxy_controller_key(&self) -> Option<[u8; 32]> {
+        self.shared.peer().and_then(|p| p.controller_key())
+    }
+
+    /// Starts pairing with the controller again after it stopped unapproved
+    /// ([`ProxyJoinStatus::PairingExpired`]). Nothing while paired or while
+    /// pairing still asks.
+    #[cfg(feature = "proxy")]
+    pub fn proxy_pair(&self) {
+        if let Some(peer) = self.shared.peer() {
+            peer.pair_again();
+        }
     }
 }
 

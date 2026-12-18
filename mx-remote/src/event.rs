@@ -160,10 +160,12 @@ macro_rules! events {
                 self.on_mesh_frame(frame, direction, endpoint);
             }
 
-            /// Where this client's join to a controller's driver proxy stands
-            /// ([`Config::proxy`](crate::Config::proxy)): called on every
-            /// answer to a join, when a join goes unanswered, and when a
-            /// session ends.
+            /// Where this client's pairing with and join to a controller's
+            /// driver proxy stand ([`Config::proxy`](crate::Config::proxy)):
+            /// called on every answer to a join, on each change in the answer
+            /// to a pairing request, when either goes unanswered, when
+            /// pairing stops, when a session ends, and when the controller
+            /// shows a key or version this client does not take.
             #[cfg(feature = "proxy")]
             fn on_proxy_join_status(&self, status: crate::ProxyJoinStatus) {}
 
