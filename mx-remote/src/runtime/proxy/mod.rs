@@ -31,6 +31,11 @@ use super::{lock, Shared};
 
 /// How a client reaches a mesh through a OneIP controller's driver proxy
 /// ([`Config::proxy`](crate::Config::proxy)).
+///
+/// The four texts of the pairing request, [`name`](Self::name) to
+/// [`host`](Self::host), go out in Latin-1, one byte per character, and
+/// hold only its printable characters: U+0020 to U+007E and U+00A0 to
+/// U+00FF. Their bounds count characters.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct ProxyConfig {
@@ -52,13 +57,14 @@ pub struct ProxyConfig {
     /// the controller's uplink uid: a controller showing another key under
     /// that uid is refused.
     pub controller_key: Option<[u8; 32]>,
-    /// The name the installer sees in the pairing request: 1 to 32 bytes.
+    /// The name the installer sees in the pairing request: 1 to 32
+    /// characters.
     pub name: String,
-    /// The application asking to pair: up to 32 bytes.
+    /// The application asking to pair: up to 32 characters.
     pub application: String,
-    /// The application's version: up to 16 bytes.
+    /// The application's version: up to 16 characters.
     pub version: String,
-    /// The host the application runs on: up to 32 bytes.
+    /// The host the application runs on: up to 32 characters.
     pub host: String,
     /// The port of the proxy, on both sides:
     /// [`PROXY_PORT`](crate::PROXY_PORT) but for tests and development.
@@ -110,7 +116,7 @@ impl ProxyConfig {
     }
 
     /// The `PAIR_REQUEST` payload, `None` when a field is out of its
-    /// bounds or holds a control character.
+    /// bounds or holds a character outside printable Latin-1.
     fn pair_request(&self) -> Option<Vec<u8>> {
         let fields = [
             (&self.name, 1, 32),
@@ -121,11 +127,12 @@ impl ProxyConfig {
         let mut payload = vec![link::sub::PAIR_REQUEST, link::VERSION];
         payload.extend_from_slice(&self.public_key());
         for (field, min, max) in fields {
-            if !(min..=max).contains(&field.len()) || field.chars().any(char::is_control) {
+            let latin1 = field.chars().map(latin1).collect::<Option<Vec<u8>>>()?;
+            if !(min..=max).contains(&latin1.len()) {
                 return None;
             }
-            payload.push(field.len() as u8);
-            payload.extend_from_slice(field.as_bytes());
+            payload.push(latin1.len() as u8);
+            payload.extend_from_slice(&latin1);
         }
         Some(payload)
     }
@@ -147,6 +154,13 @@ impl ProxyConfig {
     pub(crate) fn valid_for(&self, driver: DeviceUid) -> bool {
         self.link(driver).is_some()
     }
+}
+
+/// `c` as its Latin-1 byte, `None` unless printable: C0 and C1 controls,
+/// DEL and anything past U+00FF have none.
+fn latin1(c: char) -> Option<u8> {
+    let b = u8::try_from(u32::from(c)).ok()?;
+    matches!(b, 0x20..=0x7E | 0xA0..=0xFF).then_some(b)
 }
 
 /// How a controller answered a pairing request (`PAIR_STATUS`), short of

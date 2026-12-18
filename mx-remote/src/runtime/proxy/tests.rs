@@ -797,13 +797,20 @@ fn a_low_order_pinned_key_makes_no_link() {
 /// A pairing request out of its bounds makes no link.
 #[test]
 fn a_request_out_of_bounds_makes_no_link() {
-    let cases: [fn(&mut ProxyConfig); 6] = [
+    let cases: [fn(&mut ProxyConfig); 13] = [
         |c| c.name = String::new(),
         |c| c.name = "n".repeat(33),
         |c| c.application = "a".repeat(33),
         |c| c.version = "v".repeat(17),
         |c| c.host = "h".repeat(33),
         |c| "dri\nver".clone_into(&mut c.name),
+        |c| "dri\u{7f}ver".clone_into(&mut c.application),
+        |c| "caf\u{9f}".clone_into(&mut c.version),
+        |c| "h\u{1f}st".clone_into(&mut c.host),
+        |c| "\u{80}".clone_into(&mut c.name),
+        |c| "\u{100}".clone_into(&mut c.name),
+        |c| "\u{20ac}".clone_into(&mut c.name),
+        |c| c.name = "\u{e9}".repeat(33),
     ];
     for (i, change) in cases.iter().enumerate() {
         let mut c = config(None);
@@ -814,6 +821,28 @@ fn a_request_out_of_bounds_makes_no_link() {
     c.name = "n".repeat(32);
     c.version = "v".repeat(16);
     assert!(c.link(UD).is_some(), "at the bounds");
+    for ends in [" ~", "\u{a0}\u{ff}"] {
+        let mut c = config(None);
+        ends.clone_into(&mut c.name);
+        assert!(c.link(UD).is_some(), "at the ends of {ends:?}");
+    }
+    let mut c = config(None);
+    c.name = "\u{e9}".repeat(32);
+    assert!(
+        c.link(UD).is_some(),
+        "32 characters of two UTF-8 bytes each"
+    );
+}
+
+/// A pairing text goes out in Latin-1: one byte per character, counted
+/// in characters.
+#[test]
+fn a_pairing_text_goes_out_in_latin1() {
+    let mut c = config(None);
+    "Caf\u{e9} \u{ff}".clone_into(&mut c.name);
+    let request = c.pair_request().expect("printable Latin-1");
+    let name = &request[2 + 32..];
+    assert_eq!(&name[..7], &[6, b'C', b'a', b'f', 0xE9, b' ', 0xFF]);
 }
 
 /// Asking to pair again does nothing while paired or while pairing asks.
