@@ -1907,3 +1907,34 @@ fn peer_mode_takes_nothing_from_the_mesh_ports() {
     );
     assert!(remote.device(unit).is_none());
 }
+
+/// Behind a OneIP's proxy, the OneIP is both the controller joined and a
+/// unit with bays. Its hello relayed inside `DATA` registers it at the
+/// controller's address like any unit: not marked a proxy controller,
+/// even with its announcement heard on the mesh ports, and so not
+/// configured before its bays arrive.
+#[cfg(feature = "proxy")]
+#[test]
+fn a_oneip_behind_its_own_proxy_is_a_unit() {
+    let remote = Remote::new(peer_config(), Arc::new(())).expect("a peer");
+    let oneip = uid_n(241);
+    let address = Ipv4Addr::new(192, 168, 1, 20);
+    let _ =
+        remote
+            .shared
+            .process_datagram_on(&hello_datagram(oneip, "OneIP", "EP0241"), address, None);
+    let mut announce = vec![0, 2];
+    announce.extend_from_slice(&[0x42; 32]);
+    remote.shared.receive_on(
+        &datagram(oneip, op::PROXY, 0x36, &announce),
+        address,
+        Path::Multicast,
+        Some(Path::Multicast),
+    );
+    let info = remote
+        .device(oneip)
+        .expect("registered from the relayed hello");
+    assert_eq!(info.address, Some(address));
+    assert!(!info.proxy_controller, "marked a proxy controller");
+    assert!(!info.configuration_complete, "complete before its bays");
+}
