@@ -471,7 +471,10 @@ fn closing_the_client_closes_its_previews() {
     assert!(started.elapsed() < SETTLE, "no wait once closed");
 }
 
+/// Linux-only: the endpoint is pinned to lo by its name, which the tests look
+/// up on Linux alone.
 #[test]
+#[cfg(target_os = "linux")]
 fn a_new_local_address_is_a_new_join() {
     // Named by interface, so the endpoint stays on lo whatever address is
     // selected, and to one unicast target, which needs no broadcast address.
@@ -494,6 +497,7 @@ fn a_new_local_address_is_a_new_join() {
 
 /// The port [`a_new_local_address_is_a_new_join`] reopens its endpoint on,
 /// which no other test sends to.
+#[cfg(target_os = "linux")]
 const MOVED_PORT: u16 = 18828;
 
 #[test]
