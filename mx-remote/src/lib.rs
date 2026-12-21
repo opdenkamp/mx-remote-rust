@@ -78,6 +78,8 @@
 #[cfg(feature = "auth")]
 mod auth;
 mod event;
+#[cfg(any(feature = "auth", feature = "proxy"))]
+mod preview_cipher;
 pub mod raw;
 mod runtime;
 
@@ -92,9 +94,11 @@ mod wire;
 pub use auth::{
     auth_key_id, AuthEvent, AuthMode, AuthStore, CarryFrame, ClaimCode, FileAuthStore,
     InvalidClaimCode, InvalidPairingCode, KeysLost, MeshLogin, MoveGrant, PairFlags, PairKey,
-    Pairing, PairingCode, PasswordSalt, PreviewCipher, PreviewStreamKey,
+    Pairing, PairingCode, PasswordSalt,
 };
 pub use event::{Event, EventHandler};
+#[cfg(any(feature = "auth", feature = "proxy"))]
+pub use preview_cipher::{PreviewCipher, PreviewStreamKey};
 #[cfg(feature = "auth")]
 pub use runtime::{
     AuthFrame, AuthJoin, AuthPeer, AuthResend, AuthStatus, CarryPage, KeyControllerState,

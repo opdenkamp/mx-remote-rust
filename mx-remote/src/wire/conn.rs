@@ -580,6 +580,19 @@ pub(crate) fn open_preview(
     Ok(socket.into())
 }
 
+/// A receive-only socket on `address` and a port the system picks, for a
+/// OneIP unit's live preview relayed by a controller's driver proxy.
+#[cfg(feature = "proxy")]
+pub(crate) fn open_relay(address: Ipv4Addr, read_timeout: Duration) -> io::Result<UdpSocket> {
+    #[cfg(test)]
+    loopback_only(address);
+    let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
+    let _ = socket.set_recv_buffer_size(PREVIEW_RECV_BUFFER);
+    socket.bind(&SockAddr::from(SocketAddrV4::new(address, 0)))?;
+    socket.set_read_timeout(Some(read_timeout))?;
+    Ok(socket.into())
+}
+
 /// Pins the socket to one interface, for an interface that has no address to
 /// select it by.
 ///
@@ -675,6 +688,13 @@ mod tests {
         let lo = netif::name_holding(Ipv4Addr::LOCALHOST).expect("lo has a name");
         let to = SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, PORT);
         let _ = Announcer::new(lo).send(b"x", &[Reach::To(to)]);
+    }
+
+    #[test]
+    #[cfg(feature = "proxy")]
+    #[should_panic(expected = "off loopback")]
+    fn a_test_opens_no_relay_off_loopback() {
+        let _ = open_relay(ELSEWHERE, READ_TIMEOUT);
     }
 
     #[test]

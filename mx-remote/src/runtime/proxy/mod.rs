@@ -25,6 +25,9 @@ use std::time::{Duration, Instant};
 use crate::raw::FrameHeader;
 use crate::wire::{latin1, DeviceUid, SendError, Wrap, PROXY_PORT};
 
+#[cfg(all(test, target_os = "linux"))]
+pub(super) use self::link::PreviewKey;
+pub(super) use self::link::{preview_close, preview_open, PreviewAnswer};
 use self::link::{Link, Out};
 use self::socket::{Datagram, ProxySocket};
 use super::{lock, Shared};
@@ -310,6 +313,13 @@ impl Peer {
         lock(&self.link).joined()
     }
 
+    /// Sends the `PROXY` frame `payload` to the controller, sealed:
+    /// whether a session was up to send it on and the send went.
+    pub(super) fn send_proxy(&self, payload: &[u8]) -> bool {
+        let sealed = lock(&self.link).seal_proxy(payload);
+        sealed.is_ok_and(|(address, datagram)| self.socket.send_to(&datagram, address).is_ok())
+    }
+
     /// Ends the session, telling the controller.
     pub(super) fn leave(&self) {
         let leave = lock(&self.link).leave();
@@ -343,13 +353,16 @@ impl Shared {
                 Out::Frame(from, frame) => {
                     let _ = self.process_datagram_on(&frame, from, None);
                 }
+                Out::Preview(from, answer) => self.preview_answer(from, answer),
             }
         }
         // A new session: the mesh learns of this client and is asked for
-        // everything, as on a flat network at start.
+        // everything, as on a flat network at start, and the controller for
+        // every preview open.
         if joined {
             self.announce();
             let _ = self.discover();
+            self.pull_previews(peer, Instant::now(), true);
         }
     }
 
@@ -372,6 +385,7 @@ impl Shared {
     pub(super) fn proxy_tick(&self, peer: &Peer, now: Instant) {
         let outs = lock(&peer.link).tick(now, nonce);
         self.carry_out(peer, outs);
+        self.pull_previews(peer, now, false);
     }
 
     /// Takes a datagram the mesh ports overheard: only a hello from the

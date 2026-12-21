@@ -898,3 +898,98 @@ fn an_approval_under_a_low_order_key_is_dropped() {
     assert_eq!(l.receive(AT, &proxy(UC, &approval), now), vec![]);
     assert_eq!(l.controller_key(), None);
 }
+
+/// The live preview's sub-ops, byte for byte as mx-remote-python builds them
+/// for a unit 10×16 and relay port 50000. Its builder and this one are two
+/// readings of one layout: they rule out a slip, not a shared misreading.
+mod preview {
+    use super::super::link::{preview_close, preview_open, PreviewAnswer, PreviewKey};
+    use super::*;
+    use std::net::SocketAddrV4;
+
+    const UNIT: DeviceUid = DeviceUid::from_array([0x10; 16]);
+    const OPEN: &str = "0a0310101010101010101010101010101010c350";
+    const CLOSE: &str = "0c0310101010101010101010101010101010";
+    const KEY_ENCRYPTED: &str = "0b0310101010101010101010101010101010\
+        0000ef010203c368a1a2a3a4a5a6a7a8b0b1b2b3b4b5b6b7b8b9babbbcbdbebf\
+        00000007c1c2c3c4c5c6c7c801d0d1d2d3d4d5d6d7d8d9dadbdcdddedf";
+    const KEY_UNKNOWN_UNIT: &str = "0b03101010101010101010101010101010100200000000000000";
+
+    #[test]
+    fn open_and_close_are_built_byte_for_byte() {
+        assert_eq!(preview_open(UNIT, 50000), hex(OPEN));
+        assert_eq!(preview_close(UNIT), hex(CLOSE));
+    }
+
+    /// `PREVIEW_KEY` from the controller, sealed in `DATA`, and what the link
+    /// makes of it.
+    fn answered(payload: &[u8], sender: DeviceUid) -> Vec<Out> {
+        let now = Instant::now();
+        let mut l = joined(now);
+        l.receive(AT, &from_controller(1, &proxy(sender, payload)), now)
+    }
+
+    #[test]
+    fn an_encrypted_answer_reads_field_for_field() {
+        let expected = PreviewAnswer {
+            unit: UNIT,
+            status: 0,
+            relayed: false,
+            group: Some(SocketAddrV4::new(Ipv4Addr::new(239, 1, 2, 3), 50024)),
+            key: Some(PreviewKey {
+                key_id: core::array::from_fn(|i| 0xA1 + i as u8),
+                key_generator: core::array::from_fn(|i| 0xB0 + i as u8),
+                key_version: 7,
+                iv: core::array::from_fn(|i| 0xC1 + i as u8),
+                full_id: 1,
+                stream_key: core::array::from_fn(|i| 0xD0 + i as u8),
+            }),
+        };
+        assert_eq!(
+            answered(&hex(KEY_ENCRYPTED), UC),
+            vec![Out::Preview(AT, expected)]
+        );
+    }
+
+    #[test]
+    fn an_answer_with_no_group_has_none() {
+        let outs = answered(&hex(KEY_UNKNOWN_UNIT), UC);
+        let [Out::Preview(_, a)] = &outs[..] else {
+            panic!("not taken: {outs:?}");
+        };
+        assert_eq!(
+            (a.status, a.relayed, a.group, a.key),
+            (2, false, None, None)
+        );
+    }
+
+    /// Taken only from the controller's uplink uid, at version 3, and whole.
+    #[test]
+    fn an_answer_is_taken_only_whole_from_the_controller() {
+        let encrypted = hex(KEY_ENCRYPTED);
+        assert_eq!(answered(&encrypted, uid(0x77)), vec![], "another sender");
+        let mut v2 = encrypted.clone();
+        v2[1] = 2;
+        assert_eq!(answered(&v2, UC), vec![], "version 2");
+        let short = &encrypted[..encrypted.len() - 1];
+        assert_eq!(answered(short, UC), vec![], "cut short");
+        let mut relayed = hex(KEY_UNKNOWN_UNIT);
+        relayed[19] = 1;
+        let outs = answered(&relayed, UC);
+        assert!(matches!(&outs[..], [Out::Preview(_, a)] if a.relayed));
+    }
+
+    /// A driver sends both sealed, inside `DATA`.
+    #[test]
+    fn open_goes_sealed() {
+        let now = Instant::now();
+        let mut l = joined(now);
+        let (at, datagram) = l.seal_proxy(&preview_open(UNIT, 50000)).expect("joined");
+        assert_eq!(at, AT);
+        let d2c = session_key(&key(), &nd(), &nc(), UD, UC, b"d2c");
+        let counter = u64::from_be_bytes(datagram[25..33].try_into().expect("8"));
+        let inner = super::super::crypto::open(&d2c, counter, &datagram[..33], &datagram[33..])
+            .expect("opens");
+        assert_eq!(inner, proxy(UD, &hex(OPEN)));
+    }
+}

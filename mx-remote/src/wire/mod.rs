@@ -67,6 +67,8 @@ pub(crate) use bayconfig::{parse_bay_config, BayConfig, BAY_CONFIG_SIZE};
 pub(crate) use conn::arrived_on;
 #[cfg(test)]
 pub(crate) use conn::loopback_only;
+#[cfg(feature = "proxy")]
+pub(crate) use conn::open_relay;
 pub(crate) use conn::{is_timeout, open_preview, Announcer, Conn, Path, Reach};
 pub(crate) use controller::*;
 pub(crate) use frame::{Frame, DEVICE_NAME_LEN, FW_VERSION_LEN};

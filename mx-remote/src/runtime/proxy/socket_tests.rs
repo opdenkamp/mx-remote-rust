@@ -16,6 +16,7 @@ use super::crypto::{
     controller_proof, driver_proof, open, paired_proof, pairing_key, public_key, seal, session_key,
     Key,
 };
+use super::{preview_close, preview_open};
 use super::{ProxyConfig, ProxyJoinStatus};
 use crate::raw::FrameHeader;
 use crate::runtime::tests::hello_datagram;
@@ -388,4 +389,161 @@ fn an_unpaired_peer_pairs_and_joins() {
         })
     );
     assert_eq!(from.port(), PORT);
+}
+
+/// A frame the stand-in `controller` reads from the driver, opened under
+/// `d2c`, whose payload is a `PROXY` sub-op among `subs`: `None` once
+/// nothing arrives for two seconds.
+fn next_proxy(controller: &UdpSocket, d2c: &Key, subs: &[u8]) -> Option<Vec<u8>> {
+    while let Some((data, _)) = next(controller) {
+        let counter = u64::from_be_bytes(data.get(25..33)?.try_into().ok()?);
+        let Some(inner) = open(d2c, counter, &data[..33], &data[33..]) else {
+            continue;
+        };
+        let header = FrameHeader::parse_accepted(&inner)?;
+        let payload = inner[FrameHeader::LEN..].to_vec();
+        if header.opcode == 0x59 && payload.first().is_some_and(|s| subs.contains(s)) {
+            return Some(payload);
+        }
+    }
+    None
+}
+
+/// A preview through the proxy, end to end: the driver asks with the port
+/// of its relay socket, the stand-in answers that it relays the preview in
+/// the clear and sends a picture there from its own address, and the last
+/// handle closing tells it so.
+#[test]
+fn a_preview_is_asked_for_and_relayed() {
+    const PORT: u16 = 18836;
+    let address = Ipv4Addr::new(127, 0, 0, 6);
+    let controller = stand_in(address, PORT).expect("a loopback address binds");
+    let (driver, uplink, unit) = (uid_n(230), uid_n(231), uid_n(232));
+    let (remote, _) = peer(driver, uplink, address, PORT);
+    let (to, nd, nc) = accept_join(&controller, PORT, driver, uplink);
+    let d2c = session_key(&key(driver, uplink), &nd, &nc, driver, uplink, b"d2c");
+    let hello = crate::testing::datagram(
+        unit,
+        crate::wire::op::SYS_HELLO,
+        0x30,
+        &crate::testing::hello_payload(
+            0x30,
+            "Unit",
+            "P9SN00000232",
+            "5.1.9",
+            crate::wire::DeviceFeature::V2IP_SOURCE,
+        ),
+    );
+    controller
+        .send_to(&sealed(driver, uplink, (nd, nc), 1, &hello), to)
+        .expect("sent");
+    assert!(wait_for(|| remote.device(unit).is_some()), "no unit");
+
+    let preview = remote.open_v2ip_preview(unit).expect("a OneIP unit");
+    let open_ = next_proxy(&controller, &d2c, &[10]).expect("no PREVIEW_OPEN");
+    assert_eq!(&open_[..18], &preview_open(unit, 0)[..18]);
+    let relay_port = u16::from_be_bytes([open_[18], open_[19]]);
+    assert_ne!(relay_port, 0, "no relay port offered");
+
+    let mut answer = vec![11, 3];
+    answer.extend_from_slice(unit.as_bytes());
+    answer.extend_from_slice(&[1, 1, 239, 1, 2, 3, 0xC3, 0x68]);
+    controller
+        .send_to(
+            &sealed(driver, uplink, (nd, nc), 2, &proxy(uplink, &answer)),
+            to,
+        )
+        .expect("sent");
+    assert!(
+        wait_for(|| preview.joined_at().is_some()),
+        "the answer was not taken"
+    );
+    let mut picture = vec![0x80, 0x9A, 0, 1, 0, 0, 0, 1, 0x11, 0x22, 0x33, 0x44];
+    picture.extend_from_slice(&[0, 0, 0, 0, 0x01, 0x32, 0x28, 0x20, 0x5A]);
+    controller
+        .send_to(&picture, (Ipv4Addr::LOCALHOST, relay_port))
+        .expect("sent");
+    let frame = preview.next_frame(0, Duration::from_secs(2));
+
+    // A changed report from the unit asks again at once, well inside the
+    // 5 s pull.
+    let reported = std::time::Instant::now();
+    remote
+        .shared
+        .dispatch(vec![crate::event::Event::V2ipPreviewChanged {
+            device: unit,
+            preview: None,
+        }]);
+    let reasked = next_proxy(&controller, &d2c, &[10]).map(|_| reported.elapsed());
+
+    preview.close();
+    let close = next_proxy(&controller, &d2c, &[12]);
+    remote.close();
+
+    assert!(frame.is_some(), "no picture relayed");
+    assert!(
+        reasked.is_some_and(|t| t < Duration::from_secs(1)),
+        "not asked again at once: {reasked:?}"
+    );
+    assert_eq!(close, Some(preview_close(unit)), "no PREVIEW_CLOSE");
+}
+
+/// A controller that never answers serves no preview, and is asked again
+/// every 5 s all the same.
+#[test]
+fn an_unanswered_preview_is_asked_for_again() {
+    const PORT: u16 = 18837;
+    let address = Ipv4Addr::new(127, 0, 0, 7);
+    let controller = stand_in(address, PORT).expect("a loopback address binds");
+    let (driver, uplink, unit) = (uid_n(233), uid_n(234), uid_n(235));
+    let (remote, _) = peer(driver, uplink, address, PORT);
+    let (to, nd, nc) = accept_join(&controller, PORT, driver, uplink);
+    let d2c = session_key(&key(driver, uplink), &nd, &nc, driver, uplink, b"d2c");
+    let hello = crate::testing::datagram(
+        unit,
+        crate::wire::op::SYS_HELLO,
+        0x30,
+        &crate::testing::hello_payload(
+            0x30,
+            "Unit",
+            "P9SN00000235",
+            "5.1.9",
+            crate::wire::DeviceFeature::V2IP_SOURCE,
+        ),
+    );
+    controller
+        .send_to(&sealed(driver, uplink, (nd, nc), 1, &hello), to)
+        .expect("sent");
+    assert!(wait_for(|| remote.device(unit).is_some()), "no unit");
+
+    let preview = remote.open_v2ip_preview(unit).expect("a OneIP unit");
+    let first = next_proxy(&controller, &d2c, &[10]);
+    let started = std::time::Instant::now();
+    let deadline = started + Duration::from_secs(4);
+    while std::time::Instant::now() < deadline
+        && preview.state() != crate::V2ipPreviewState::Undecryptable
+    {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let refused_after = started.elapsed();
+    let state = preview.state();
+    let reason = preview.undecryptable_reason();
+    // The stand-in reads with a two-second timeout: wait out the pull.
+    let mut again = None;
+    let deadline = started + Duration::from_secs(8);
+    while again.is_none() && std::time::Instant::now() < deadline {
+        again = next_proxy(&controller, &d2c, &[10]);
+    }
+    let asked_again_after = started.elapsed();
+    remote.close();
+
+    assert!(first.is_some(), "no PREVIEW_OPEN");
+    assert_eq!(state, crate::V2ipPreviewState::Undecryptable);
+    assert_eq!(reason, Some("the controller did not answer"));
+    assert!(refused_after >= Duration::from_secs(2), "{refused_after:?}");
+    assert!(again.is_some(), "not asked again");
+    assert!(
+        asked_again_after >= Duration::from_millis(4500),
+        "{asked_again_after:?}"
+    );
 }

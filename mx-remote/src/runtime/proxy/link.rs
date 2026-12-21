@@ -9,7 +9,7 @@
 //! exchange is testable on its own.
 
 use std::collections::HashMap;
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, SocketAddrV4};
 use std::time::{Duration, Instant};
 
 use crate::raw::FrameHeader;
@@ -34,6 +34,9 @@ const PROXY_STAMP: u16 = 0x36;
 const OP_HELLO: u16 = 0x00;
 /// The proxy's protocol version this client speaks.
 pub(super) const VERSION: u8 = 2;
+/// The version the live preview's sub-ops carry; a controller that speaks
+/// only [`VERSION`] drops them.
+pub(super) const PREVIEW_VERSION: u8 = 3;
 
 /// The `PROXY` sub-ops this client sends or takes.
 pub(super) mod sub {
@@ -47,6 +50,85 @@ pub(super) mod sub {
     pub(super) const INFO: u8 = 7;
     pub(in super::super) const PAIR_REQUEST: u8 = 8;
     pub(super) const PAIR_STATUS: u8 = 9;
+    pub(super) const PREVIEW_OPEN: u8 = 10;
+    pub(super) const PREVIEW_KEY: u8 = 11;
+    pub(super) const PREVIEW_CLOSE: u8 = 12;
+}
+
+/// The stream key part of a `PREVIEW_KEY` that says the preview is
+/// encrypted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PreviewKey {
+    pub(crate) key_id: [u8; 8],
+    pub(crate) key_generator: [u8; 16],
+    pub(crate) key_version: u32,
+    pub(crate) iv: [u8; 8],
+    pub(crate) full_id: u8,
+    pub(crate) stream_key: [u8; 16],
+}
+
+/// A controller's `PREVIEW_KEY`: how it serves a unit's live preview.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PreviewAnswer {
+    pub(crate) unit: DeviceUid,
+    /// 0 encrypted, 1 in the clear, 2 an unknown unit, 3 no key yet,
+    /// 4 refused, 5 full.
+    pub(crate) status: u8,
+    /// Whether the controller sends the packets on to the port named in
+    /// `PREVIEW_OPEN`, as they arrive, from its own address.
+    pub(crate) relayed: bool,
+    /// The group and port, `None` for a unit with none.
+    pub(crate) group: Option<SocketAddrV4>,
+    /// Present with status 0 alone.
+    pub(crate) key: Option<PreviewKey>,
+}
+
+impl PreviewAnswer {
+    /// Reads a `PREVIEW_KEY` after its sub-op and version: the unit, the
+    /// status, the relay flag, the group and its port, and with status 0
+    /// the stream key and what it was derived from.
+    fn parse(p: &[u8]) -> Option<Self> {
+        let unit = DeviceUid::from_array(p.get(..16)?.try_into().ok()?);
+        let (status, relayed) = (*p.get(16)?, *p.get(17)? != 0);
+        let ip = Ipv4Addr::from(<[u8; 4]>::try_from(p.get(18..22)?).ok()?);
+        let port = u16::from_be_bytes(p.get(22..24)?.try_into().ok()?);
+        let key = if status == 0 {
+            let k = p.get(24..77)?;
+            Some(PreviewKey {
+                key_id: k[..8].try_into().ok()?,
+                key_generator: k[8..24].try_into().ok()?,
+                key_version: u32::from_be_bytes(k[24..28].try_into().ok()?),
+                iv: k[28..36].try_into().ok()?,
+                full_id: k[36],
+                stream_key: k[37..53].try_into().ok()?,
+            })
+        } else {
+            None
+        };
+        Some(Self {
+            unit,
+            status,
+            relayed,
+            group: (!ip.is_unspecified()).then_some(SocketAddrV4::new(ip, port)),
+            key,
+        })
+    }
+}
+
+/// A `PREVIEW_OPEN` for `unit`'s preview, sent on to `port` when the
+/// controller relays it; port 0 asks for the key alone.
+pub(crate) fn preview_open(unit: DeviceUid, port: u16) -> Vec<u8> {
+    let mut p = vec![sub::PREVIEW_OPEN, PREVIEW_VERSION];
+    p.extend_from_slice(unit.as_bytes());
+    p.extend_from_slice(&port.to_be_bytes());
+    p
+}
+
+/// A `PREVIEW_CLOSE` for `unit`'s preview.
+pub(crate) fn preview_close(unit: DeviceUid) -> Vec<u8> {
+    let mut p = vec![sub::PREVIEW_CLOSE, PREVIEW_VERSION];
+    p.extend_from_slice(unit.as_bytes());
+    p
 }
 
 /// How long a join waits for the controller's answer, from `JOIN` to
@@ -86,6 +168,8 @@ pub(crate) enum Out {
     Status(ProxyJoinStatus),
     /// A frame from the mesh, relayed by the controller at this address.
     Frame(Ipv4Addr, Vec<u8>),
+    /// The controller at this address answered a preview's `PREVIEW_OPEN`.
+    Preview(Ipv4Addr, PreviewAnswer),
 }
 
 /// A join under way.
@@ -643,15 +727,21 @@ impl Link {
         s.heard = now;
         let address = s.address;
         match FrameHeader::parse_accepted(&inner) {
-            Some(h) if h.opcode == OP_PROXY => self.inner_proxy(h, &inner, out),
+            Some(h) if h.opcode == OP_PROXY => self.inner_proxy(address, h, &inner, out),
             Some(_) => out.push(Out::Frame(address, inner)),
             None => {}
         }
     }
 
-    /// A `PROXY` frame inside `DATA`: the controller's `INFO` and `LEAVE`
-    /// are taken, and any other is ignored.
-    fn inner_proxy(&mut self, header: FrameHeader, inner: &[u8], out: &mut Vec<Out>) {
+    /// A `PROXY` frame inside `DATA`: the controller's `INFO`, `LEAVE` and
+    /// `PREVIEW_KEY` are taken, and any other is ignored.
+    fn inner_proxy(
+        &mut self,
+        address: Ipv4Addr,
+        header: FrameHeader,
+        inner: &[u8],
+        out: &mut Vec<Out>,
+    ) {
         if header.sender != self.controller {
             return;
         }
@@ -662,6 +752,11 @@ impl Link {
                 }
             }
             Some([sub::LEAVE, ..]) => self.drop_session(ProxyJoinStatus::Left, out),
+            Some([sub::PREVIEW_KEY, PREVIEW_VERSION, rest @ ..]) => {
+                if let Some(answer) = PreviewAnswer::parse(rest) {
+                    out.push(Out::Preview(address, answer));
+                }
+            }
             _ => {}
         }
     }
@@ -694,6 +789,13 @@ impl Link {
         let sealed = seal(&s.d2c, s.sent, &datagram, frame);
         datagram.extend_from_slice(&sealed);
         Ok((s.address, datagram))
+    }
+
+    /// The `PROXY` frame `payload` from this driver, sealed for the
+    /// controller.
+    pub(crate) fn seal_proxy(&mut self, payload: &[u8]) -> Result<(Ipv4Addr, Vec<u8>), SendError> {
+        let frame = proxy_frame(self.driver, payload);
+        self.seal(&frame)
     }
 
     /// The `LEAVE` that ends the session, sealed, and the session ended.

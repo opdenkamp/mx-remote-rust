@@ -15,10 +15,10 @@ pub(crate) mod engine;
 pub(crate) mod frame;
 pub(crate) mod login;
 pub(crate) mod msg;
-pub(crate) mod preview;
 pub(crate) mod replay;
 pub(crate) mod store;
 
+pub use crate::preview_cipher::{PreviewCipher, PreviewStreamKey};
 pub use claim::{
     ClaimCode, InvalidClaimCode, InvalidPairingCode, PairFlags, PairKey, Pairing, PairingCode,
     PasswordSalt,
@@ -26,7 +26,6 @@ pub use claim::{
 pub(crate) use engine::JoinFrom;
 pub use engine::{AuthEvent, CarryFrame, KeysLost, MoveGrant};
 pub use login::MeshLogin;
-pub use preview::{PreviewCipher, PreviewStreamKey};
 
 /// The key id an epoch's mesh key gives: what a signed frame's trailer
 /// names it by, and what [`AuthEvent::StaleEpoch`] reports.

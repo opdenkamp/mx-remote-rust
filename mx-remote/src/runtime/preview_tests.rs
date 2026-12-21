@@ -524,18 +524,265 @@ fn only_a_known_oneip_unit_has_a_preview() {
     ));
 }
 
-#[cfg(feature = "proxy")]
-#[test]
-fn a_client_behind_a_driver_proxy_has_no_preview() {
-    let config = crate::ProxyConfig::new(LOOPBACK, uid_n(0x50), [7; 32], "test");
-    let rig = Rig::with(Config {
-        proxy: Some(config),
-        ..Config::default()
-    });
-    assert!(matches!(
-        rig.remote.open_v2ip_preview(rig.unit),
-        Err(ControlError::Unsupported(_))
-    ));
+/// A preview through a driver proxy, with the controller's answers handed
+/// in directly and its relay stood in for from 127.0.0.2, which only Linux
+/// gives.
+#[cfg(all(feature = "proxy", target_os = "linux"))]
+mod through_a_proxy {
+    use super::super::super::proxy::{PreviewAnswer, PreviewKey};
+    use super::*;
+
+    const CONTROLLER: Ipv4Addr = Ipv4Addr::new(127, 0, 0, 2);
+
+    fn rig() -> Rig {
+        let config = crate::ProxyConfig::new(CONTROLLER, uid_n(0x50), [7; 32], "test");
+        Rig::with(Config {
+            proxy: Some(config),
+            ..Config::default()
+        })
+    }
+
+    fn answer(rig: &Rig, status: u8, relayed: bool, group: Option<SocketAddrV4>) -> PreviewAnswer {
+        PreviewAnswer {
+            unit: rig.unit,
+            status,
+            relayed,
+            group,
+            key: None,
+        }
+    }
+
+    fn relayed(rig: &Rig) -> PreviewAnswer {
+        let group = SocketAddrV4::new(Ipv4Addr::new(239, 1, 2, 3), 50024);
+        answer(rig, 1, true, Some(group))
+    }
+
+    fn key(stream_key: u8) -> PreviewKey {
+        PreviewKey {
+            key_id: [0xA1; 8],
+            key_generator: [0xB0; 16],
+            key_version: 7,
+            iv: [0xC1; 8],
+            full_id: 1,
+            stream_key: [stream_key; 16],
+        }
+    }
+
+    fn relay_port(preview: &V2ipPreview) -> u16 {
+        let g = preview.receiver.lock();
+        let relay = g.ask.as_ref().expect("asking").relay.as_ref();
+        relay
+            .expect("a relay socket")
+            .local_addr()
+            .expect("bound")
+            .port()
+    }
+
+    /// Sends `packet` to the preview's relay socket from `from`.
+    fn relay(preview: &V2ipPreview, from: Ipv4Addr, packet: &[u8]) {
+        let s = UdpSocket::bind((from, 0)).expect("bound");
+        s.send_to(packet, (LOOPBACK, relay_port(preview)))
+            .expect("sent");
+    }
+
+    fn open(rig: &Rig) -> V2ipPreview {
+        rig.remote
+            .open_v2ip_preview(rig.unit)
+            .expect("a OneIP unit")
+    }
+
+    #[test]
+    fn a_preview_waits_for_the_controller() {
+        let rig = rig();
+        let preview = open(&rig);
+        assert_eq!(preview.state(), V2ipPreviewState::Pending);
+        assert_eq!(preview.undecryptable_reason(), None);
+        assert_ne!(relay_port(&preview), 0);
+    }
+
+    #[test]
+    fn a_relayed_preview_takes_packets_from_the_controller_alone() {
+        let rig = rig();
+        let preview = open(&rig);
+        rig.remote.shared.preview_answer(CONTROLLER, relayed(&rig));
+        assert_eq!(preview.state(), V2ipPreviewState::Waiting);
+        assert_eq!(preview.group(), None, "a relayed preview joins no group");
+        assert!(preview.joined_at().is_some());
+
+        relay(&preview, LOOPBACK, &picture(1, 0x11));
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(preview.last_datagram(), None, "taken from another address");
+
+        relay(&preview, CONTROLLER, &picture(2, 0x12));
+        let frame = preview.next_frame(0, SETTLE).expect("a picture");
+        assert_eq!(frame.jpeg[..], jpeg_of(0x12)[..]);
+        assert_eq!(preview.state(), V2ipPreviewState::Receiving);
+    }
+
+    #[test]
+    fn an_answer_with_a_group_is_joined() {
+        let rig = rig();
+        let preview = open(&rig);
+        let group = Ipv4Addr::new(239, 77, 0, 20);
+        let at = SocketAddrV4::new(group, V2IP_PREVIEW_PORT);
+        rig.remote
+            .shared
+            .preview_answer(CONTROLLER, answer(&rig, 1, false, Some(at)));
+        assert_eq!(preview.group(), Some(group));
+        until("joined", || preview.joined_at().is_some());
+        delivered(&preview, group, &picture(1, 0x21));
+        let frame = preview.next_frame(0, SETTLE).expect("a picture");
+        assert_eq!(frame.jpeg[..], jpeg_of(0x21)[..]);
+    }
+
+    #[test]
+    fn an_answer_with_no_group_is_no_group() {
+        let rig = rig();
+        let preview = open(&rig);
+        let mut a = answer(&rig, 0, false, None);
+        a.key = Some(key(0xD0));
+        rig.remote.shared.preview_answer(CONTROLLER, a);
+        assert_eq!(preview.state(), V2ipPreviewState::NoGroup);
+    }
+
+    #[test]
+    fn each_status_reads_as_its_state() {
+        let group = Some(SocketAddrV4::new(Ipv4Addr::new(239, 1, 2, 3), 50024));
+        for (status, state, reason) in [
+            (2, V2ipPreviewState::Undecryptable, true),
+            (3, V2ipPreviewState::Pending, false),
+            (4, V2ipPreviewState::Undecryptable, true),
+            (5, V2ipPreviewState::Undecryptable, true),
+            (9, V2ipPreviewState::Pending, false),
+        ] {
+            let rig = rig();
+            let preview = open(&rig);
+            rig.remote
+                .shared
+                .preview_answer(CONTROLLER, answer(&rig, status, true, group));
+            assert_eq!(preview.state(), state, "status {status}");
+            assert_eq!(
+                preview.undecryptable_reason().is_some(),
+                reason,
+                "status {status}"
+            );
+        }
+        // Status 0 says it is encrypted, and is nothing without its key.
+        let rig = rig();
+        let preview = open(&rig);
+        rig.remote
+            .shared
+            .preview_answer(CONTROLLER, answer(&rig, 0, true, group));
+        assert_eq!(preview.state(), V2ipPreviewState::Pending);
+    }
+
+    /// [`picture`] with the full IV counter under id 1, its scan encrypted
+    /// under `cipher`: CTR mode encrypts as it decrypts.
+    fn encrypted(seq: u16, scan: u8, cipher: &PreviewCipher) -> Vec<u8> {
+        let plain = picture(seq, scan);
+        let mut p = vec![0x90];
+        p.extend_from_slice(&plain[1..12]);
+        p.extend_from_slice(&[0xBE, 0xDE, 0, 4, 0x1E]);
+        p.extend_from_slice(&[0; 7]);
+        p.extend_from_slice(&0x55u64.to_be_bytes());
+        p.extend_from_slice(&plain[12..]);
+        assert!(cipher.decrypt_packet(&mut p));
+        p
+    }
+
+    #[test]
+    fn an_encrypted_preview_decrypts_under_the_answers_key() {
+        let rig = rig();
+        let preview = open(&rig);
+        let mut a = relayed(&rig);
+        a.status = 0;
+        a.key = Some(key(0xD0));
+        rig.remote.shared.preview_answer(CONTROLLER, a);
+        let k = key(0xD0);
+        let cipher = PreviewCipher::from_parts(&k.stream_key, k.iv, k.full_id);
+        let wrong = PreviewCipher::from_parts(&[0xD1; 16], k.iv, k.full_id);
+        // Nothing tells a wrong key: its picture is noise.
+        relay(&preview, CONTROLLER, &encrypted(1, 0x31, &wrong));
+        let noise = preview.next_frame(0, SETTLE).expect("a picture");
+        assert_ne!(noise.jpeg[..], jpeg_of(0x31)[..]);
+        relay(&preview, CONTROLLER, &encrypted(2, 0x32, &cipher));
+        let frame = preview.next_frame(noise.count, SETTLE).expect("a picture");
+        assert_eq!(frame.jpeg[..], jpeg_of(0x32)[..], "not under its key");
+    }
+
+    /// A picture in two packets: the first, without the marker, and the
+    /// rest at offset 1, both at timestamp `ts`.
+    fn halves(ts: u16) -> (Vec<u8>, Vec<u8>) {
+        let mut first = picture(ts, 0x41);
+        first[1] = 0x1A;
+        let mut rest = picture(ts + 1, 0x42);
+        rest[4..8].copy_from_slice(&u32::from(ts).to_be_bytes());
+        rest[13..16].copy_from_slice(&[0, 0, 1]);
+        (first, rest)
+    }
+
+    /// A new key starts the picture again: a packet put together under the
+    /// old one ends no picture under the new, where the same answer again
+    /// lets it.
+    #[test]
+    fn a_new_key_starts_the_picture_again() {
+        let rig = rig();
+        let preview = open(&rig);
+        rig.remote.shared.preview_answer(CONTROLLER, relayed(&rig));
+
+        let (first, rest) = halves(1);
+        relay(&preview, CONTROLLER, &first);
+        until("the first half arrived", || {
+            preview.last_datagram().is_some()
+        });
+        rig.remote.shared.preview_answer(CONTROLLER, relayed(&rig));
+        relay(&preview, CONTROLLER, &rest);
+        let whole = preview.next_frame(0, SETTLE).expect("the same key goes on");
+
+        let (first, rest) = halves(3);
+        let before = preview.last_datagram();
+        relay(&preview, CONTROLLER, &first);
+        until("the first half arrived", || {
+            preview.last_datagram() != before
+        });
+        let mut a = relayed(&rig);
+        a.status = 0;
+        a.key = Some(key(0xE0));
+        rig.remote.shared.preview_answer(CONTROLLER, a);
+        rig.remote.shared.preview_answer(CONTROLLER, relayed(&rig));
+        relay(&preview, CONTROLLER, &rest);
+        assert_eq!(
+            preview.next_frame(whole.count, Duration::from_millis(300)),
+            None
+        );
+    }
+
+    #[test]
+    fn a_report_naming_another_key_drops_the_answer() {
+        let rig = rig();
+        let preview = open(&rig);
+        let mut a = relayed(&rig);
+        a.status = 0;
+        a.key = Some(key(0xD0));
+        rig.remote.shared.preview_answer(CONTROLLER, a);
+        assert_eq!(preview.state(), V2ipPreviewState::Waiting);
+        let k = key(0xD0);
+        let same = V2ipPrivacyStream {
+            on: true,
+            key_id: k.key_id,
+            key_generator: k.key_generator,
+            key_version: k.key_version,
+            iv: k.iv,
+            ..clear()
+        };
+        rig.privacy(Some(Some(same)));
+        assert_eq!(preview.state(), V2ipPreviewState::Waiting, "same key");
+        rig.privacy(Some(Some(V2ipPrivacyStream {
+            key_version: 8,
+            ..same
+        })));
+        assert_eq!(preview.state(), V2ipPreviewState::Pending, "new key");
+    }
 }
 
 #[cfg(not(feature = "auth"))]

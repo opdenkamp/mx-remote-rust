@@ -62,6 +62,7 @@ all-features = true
 # over UDP 8813 and reaching the mesh behind it. Finding a proxy controller
 # needs no feature.
 proxy = [
+    "dep:aes",
     "dep:chacha20poly1305",
     "dep:hkdf",
     "dep:hmac",

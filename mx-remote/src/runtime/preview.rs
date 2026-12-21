@@ -14,18 +14,24 @@
 //! handle opens and the unit's reports apply without waiting on the network.
 
 use std::collections::HashMap;
+#[cfg(feature = "proxy")]
+use std::net::SocketAddr;
 use std::net::{Ipv4Addr, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 
-#[cfg(feature = "auth")]
-use crate::auth::PreviewCipher;
+#[cfg(any(feature = "auth", feature = "proxy"))]
+use crate::preview_cipher::PreviewCipher;
+#[cfg(feature = "proxy")]
+use crate::wire::open_relay;
 use crate::wire::{
     build_privacy_request, is_timeout, op, open_preview, Addressee, DeviceUid, RtpJpegAssembler,
     V2IP_PREVIEW_PORT,
 };
 
+#[cfg(feature = "proxy")]
+use super::proxy::{preview_close, preview_open, Peer, PreviewAnswer};
 use super::{lock, ControlError, Remote, Shared};
 
 /// How long the thread waits on its socket, or for a change while it has
@@ -40,6 +46,21 @@ const DATAGRAM_MAX: usize = 65_536;
 
 /// The RTP header's extension bit.
 const EXTENSION: u8 = 0x10;
+
+/// How often a preview through a driver proxy is asked for again: the
+/// controller stops relaying 15 s after the last ask.
+#[cfg(feature = "proxy")]
+const PULL: Duration = Duration::from_secs(5);
+
+/// How long a preview through a driver proxy waits for the controller's
+/// first answer before it counts as refused.
+#[cfg(feature = "proxy")]
+const NO_ANSWER: Duration = Duration::from_secs(2);
+
+/// Why a preview through a driver proxy that the controller never answered
+/// is not taken.
+#[cfg(feature = "proxy")]
+const NOT_ANSWERED: &str = "the controller did not answer";
 
 /// The longest a [`V2ipPreview::frames`] iteration waits by default.
 pub const V2IP_PREVIEW_IDLE: Duration = Duration::from_secs(3);
@@ -72,6 +93,9 @@ pub enum V2ipPreviewState {
     /// The unit has not reported how its preview is encrypted since it may
     /// have restarted, and no picture in the clear arrived since the group
     /// was joined. Packets that may be encrypted are not taken meanwhile.
+    ///
+    /// Through a driver proxy: the controller has not answered yet, or has
+    /// no key for the preview yet.
     Pending,
     /// Joined to the group, with no whole picture since it was joined.
     Waiting,
@@ -79,7 +103,9 @@ pub enum V2ipPreviewState {
     Receiving,
     /// The preview is encrypted under no mesh key this client holds, or
     /// this client was built without frame authentication, so its packets
-    /// are not taken. [`V2ipPreview::undecryptable_reason`] says which.
+    /// are not taken. Through a driver proxy: the controller serves no
+    /// preview of the unit, or never answered.
+    /// [`V2ipPreview::undecryptable_reason`] says which.
     Undecryptable,
     /// The handle, or the client, was closed.
     Closed,
@@ -103,16 +129,42 @@ pub(super) enum Mode {
     /// taken.
     Undecryptable(&'static str),
     /// Decrypting.
-    #[cfg(feature = "auth")]
+    #[cfg(any(feature = "auth", feature = "proxy"))]
     Encrypted(Box<PreviewCipher>),
+    /// Through a driver proxy, not answered yet, or answered with no key
+    /// yet: they are not taken.
+    #[cfg(feature = "proxy")]
+    Asking,
+    /// Through a driver proxy, served by the controller not at all, for
+    /// this reason: they are not taken.
+    #[cfg(feature = "proxy")]
+    Refused(&'static str),
 }
 
-/// The group a receiver is to be joined to, and the interface it joins on.
+/// The group a receiver is to be joined to, and the interface it joins on;
+/// or, through a driver proxy that relays the preview, the controller it
+/// comes from.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct Wanted {
     pub(super) group: Option<Ipv4Addr>,
+    pub(super) port: u16,
     pub(super) local_ip: Option<Ipv4Addr>,
     pub(super) interface: Option<String>,
+    pub(super) relayed_by: Option<Ipv4Addr>,
+}
+
+/// A preview asked for through a driver proxy.
+#[cfg(feature = "proxy")]
+struct Ask {
+    /// The socket the controller relays the preview to, `None` when none
+    /// could be opened: the controller is then asked for the key alone.
+    relay: Option<Arc<UdpSocket>>,
+    /// When the next `PREVIEW_OPEN` goes.
+    next: Instant,
+    /// When the oldest `PREVIEW_OPEN` still unanswered went.
+    asked: Option<Instant>,
+    /// The controller's answer, and its address.
+    answer: Option<(Ipv4Addr, PreviewAnswer)>,
 }
 
 type Callback = Arc<dyn Fn(&V2ipPreviewFrame) + Send + Sync>;
@@ -136,6 +188,8 @@ struct Inner {
     next_handle: u64,
     callbacks: Vec<(u64, Callback)>,
     stopped: bool,
+    #[cfg(feature = "proxy")]
+    ask: Option<Ask>,
 }
 
 /// The receiver of one unit's preview.
@@ -144,6 +198,8 @@ pub(super) struct Receiver {
     inner: Mutex<Inner>,
     /// Woken by a new picture, a change of what is wanted, and a close.
     changed: Condvar,
+    /// Called when the last handle closes.
+    on_last_close: Option<Box<dyn Fn() + Send + Sync>>,
 }
 
 /// The receivers, by unit. One no handle holds is stopped, and its entry
@@ -169,9 +225,34 @@ impl Receiver {
                 next_handle: 0,
                 callbacks: Vec::new(),
                 stopped: false,
+                #[cfg(feature = "proxy")]
+                ask: None,
             }),
             changed: Condvar::new(),
+            on_last_close: None,
         }
+    }
+
+    /// A receiver for a preview asked for through a driver proxy, relayed
+    /// to `relay` when the controller relays it, calling `on_last_close`
+    /// when its last handle closes.
+    #[cfg(feature = "proxy")]
+    fn asking(
+        device: DeviceUid,
+        relay: Option<UdpSocket>,
+        on_last_close: Box<dyn Fn() + Send + Sync>,
+    ) -> Self {
+        let mut receiver = Self::new(device);
+        let g = receiver.inner.get_mut().unwrap_or_else(|e| e.into_inner());
+        g.mode = Mode::Asking;
+        g.ask = Some(Ask {
+            relay: relay.map(Arc::new),
+            next: Instant::now(),
+            asked: None,
+            answer: None,
+        });
+        receiver.on_last_close = Some(on_last_close);
+        receiver
     }
 
     fn lock(&self) -> MutexGuard<'_, Inner> {
@@ -195,11 +276,13 @@ impl Receiver {
     pub(super) fn apply(&self, wanted: Wanted, mode: Mode, reported: bool) {
         let mut g = self.lock();
         if g.wanted != wanted {
+            // A relayed preview needs no join: its socket is open already.
+            let relayed = wanted.relayed_by.is_some();
             g.wanted = wanted;
             g.generation += 1;
             g.socket = None;
             g.assembler = RtpJpegAssembler::new();
-            g.joined_at = None;
+            g.joined_at = relayed.then(Instant::now);
             g.last_datagram = None;
             g.received = false;
         }
@@ -230,6 +313,22 @@ impl Receiver {
                 return;
             }
             let generation = g.generation;
+            #[cfg(feature = "proxy")]
+            if let (Some(from), Some(relay)) = (
+                g.wanted.relayed_by,
+                g.ask.as_ref().and_then(|a| a.relay.clone()),
+            ) {
+                drop(g);
+                match relay.recv_from(&mut buf) {
+                    Ok((n, SocketAddr::V4(src))) if *src.ip() == from => {
+                        self.take(&buf[..n], generation);
+                    }
+                    Ok(_) => {}
+                    Err(e) if is_timeout(&e) => {}
+                    Err(_) => std::thread::sleep(POLL),
+                }
+                continue;
+            }
             match (&g.socket, &g.wanted.group) {
                 (Some((opened, socket)), _) if *opened == generation => {
                     let socket = Arc::clone(socket);
@@ -245,7 +344,7 @@ impl Receiver {
                     drop(g);
                     let opened = open_preview(
                         group,
-                        V2IP_PREVIEW_PORT,
+                        wanted.port,
                         wanted.local_ip,
                         wanted.interface.as_deref(),
                         POLL,
@@ -276,9 +375,11 @@ impl Receiver {
         inner.last_datagram = Some(now);
         let jpeg = match &inner.mode {
             Mode::Undecryptable(_) => None,
+            #[cfg(feature = "proxy")]
+            Mode::Asking | Mode::Refused(_) => None,
             Mode::Unreported if data.first().is_some_and(|b| b & EXTENSION != 0) => None,
             Mode::Unreported | Mode::Clear => inner.assembler.push(data),
-            #[cfg(feature = "auth")]
+            #[cfg(any(feature = "auth", feature = "proxy"))]
             Mode::Encrypted(cipher) => {
                 let mut packet = data.to_vec();
                 if cipher.decrypt_packet(&mut packet) {
@@ -330,7 +431,7 @@ impl V2ipPreview {
     }
 
     /// The group the unit reports its preview on, `None` while it reports
-    /// none.
+    /// none, and through a driver proxy that relays it.
     pub fn group(&self) -> Option<Ipv4Addr> {
         self.receiver.lock().wanted.group
     }
@@ -341,7 +442,13 @@ impl V2ipPreview {
         if self.closed.load(Ordering::SeqCst) || g.stopped {
             return V2ipPreviewState::Closed;
         }
-        if g.wanted.group.is_none() {
+        #[cfg(feature = "proxy")]
+        match g.mode {
+            Mode::Refused(_) => return V2ipPreviewState::Undecryptable,
+            Mode::Asking => return V2ipPreviewState::Pending,
+            _ => {}
+        }
+        if g.wanted.group.is_none() && g.wanted.relayed_by.is_none() {
             return V2ipPreviewState::NoGroup;
         }
         match g.mode {
@@ -357,6 +464,8 @@ impl V2ipPreview {
     pub fn undecryptable_reason(&self) -> Option<&'static str> {
         match self.receiver.lock().mode {
             Mode::Undecryptable(why) => Some(why),
+            #[cfg(feature = "proxy")]
+            Mode::Refused(why) => Some(why),
             _ => None,
         }
     }
@@ -367,7 +476,9 @@ impl V2ipPreview {
         self.receiver.lock().frame.clone()
     }
 
-    /// When the group was last joined, `None` while it is not.
+    /// When the group was last joined, `None` while it is not. Through a
+    /// driver proxy that relays the preview, when the controller said it
+    /// relays it.
     pub fn joined_at(&self) -> Option<Instant> {
         self.receiver.lock().joined_at
     }
@@ -417,12 +528,16 @@ impl V2ipPreview {
         let mut g = self.receiver.lock();
         g.callbacks.retain(|(id, _)| *id != self.id);
         g.handles -= 1;
-        if g.handles == 0 {
+        let last = g.handles == 0;
+        if last {
             g.stopped = true;
             g.socket = None;
         }
         drop(g);
         self.receiver.changed.notify_all();
+        if let Some(on_last_close) = self.receiver.on_last_close.as_ref().filter(|_| last) {
+            on_last_close();
+        }
     }
 }
 
@@ -470,8 +585,13 @@ impl Remote {
     /// a packet's RTP SSRC, so two units open at once mix their packets.
     ///
     /// Every handle open on a unit shares one receiver. Refused for a
-    /// device that is not a OneIP unit, and in peer mode (`Config::proxy`,
-    /// with the `proxy` feature), as a driver proxy relays no preview.
+    /// device that is not a OneIP unit.
+    ///
+    /// In peer mode (`Config::proxy`, with the `proxy` feature) the
+    /// controller is asked for the preview instead, every 5 s while a handle
+    /// is open: it answers with the key, and with the group to join or with
+    /// the preview relayed to this client. A controller that does not answer
+    /// within 2 s serves no preview.
     pub fn open_v2ip_preview(&self, unit: DeviceUid) -> Result<V2ipPreview, ControlError> {
         self.open_preview(unit, None)
     }
@@ -492,11 +612,6 @@ impl Remote {
         unit: DeviceUid,
         on_frame: Option<Callback>,
     ) -> Result<V2ipPreview, ControlError> {
-        if self.shared.through_proxy {
-            return Err(ControlError::Unsupported(
-                "a driver proxy relays no live preview",
-            ));
-        }
         self.shared.read(|state| {
             let device = state
                 .device(unit)
@@ -516,7 +631,7 @@ impl Remote {
             let receiver = match live {
                 Some(receiver) => receiver,
                 None => {
-                    let receiver = Arc::new(Receiver::new(unit));
+                    let receiver = Arc::new(self.receiver_for(unit));
                     let running = Arc::clone(&receiver);
                     std::thread::Builder::new()
                         .name("mxr-preview".to_owned())
@@ -538,6 +653,18 @@ impl Remote {
             drop(g);
             (receiver, id)
         };
+        #[cfg(feature = "proxy")]
+        if self.shared.through_proxy {
+            if let Some(peer) = self.shared.peer() {
+                self.shared
+                    .pull_preview(&peer, &receiver, Instant::now(), true);
+            }
+            return Ok(V2ipPreview {
+                receiver,
+                id,
+                closed: AtomicBool::new(false),
+            });
+        }
         self.shared.refresh_preview(unit, false);
         if self.v2ip_privacy(unit).is_none() {
             // An encrypting unit answers at once, where its next report
@@ -560,6 +687,28 @@ impl Remote {
     }
 }
 
+impl Remote {
+    /// A new receiver for `unit`: in peer mode one that asks the controller,
+    /// with a socket of its own for the controller to relay to where one
+    /// opens.
+    fn receiver_for(&self, unit: DeviceUid) -> Receiver {
+        #[cfg(feature = "proxy")]
+        if self.shared.through_proxy {
+            let address = lock(&self.shared.network).listen_address();
+            let relay = open_relay(address, POLL).ok();
+            let shared = Arc::downgrade(&self.shared);
+            let on_last_close = Box::new(move || {
+                let peer = shared.upgrade().and_then(|s| s.peer());
+                if let Some(peer) = peer {
+                    peer.send_proxy(&preview_close(unit));
+                }
+            });
+            return Receiver::asking(unit, relay, on_last_close);
+        }
+        Receiver::new(unit)
+    }
+}
+
 impl Shared {
     /// The receivers running.
     fn preview_receivers(&self) -> Vec<Arc<Receiver>> {
@@ -573,6 +722,13 @@ impl Shared {
     /// reports; `reported` when its privacy report changed.
     pub(super) fn refresh_preview(&self, unit: DeviceUid, reported: bool) {
         let receiver = lock(&self.previews).get(&unit).and_then(Weak::upgrade);
+        #[cfg(feature = "proxy")]
+        if self.through_proxy {
+            if let Some(receiver) = receiver {
+                self.reask_preview(&receiver, reported);
+            }
+            return;
+        }
         if let Some(receiver) = receiver {
             let (wanted, mode) = self.preview_wanted(unit);
             receiver.apply(wanted, mode, reported);
@@ -582,6 +738,11 @@ impl Shared {
     /// Brings every receiver in step, for a change that may touch any.
     pub(super) fn refresh_previews(&self) {
         for receiver in self.preview_receivers() {
+            #[cfg(feature = "proxy")]
+            if self.through_proxy {
+                self.reapply_answer(&receiver);
+                continue;
+            }
             let (wanted, mode) = self.preview_wanted(receiver.device);
             receiver.apply(wanted, mode, false);
         }
@@ -613,8 +774,10 @@ impl Shared {
         let network = lock(&self.network);
         let wanted = Wanted {
             group,
+            port: V2IP_PREVIEW_PORT,
             local_ip: network.local_ip,
             interface: network.interface.clone(),
+            relayed_by: None,
         };
         (wanted, mode)
     }
@@ -631,6 +794,175 @@ impl Shared {
     #[cfg(not(feature = "auth"))]
     fn preview_mode(&self, _stream: &crate::types::V2ipPrivacyStream) -> Mode {
         Mode::Undecryptable("this client is built without frame authentication")
+    }
+}
+
+/// A preview through a driver proxy: asking the controller, and taking its
+/// answers.
+#[cfg(feature = "proxy")]
+impl Shared {
+    /// Asks for every open preview whose ask is due at `now`, or for every
+    /// one with `all`, as when a session is joined.
+    pub(super) fn pull_previews(&self, peer: &Peer, now: Instant, all: bool) {
+        for receiver in self.preview_receivers() {
+            self.pull_preview(peer, &receiver, now, all);
+        }
+    }
+
+    /// Sends `receiver`'s `PREVIEW_OPEN` if it is due at `now`, or with
+    /// `force`; and counts a preview the controller never answered within
+    /// [`NO_ANSWER`] as refused, while it goes on asking.
+    fn pull_preview(&self, peer: &Peer, receiver: &Receiver, now: Instant, force: bool) {
+        let port = {
+            let mut g = receiver.lock();
+            if g.stopped {
+                return;
+            }
+            let Some(ask) = g.ask.as_ref() else {
+                return;
+            };
+            let unanswered = ask.answer.is_none()
+                && ask
+                    .asked
+                    .is_some_and(|at| now.saturating_duration_since(at) >= NO_ANSWER);
+            let due = force || now >= ask.next;
+            let port = ask
+                .relay
+                .as_ref()
+                .and_then(|r| r.local_addr().ok())
+                .map_or(0, |a| a.port());
+            if unanswered && !matches!(g.mode, Mode::Refused(NOT_ANSWERED)) {
+                g.mode = Mode::Refused(NOT_ANSWERED);
+                drop(g);
+                receiver.changed.notify_all();
+            }
+            if !due {
+                return;
+            }
+            port
+        };
+        let sent = peer.send_proxy(&preview_open(receiver.device, port));
+        let mut g = receiver.lock();
+        if let Some(ask) = g.ask.as_mut().filter(|_| sent) {
+            ask.next = now + PULL;
+            ask.asked.get_or_insert(now);
+        }
+    }
+
+    /// Takes the controller's answer, from `from`, for a preview open on
+    /// its unit.
+    pub(super) fn preview_answer(&self, from: Ipv4Addr, answer: PreviewAnswer) {
+        let receiver = lock(&self.previews)
+            .get(&answer.unit)
+            .and_then(Weak::upgrade);
+        let Some(receiver) = receiver else {
+            return;
+        };
+        let Some((wanted, mode)) = self.answer_view(from, &answer) else {
+            return;
+        };
+        let mut g = receiver.lock();
+        let Some(ask) = g.ask.as_mut() else {
+            return;
+        };
+        let rekeyed = ask.answer.map(|(_, held)| held.key) != Some(answer.key);
+        ask.answer = Some((from, answer));
+        ask.asked = None;
+        if rekeyed {
+            g.assembler = RtpJpegAssembler::new();
+        }
+        drop(g);
+        receiver.apply(wanted, mode, rekeyed);
+    }
+
+    /// Asks for `receiver`'s preview again at once, for a unit whose report
+    /// changed; `reported` when it was its privacy report. An answer whose
+    /// key the report no longer names is dropped, and the preview waits for
+    /// the next.
+    fn reask_preview(&self, receiver: &Receiver, reported: bool) {
+        if reported {
+            let reported_key = self.read(|state| {
+                state.device(receiver.device).and_then(|d| {
+                    d.v2ip_privacy.map(|_| {
+                        d.v2ip_preview_privacy
+                            .filter(|s| s.on)
+                            .map(|s| (s.key_id, s.key_generator, s.key_version, s.iv))
+                    })
+                })
+            });
+            let mut g = receiver.lock();
+            let stale = g
+                .ask
+                .as_ref()
+                .and_then(|a| a.answer)
+                .is_some_and(|(_, held)| {
+                    let held = held
+                        .key
+                        .map(|k| (k.key_id, k.key_generator, k.key_version, k.iv));
+                    reported_key.is_some_and(|key| key != held)
+                });
+            if stale {
+                if let Some(ask) = g.ask.as_mut() {
+                    ask.answer = None;
+                }
+                g.mode = Mode::Asking;
+                g.assembler = RtpJpegAssembler::new();
+                g.received = false;
+                drop(g);
+                receiver.changed.notify_all();
+            }
+        }
+        if let Some(peer) = self.peer() {
+            self.pull_preview(&peer, receiver, Instant::now(), true);
+        }
+    }
+
+    /// Applies the answer `receiver` holds again, for a change of the
+    /// interface to join on.
+    fn reapply_answer(&self, receiver: &Receiver) {
+        let held = receiver.lock().ask.as_ref().and_then(|a| a.answer);
+        if let Some((from, answer)) = held {
+            if let Some((wanted, mode)) = self.answer_view(from, &answer) {
+                receiver.apply(wanted, mode, false);
+            }
+        }
+    }
+
+    /// What `answer`, from the controller at `from`, wants joined and how
+    /// the packets are taken; `None` for a status this client does not
+    /// know, or status 0 without its key.
+    fn answer_view(&self, from: Ipv4Addr, answer: &PreviewAnswer) -> Option<(Wanted, Mode)> {
+        let mode = match answer.status {
+            0 => {
+                let k = answer.key?;
+                Mode::Encrypted(Box::new(PreviewCipher::from_parts(
+                    &k.stream_key,
+                    k.iv,
+                    k.full_id,
+                )))
+            }
+            1 => Mode::Clear,
+            2 => Mode::Refused("the controller does not know the unit"),
+            3 => Mode::Asking,
+            4 => Mode::Refused("the controller refused the preview"),
+            5 => Mode::Refused("the controller serves as many previews as it can"),
+            _ => return None,
+        };
+        let network = lock(&self.network);
+        let mut wanted = Wanted {
+            local_ip: network.local_ip,
+            interface: network.interface.clone(),
+            ..Wanted::default()
+        };
+        match answer.group {
+            Some(_) if answer.relayed => wanted.relayed_by = Some(from),
+            Some(group) => {
+                wanted.group = Some(*group.ip());
+                wanted.port = group.port();
+            }
+            None => {}
+        }
+        Some((wanted, mode))
     }
 }
 

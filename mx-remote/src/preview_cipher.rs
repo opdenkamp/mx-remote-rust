@@ -13,11 +13,13 @@
 
 use aes::cipher::{BlockEncrypt, KeyInit};
 use aes::Aes128;
+#[cfg(feature = "auth")]
 use cmac::{Cmac, Mac};
 
 use crate::types::V2ipPrivacyStream;
 
 /// The byte a stream key's CMAC input opens with.
+#[cfg(feature = "auth")]
 const STREAM_KEY_TAG: u8 = 0xAB;
 
 /// Width of the RTP fixed header.
@@ -48,6 +50,7 @@ pub struct PreviewStreamKey {
 }
 
 impl PreviewStreamKey {
+    #[cfg(feature = "auth")]
     pub(crate) fn derive(content_key: &[u8; 16], stream: &V2ipPrivacyStream) -> Self {
         let mut mac = <Cmac<Aes128> as Mac>::new_from_slice(content_key)
             .expect("AES-128 takes a 16-byte key");
@@ -83,17 +86,24 @@ pub struct PreviewCipher {
 }
 
 impl PreviewCipher {
-    #[cfg(test)]
+    #[cfg(all(test, feature = "auth"))]
     pub(crate) fn new(content_key: &[u8; 16], stream: &V2ipPrivacyStream) -> Self {
         Self::from_stream_key(&PreviewStreamKey::derive(content_key, stream))
     }
 
     /// The cipher for the stream `key` names, under its key.
     pub fn from_stream_key(key: &PreviewStreamKey) -> Self {
+        Self::from_parts(&key.key, key.stream.iv, key.stream.full_id)
+    }
+
+    /// The cipher under the stream key `key`, for the IV and full IV counter
+    /// extension id the stream was reported with.
+    #[cfg_attr(not(feature = "proxy"), allow(dead_code))]
+    pub(crate) fn from_parts(key: &[u8; 16], iv: [u8; 8], full_id: u8) -> Self {
         Self {
-            cipher: Aes128::new(&key.key.into()),
-            iv: key.stream.iv,
-            full_id: key.stream.full_id,
+            cipher: Aes128::new(&(*key).into()),
+            iv,
+            full_id,
         }
     }
 
