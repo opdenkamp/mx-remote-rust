@@ -12,7 +12,7 @@ use crate::auth::msg;
 use crate::auth::store::{Epoch, Pin};
 use crate::auth::{
     lock, AuthEvent, AuthMode, CarryFrame, ClaimCode, KeysLost, MeshLogin, MoveGrant, PairFlags,
-    PairKey, PairingCode, PasswordSalt, PreviewCipher,
+    PairKey, PairingCode, PasswordSalt, PreviewCipher, PreviewStreamKey,
 };
 use crate::types::V2ipPrivacyStream;
 use crate::wire::{op, Addressee, DeviceUid};
@@ -155,6 +155,14 @@ impl Shared {
         &self,
         stream: &V2ipPrivacyStream,
     ) -> Result<PreviewCipher, ControlError> {
+        self.preview_stream_key(stream)
+            .map(|key| PreviewCipher::from_stream_key(&key))
+    }
+
+    fn preview_stream_key(
+        &self,
+        stream: &V2ipPrivacyStream,
+    ) -> Result<PreviewStreamKey, ControlError> {
         let auth = self.auth.as_ref().ok_or(ControlError::Unsupported(
             "frame authentication is not configured",
         ))?;
@@ -168,7 +176,7 @@ impl Shared {
             .ok_or(ControlError::Unsupported(
                 "no mesh key held matches the preview's",
             ))?;
-        Ok(PreviewCipher::new(&content_key, stream))
+        Ok(PreviewStreamKey::derive(&content_key, stream))
     }
 
     /// The protocol version this client's hello announces.
@@ -672,6 +680,18 @@ impl Remote {
     /// epoch may match. Refused until the unit has reported its preview, for
     /// a preview sent in the clear, and when no held mesh key matches.
     pub fn auth_preview_cipher(&self, unit: DeviceUid) -> Result<PreviewCipher, ControlError> {
+        self.auth_preview_stream_key(unit)
+            .map(|key| PreviewCipher::from_stream_key(&key))
+    }
+
+    /// `unit`'s preview stream key, with the report it was derived from: what
+    /// [`Remote::auth_preview_cipher`] decrypts under, for a controller to
+    /// hand a driver behind its proxy without handing out the mesh key.
+    /// Chosen and refused as [`Remote::auth_preview_cipher`] is.
+    pub fn auth_preview_stream_key(
+        &self,
+        unit: DeviceUid,
+    ) -> Result<PreviewStreamKey, ControlError> {
         let stream = self
             .v2ip_preview_privacy(unit)
             .ok_or(ControlError::NotReported("the unit's preview encryption"))?;
@@ -680,7 +700,7 @@ impl Remote {
                 "the unit sends its preview in the clear",
             ));
         }
-        self.shared.preview_cipher(&stream)
+        self.shared.preview_stream_key(&stream)
     }
 
     fn nonce() -> Nonce24 {

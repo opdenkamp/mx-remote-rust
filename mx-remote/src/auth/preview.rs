@@ -33,6 +33,42 @@ const FULL_COUNTER_LEN: usize = 15;
 /// Width of the RFC 2435 JPEG header, which goes in the clear.
 const JPEG_HEADER_LEN: usize = 8;
 
+/// A OneIP unit's preview stream key, with the report it was derived from.
+///
+/// What a controller hands a driver behind its proxy, which decrypts the
+/// preview with it and never holds the mesh's content key. The key changes
+/// when the report does. [`Debug`] leaves the key out.
+#[derive(Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct PreviewStreamKey {
+    /// The unit's report of its preview stream.
+    pub stream: V2ipPrivacyStream,
+    /// `AES-CMAC(content key, 0xAB ‖ key generator ‖ key version BE)`.
+    pub key: [u8; 16],
+}
+
+impl PreviewStreamKey {
+    pub(crate) fn derive(content_key: &[u8; 16], stream: &V2ipPrivacyStream) -> Self {
+        let mut mac = <Cmac<Aes128> as Mac>::new_from_slice(content_key)
+            .expect("AES-128 takes a 16-byte key");
+        mac.update(&[STREAM_KEY_TAG]);
+        mac.update(&stream.key_generator);
+        mac.update(&stream.key_version.to_be_bytes());
+        Self {
+            stream: *stream,
+            key: mac.finalize().into_bytes().into(),
+        }
+    }
+}
+
+impl core::fmt::Debug for PreviewStreamKey {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("PreviewStreamKey")
+            .field("stream", &self.stream)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Decrypts one OneIP unit's live preview, holding only that stream's key.
 ///
 /// The key changes when the unit restarts or the mesh rekeys, and the unit's
@@ -47,17 +83,17 @@ pub struct PreviewCipher {
 }
 
 impl PreviewCipher {
+    #[cfg(test)]
     pub(crate) fn new(content_key: &[u8; 16], stream: &V2ipPrivacyStream) -> Self {
-        let mut mac = <Cmac<Aes128> as Mac>::new_from_slice(content_key)
-            .expect("AES-128 takes a 16-byte key");
-        mac.update(&[STREAM_KEY_TAG]);
-        mac.update(&stream.key_generator);
-        mac.update(&stream.key_version.to_be_bytes());
-        let key = mac.finalize().into_bytes();
+        Self::from_stream_key(&PreviewStreamKey::derive(content_key, stream))
+    }
+
+    /// The cipher for the stream `key` names, under its key.
+    pub fn from_stream_key(key: &PreviewStreamKey) -> Self {
         Self {
-            cipher: Aes128::new(&key),
-            iv: stream.iv,
-            full_id: stream.full_id,
+            cipher: Aes128::new(&key.key.into()),
+            iv: key.stream.iv,
+            full_id: key.stream.full_id,
         }
     }
 

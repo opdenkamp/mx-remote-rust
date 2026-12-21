@@ -135,6 +135,20 @@ pub(crate) fn preview_plaintext() -> Vec<u8> {
     (0..37u32).map(|i| ((i * 7 + 3) & 0xff) as u8).collect()
 }
 
+/// The stream key of [`preview_stream`] under the content key above, from
+/// OpenSSL's CMAC over `ab ‖ 10..1f ‖ 01020304`.
+#[test]
+fn a_preview_stream_key_is_the_cmac_of_its_report() {
+    let content_key = super::crypto::content_key(&run(0x00));
+    let key = super::PreviewStreamKey::derive(&content_key, &preview_stream());
+    assert_eq!(key.key.to_vec(), unhex("d76ef40ec94ffc2ca9ed991aad71c1dc"));
+    assert_eq!(key.stream, preview_stream());
+    assert!(
+        !format!("{key:?}").contains("215, 110"),
+        "Debug shows the key"
+    );
+}
+
 #[test]
 fn a_preview_scan_decrypts() {
     let content_key = super::crypto::content_key(&run(0x00));

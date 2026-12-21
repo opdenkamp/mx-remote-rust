@@ -26,7 +26,7 @@ pub use claim::{
 pub(crate) use engine::JoinFrom;
 pub use engine::{AuthEvent, CarryFrame, KeysLost, MoveGrant};
 pub use login::MeshLogin;
-pub use preview::PreviewCipher;
+pub use preview::{PreviewCipher, PreviewStreamKey};
 
 /// The key id an epoch's mesh key gives: what a signed frame's trailer
 /// names it by, and what [`AuthEvent::StaleEpoch`] reports.

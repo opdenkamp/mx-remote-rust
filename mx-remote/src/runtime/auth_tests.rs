@@ -1789,22 +1789,32 @@ fn a_preview_decrypts_under_the_mesh_key_it_names() {
         scan == preview_plaintext()
     };
 
+    let stream_key = || ctrl.remote.auth_preview_stream_key(unit);
+    let derived = crate::auth::PreviewStreamKey::derive(
+        &crate::auth::crypto::content_key(&mesh),
+        &preview_stream(),
+    );
+
     set(mesh, None);
     assert!(matches!(
         ctrl.remote.auth_preview_cipher(unit),
         Err(ControlError::NotReported(_))
     ));
+    assert!(matches!(stream_key(), Err(ControlError::NotReported(_))));
     report(&preview_stream());
     assert!(decrypts(), "under the current epoch");
+    assert_eq!(stream_key().expect("a key"), derived);
 
     set(other, Some(mesh));
     assert!(decrypts(), "under the next epoch");
+    assert_eq!(stream_key().expect("a key"), derived);
 
     set(other, None);
     assert!(matches!(
         ctrl.remote.auth_preview_cipher(unit),
         Err(ControlError::Unsupported(_))
     ));
+    assert!(matches!(stream_key(), Err(ControlError::Unsupported(_))));
 
     set(mesh, None);
     report(&crate::types::V2ipPrivacyStream {
@@ -1815,6 +1825,7 @@ fn a_preview_decrypts_under_the_mesh_key_it_names() {
         ctrl.remote.auth_preview_cipher(unit),
         Err(ControlError::Unsupported(_))
     ));
+    assert!(matches!(stream_key(), Err(ControlError::Unsupported(_))));
 }
 
 /// A member that holds no keys sends its hello plain: once the controller
