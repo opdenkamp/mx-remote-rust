@@ -248,7 +248,7 @@ dependencies = [
 
 [[package]]
 name = "mx-remote"
-version = "15.4.1"
+version = "15.5.0"
 dependencies = [
  "aes",
  "chacha20",
@@ -267,7 +267,7 @@ dependencies = [
 
 [[package]]
 name = "mx-remote-ffi"
-version = "15.4.1"
+version = "15.5.0"
 dependencies = [
  "mx-remote",
 ]
