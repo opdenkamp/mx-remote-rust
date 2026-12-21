@@ -114,6 +114,7 @@ fn peer_pinning(
     let remote = Remote::new(
         Config {
             uid: Some(driver),
+            local_ip: Some(Ipv4Addr::LOCALHOST),
             proxy: Some(config),
             ..Config::default()
         },

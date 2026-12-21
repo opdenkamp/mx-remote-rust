@@ -76,9 +76,43 @@ pub(crate) struct Conn {
     secondary: Option<Endpoint>,
 }
 
+/// Panics, in this crate's own tests, on a socket whose interface is not
+/// loopback.
+///
+/// A test client announces itself under a test uid, asks every unit to
+/// describe itself and joins groups. Off loopback all of that reaches every
+/// unit on the LAN, so a test that would leave the host stops instead.
+#[cfg(test)]
+pub(crate) fn loopback_only(address: Ipv4Addr) {
+    assert!(
+        address.is_loopback(),
+        "a test reached for {address}, off loopback"
+    );
+}
+
+/// Panics, in this crate's own tests, on a datagram addressed off the host.
+/// A group is let through: it leaves by an interface [`loopback_only`] has
+/// already checked.
+#[cfg(test)]
+pub(crate) fn loopback_only_to(to: Ipv4Addr) {
+    if !to.is_multicast() {
+        loopback_only(to);
+    }
+}
+
 /// Which interface the caller selected, by name taking precedence over
 /// address, or the host's choice when neither is given.
 fn egress_for(local_ip: Option<Ipv4Addr>, interface: Option<&str>) -> io::Result<Egress> {
+    let egress = egress_named(local_ip, interface)?;
+    #[cfg(test)]
+    match &egress {
+        Egress::Address(ip) => loopback_only(*ip),
+        Egress::Interface { name, .. } => panic!("a test selected {name}, off loopback"),
+    }
+    Ok(egress)
+}
+
+fn egress_named(local_ip: Option<Ipv4Addr>, interface: Option<&str>) -> io::Result<Egress> {
     Ok(match interface {
         // An address is preferred even when the caller named an interface,
         // because naming one by index is the platform-restricted path; the
@@ -134,6 +168,8 @@ impl Endpoint {
         egress: &Egress,
         arrival: Option<u32>,
     ) -> io::Result<Self> {
+        #[cfg(test)]
+        loopback_only_to(target);
         let multicast = target.is_multicast();
         let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
         // Every client on the host must get its own copy of each datagram.
@@ -466,6 +502,8 @@ impl Announcer {
     /// The socket for `address`, rebound when the interface's address has
     /// changed since the last send.
     fn socket_for(&mut self, address: Ipv4Addr) -> io::Result<&UdpSocket> {
+        #[cfg(test)]
+        loopback_only(address);
         if self.bound.as_ref().map(|(at, _)| *at) != Some(address) {
             self.bound = None;
             let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
@@ -496,6 +534,8 @@ impl Announcer {
                 Reach::To(to) => to,
                 Reach::SubnetBroadcast(port) => SocketAddrV4::new(broadcast, port),
             };
+            #[cfg(test)]
+            loopback_only_to(*to.ip());
             sent = socket.send_to(data, to)?;
         }
         Ok(sent)
@@ -593,6 +633,55 @@ pub(crate) fn is_timeout(e: &io::Error) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An address this host does not hold, so a bind, join or interface
+    /// selection on it fails rather than reaching a network.
+    const ELSEWHERE: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 1);
+
+    /// A scratch group and port no other test uses.
+    const GROUP: Ipv4Addr = Ipv4Addr::new(239, 255, 77, 80);
+    const PORT: u16 = 18840;
+
+    #[test]
+    #[should_panic(expected = "off loopback")]
+    fn a_test_selects_no_address_off_loopback() {
+        let _ = Conn::open(GROUP, PORT, Some(ELSEWHERE), None);
+    }
+
+    #[test]
+    #[should_panic(expected = "off loopback")]
+    fn a_test_takes_no_host_choice() {
+        let _ = Conn::open(GROUP, PORT, None, None);
+    }
+
+    /// 0.0.0.0 as a destination is this host, so the endpoint, opened, would
+    /// reach nothing beyond it either.
+    #[test]
+    #[should_panic(expected = "off loopback")]
+    fn a_test_targets_nothing_off_loopback() {
+        let _ = Conn::open(Ipv4Addr::UNSPECIFIED, PORT, Some(Ipv4Addr::LOCALHOST), None);
+    }
+
+    #[test]
+    #[should_panic(expected = "off loopback")]
+    fn a_test_announces_on_no_address_off_loopback() {
+        let _ = Announcer::new(String::new()).socket_for(ELSEWHERE);
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    #[should_panic(expected = "off loopback")]
+    fn a_test_announces_to_nothing_off_loopback() {
+        let lo = netif::name_holding(Ipv4Addr::LOCALHOST).expect("lo has a name");
+        let to = SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, PORT);
+        let _ = Announcer::new(lo).send(b"x", &[Reach::To(to)]);
+    }
+
+    #[test]
+    #[should_panic(expected = "off loopback")]
+    fn a_test_joins_no_preview_off_loopback() {
+        let _ = open_preview(GROUP, PORT, Some(ELSEWHERE), None, READ_TIMEOUT);
+    }
 
     /// A frame sent to a group came by multicast, one sent to a unicast or
     /// broadcast address by broadcast, whichever endpoint took it; without a

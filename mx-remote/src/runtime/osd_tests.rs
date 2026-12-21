@@ -44,6 +44,8 @@ fn mesh() -> Mesh {
     )
     .expect("a loopback socket could not be opened");
     lock(&remote.shared.tx).set_conn(Some(conn));
+    // The image server listens on the selected address, which is loopback.
+    lock(&remote.shared.network).local_ip = Some(Ipv4Addr::LOCALHOST);
     let m = Mesh {
         remote,
         tap,
@@ -907,13 +909,12 @@ fn a_sync_s_logos_are_fetched_from_its_source() {
 }
 
 /// The images are served on the selected interface's address alone, and
-/// follow it to another on the same port.
+/// stay on their port when the client reopens on it.
+///
+/// Both addresses are on `lo`, which holds all of 127/8: a test opens nothing
+/// off loopback, so moving to another interface has no test.
 #[test]
 fn images_are_served_on_the_selected_address_alone() {
-    let Some(other) = crate::wire::valid_addresses().into_iter().next() else {
-        eprintln!("skipped: the host has no interface besides loopback");
-        return;
-    };
     let m = mesh();
     {
         // A scratch endpoint of its own, for update_config to reopen.
@@ -925,34 +926,27 @@ fn images_are_served_on_the_selected_address_alone() {
     c.images = Some(images());
     m.remote.send_osd_sync(c).expect("sent");
     let held = u16_at(&m.sent().remove(0), 22);
-    // A preview's images come from a server of their own, which moves too.
+    // A preview's images come from a server of their own.
     m.tap.clear();
     let mut c = content(1);
     c.images = Some(images());
     m.remote.send_osd_preview(m.a, c, 0, 0).expect("sent");
     let preview = u16_at(&m.sent().remove(0), 22);
+    let elsewhere = Ipv4Addr::new(127, 0, 0, 2);
+    let served = |ip: Ipv4Addr, port: u16| TcpStream::connect((ip, port)).is_ok();
     for port in [held, preview] {
-        let served = |ip: Ipv4Addr| TcpStream::connect((ip, port)).is_ok();
-        assert!(
-            served(Ipv4Addr::LOCALHOST) && served(other),
-            "not on every address"
-        );
-    }
-
-    m.remote.update_config(Some(other)).expect("moved");
-    for port in [held, preview] {
-        let served = |ip: Ipv4Addr| TcpStream::connect((ip, port)).is_ok();
-        assert!(served(other), "{port} not served on {other}");
-        assert!(!served(Ipv4Addr::LOCALHOST), "{port} served on loopback");
+        assert!(served(Ipv4Addr::LOCALHOST, port), "{port} not served");
+        assert!(!served(elsewhere, port), "{port} served on every address");
     }
 
     m.remote
         .update_config(Some(Ipv4Addr::LOCALHOST))
-        .expect("moved");
+        .expect("reopened");
     for port in [held, preview] {
-        let served = |ip: Ipv4Addr| TcpStream::connect((ip, port)).is_ok();
-        assert!(served(Ipv4Addr::LOCALHOST), "{port} not served on loopback");
-        assert!(!served(other), "{port} served on {other}");
+        assert!(
+            served(Ipv4Addr::LOCALHOST, port),
+            "{port} not served after reopening"
+        );
     }
 }
 
@@ -1161,6 +1155,7 @@ fn a_new_preview_replaces_the_unit_s_last() {
 #[test]
 fn a_preview_that_cannot_be_sent_is_not_kept() {
     let (remote, tap) = client_with(0xFE, Arc::new(()));
+    lock(&remote.shared.network).local_ip = Some(Ipv4Addr::LOCALHOST);
     let unit = uid_n(0x21);
     remote.shared.process_datagram(
         &datagram(

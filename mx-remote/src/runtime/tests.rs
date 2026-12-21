@@ -739,11 +739,13 @@ fn a_handler_may_read_the_state_its_event_describes() {
 #[test]
 fn starting_announces_and_solicits_before_it_returns() {
     let (remote, tap) = client(205);
-    if remote.start().is_err() {
-        // No usable multicast interface here; the ordering is untested rather
-        // than shown to hold.
-        return;
+    {
+        let mut network = lock(&remote.shared.network);
+        network.local_ip = Some(Ipv4Addr::LOCALHOST);
+        network.target_ip = Some(Ipv4Addr::LOCALHOST);
+        network.port = Some(STARTED_PORT);
     }
+    remote.start().expect("a loopback client starts");
     let opcodes = tap.opcodes();
     remote.close();
 
@@ -757,6 +759,10 @@ fn starting_announces_and_solicits_before_it_returns() {
         "start returned without asking the network to describe itself"
     );
 }
+
+/// The port [`starting_announces_and_solicits_before_it_returns`] starts on,
+/// which no other test sends to.
+const STARTED_PORT: u16 = 18827;
 
 /// Collects the device events a probe pass produces.
 #[derive(Default)]

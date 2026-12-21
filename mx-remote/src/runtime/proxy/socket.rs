@@ -74,6 +74,8 @@ impl ProxySocket {
 
     /// Sends `datagram` to the proxy port at `address`.
     pub(super) fn send_to(&self, datagram: &[u8], address: Ipv4Addr) -> io::Result<usize> {
+        #[cfg(test)]
+        crate::wire::loopback_only(address);
         self.inner
             .socket
             .send_to(datagram, SocketAddrV4::new(address, self.inner.port))
@@ -148,6 +150,15 @@ mod tests {
         sender
             .send_to(data, (Ipv4Addr::LOCALHOST, port))
             .expect("sent");
+    }
+
+    /// 0.0.0.0 as a destination is this host, so the datagram, sent, would
+    /// reach nothing beyond it either.
+    #[test]
+    #[should_panic(expected = "off loopback")]
+    fn a_test_sends_to_no_controller_off_loopback() {
+        let (socket, _) = ProxySocket::open(18841).expect("opens");
+        let _ = socket.send_to(b"x", Ipv4Addr::UNSPECIFIED);
     }
 
     /// Every owner hears every datagram, and one that lets go hears no more

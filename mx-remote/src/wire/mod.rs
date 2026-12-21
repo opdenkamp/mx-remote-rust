@@ -65,6 +65,8 @@ pub use uid::{BayUid, DeviceUid, UidParseError};
 pub(crate) use bayconfig::{parse_bay_config, BayConfig, BAY_CONFIG_SIZE};
 #[cfg(target_os = "linux")]
 pub(crate) use conn::arrived_on;
+#[cfg(test)]
+pub(crate) use conn::loopback_only;
 pub(crate) use conn::{is_timeout, open_preview, Announcer, Conn, Path, Reach};
 pub(crate) use controller::*;
 pub(crate) use frame::{Frame, DEVICE_NAME_LEN, FW_VERSION_LEN};
@@ -88,6 +90,6 @@ pub(crate) use uid::UID_LEN;
 // from a release build rather than carried there behind an allow.
 // Read only by the socket tests, which are Linux-only.
 #[cfg(all(test, target_os = "linux"))]
-pub(crate) use netif::{default_local_ip, name_holding};
+pub(crate) use netif::{index_holding, name_holding};
 #[cfg(test)]
 pub(crate) use opcode::protocol_for;

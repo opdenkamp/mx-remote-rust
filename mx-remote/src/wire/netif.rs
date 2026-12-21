@@ -134,6 +134,7 @@ pub(crate) fn host_addresses() -> Vec<Ipv4Addr> {
 /// The first address the host enumerates, which on a multi-homed machine is
 /// arbitrary. It is picked anyway rather than refused, because the single-homed
 /// case is both the common one and unambiguous.
+#[cfg(not(test))]
 pub(crate) fn default_local_ip() -> io::Result<Ipv4Addr> {
     interfaces().first().map(|i| i.address).ok_or_else(|| {
         io::Error::new(
@@ -141,6 +142,13 @@ pub(crate) fn default_local_ip() -> io::Result<Ipv4Addr> {
             "the host has no non-loopback IPv4 address",
         )
     })
+}
+
+/// Refuses the host's choice in this crate's own tests, which name loopback:
+/// the address it picks is off loopback by construction.
+#[cfg(test)]
+pub(crate) fn default_local_ip() -> io::Result<Ipv4Addr> {
+    panic!("a test asked for the host's interface, off loopback")
 }
 
 /// The interface named `name`: its first non-loopback address, or its

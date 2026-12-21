@@ -473,15 +473,28 @@ fn closing_the_client_closes_its_previews() {
 
 #[test]
 fn a_new_local_address_is_a_new_join() {
-    let rig = Rig::new();
+    // Named by interface, so the endpoint stays on lo whatever address is
+    // selected, and to one unicast target, which needs no broadcast address.
+    let rig = Rig::with(Config {
+        interface: Some(crate::wire::name_holding(LOOPBACK).expect("lo has a name")),
+        target_ip: Some(LOOPBACK),
+        port: Some(MOVED_PORT),
+        ..Config::default()
+    });
     rig.group(Some(Ipv4Addr::new(239, 77, 0, 7)));
     let preview = joined(&rig);
     let generation = preview.receiver.lock().generation;
-    rig.remote.update_config(None).expect("the host's choice");
+    // Another address on lo, which holds all of 127/8.
+    let other = Ipv4Addr::new(127, 0, 0, 2);
+    rig.remote.update_config(Some(other)).expect("moved");
     let g = preview.receiver.lock();
-    assert_eq!(g.wanted.local_ip, None);
+    assert_eq!(g.wanted.local_ip, Some(other));
     assert!(g.generation > generation);
 }
+
+/// The port [`a_new_local_address_is_a_new_join`] reopens its endpoint on,
+/// which no other test sends to.
+const MOVED_PORT: u16 = 18828;
 
 #[test]
 fn only_a_known_oneip_unit_has_a_preview() {

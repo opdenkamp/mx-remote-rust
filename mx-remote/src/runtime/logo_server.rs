@@ -48,6 +48,8 @@ impl LogoServer {
     /// [`Ipv4Addr::UNSPECIFIED`] listens on every interface, for a client
     /// with no interface selected, or one selected that has no address.
     pub(super) fn start(address: Ipv4Addr, port: u16) -> io::Result<Self> {
+        #[cfg(test)]
+        crate::wire::loopback_only(address);
         let listener = TcpListener::bind((address, port))?;
         // Polled rather than parked in accept, so dropping the server does
         // not have to wait for a unit to connect.
@@ -177,6 +179,13 @@ fn slot_of(head: &[u8]) -> Option<usize> {
 mod tests {
     use super::*;
 
+    /// 192.0.2.1 is no address of this host, so the bind, made, would fail.
+    #[test]
+    #[should_panic(expected = "off loopback")]
+    fn a_test_serves_on_no_address_off_loopback() {
+        let _ = LogoServer::start(Ipv4Addr::new(192, 0, 2, 1), 0);
+    }
+
     fn get(port: u16, path: &str) -> Vec<u8> {
         request(port, "GET", path)
     }
@@ -202,7 +211,7 @@ mod tests {
 
     #[test]
     fn a_slot_is_served_whole_with_its_length() {
-        let server = LogoServer::start(Ipv4Addr::UNSPECIFIED, 0).expect("start");
+        let server = LogoServer::start(Ipv4Addr::LOCALHOST, 0).expect("start");
         let png: Vec<u8> = (0..70_000u32).map(|i| (i * 7) as u8).collect();
         server.set_images([
             Arc::from(&b""[..]),
@@ -221,7 +230,7 @@ mod tests {
 
     #[test]
     fn an_empty_or_unknown_slot_is_not_found() {
-        let server = LogoServer::start(Ipv4Addr::UNSPECIFIED, 0).expect("start");
+        let server = LogoServer::start(Ipv4Addr::LOCALHOST, 0).expect("start");
         server.set_images([
             Arc::from(&b""[..]),
             Arc::from(&b"two"[..]),

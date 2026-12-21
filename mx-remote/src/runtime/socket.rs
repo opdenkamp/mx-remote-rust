@@ -103,7 +103,7 @@ const SETTLE: Duration = Duration::from_millis(300);
 const PING: &[u8] = b"ping";
 
 fn conn(at: Scratch) -> Option<Conn> {
-    Conn::open(at.group, at.port, None, None).ok()
+    Conn::open(at.group, at.port, Some(Ipv4Addr::LOCALHOST), None).ok()
 }
 
 /// Reports that the host could not answer the question, which the harness has
@@ -137,7 +137,7 @@ struct Probe {
 /// A multicast sender pinned to the interface the library will use, so what it
 /// sends reaches the same place the library is listening.
 fn sender(at: Scratch) -> Option<(UdpSocket, SocketAddrV4)> {
-    let local = crate::wire::default_local_ip().ok()?;
+    let local = Ipv4Addr::LOCALHOST;
     let socket = Socket::new(Domain::IPV4, Type::DGRAM, None).ok()?;
     socket
         .bind(&SockAddr::from(SocketAddrV4::new(local, 0)))
@@ -149,7 +149,7 @@ fn sender(at: Scratch) -> Option<(UdpSocket, SocketAddrV4)> {
 
 impl Probe {
     fn open(at: Scratch) -> Option<Self> {
-        let local = crate::wire::default_local_ip().ok()?;
+        let local = Ipv4Addr::LOCALHOST;
         let (sender, group) = sender(at)?;
 
         let listener = Socket::new(Domain::IPV4, Type::DGRAM, None).ok()?;
@@ -277,6 +277,7 @@ fn an_announcement_reaches_the_wire() {
 
     let remote = Remote::new(
         Config {
+            local_ip: Some(Ipv4Addr::LOCALHOST),
             uid: Some(uid_n(210)),
             target_ip: Some(TO_THE_WIRE.group),
             port: Some(TO_THE_WIRE.port),
@@ -335,6 +336,7 @@ fn a_frame_on_the_wire_reaches_the_registry() {
 
     let remote = Remote::new(
         Config {
+            local_ip: Some(Ipv4Addr::LOCALHOST),
             uid: Some(uid_n(230)),
             target_ip: Some(FROM_THE_WIRE.group),
             port: Some(FROM_THE_WIRE.port),
@@ -377,6 +379,7 @@ fn a_successful_announcement_re_arms_the_timer() {
     };
     let remote = Remote::new(
         Config {
+            local_ip: Some(Ipv4Addr::LOCALHOST),
             uid: Some(uid_n(220)),
             ..Config::default()
         },
@@ -417,6 +420,7 @@ fn a_send_does_not_wait_for_the_receive_thread() {
     };
     let remote = Remote::new(
         Config {
+            local_ip: Some(Ipv4Addr::LOCALHOST),
             uid: Some(uid_n(240)),
             target_ip: Some(UNBLOCKED.group),
             port: Some(UNBLOCKED.port),
@@ -482,47 +486,44 @@ fn a_datagram_s_path_is_where_it_was_sent() {
     assert_eq!(path_of(b"multicast"), Some(Path::Multicast));
 }
 
-/// A selected interface is the only one datagrams are taken from: one that
-/// arrived on another is dropped, though the socket is bound to every address.
+/// A selected interface is the only one datagrams are taken from: an
+/// endpoint on `lo` takes a datagram that arrived there, and one that arrived
+/// on any other interface is dropped, though the socket is bound to every
+/// address.
 ///
-/// The datagram goes to 127.0.0.1, so it arrives on `lo`. An endpoint on `lo`
-/// takes it, and one on the host's other interface does not; an endpoint on
-/// no interface in particular takes it first, which proves the host delivers
-/// it to that port at all.
+/// Only the first half has a socket: a test never opens one off loopback, so
+/// the drop is pinned on the rule the receive path applies to each datagram's
+/// arrival index.
 #[test]
 fn a_datagram_on_another_interface_is_dropped() {
-    let Ok(other) = crate::wire::default_local_ip() else {
-        return skipped("the host has no interface besides loopback");
-    };
-    let arrives = |local_ip: Option<Ipv4Addr>| {
-        let c = Conn::open(Ipv4Addr::LOCALHOST, ARRIVAL_PORT, local_ip, None)
-            .expect("the arrival port binds");
-        let sender = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("a loopback socket binds");
-        sender
-            .send_to(PING, (Ipv4Addr::LOCALHOST, ARRIVAL_PORT))
-            .expect("a loopback send goes");
-        let mut buf = vec![0u8; 2048];
-        let deadline = Instant::now() + DELIVERY;
-        while Instant::now() < deadline {
-            if let Ok(Some((data, _, _))) = c.recv(&mut buf) {
-                if data == PING {
-                    return true;
-                }
-            }
-        }
-        false
-    };
-
-    if !arrives(None) {
-        return skipped("the host does not deliver to the arrival port");
+    let c = Conn::open(
+        Ipv4Addr::LOCALHOST,
+        ARRIVAL_PORT,
+        Some(Ipv4Addr::LOCALHOST),
+        None,
+    )
+    .expect("the arrival port binds");
+    let sender = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("a loopback socket binds");
+    sender
+        .send_to(PING, (Ipv4Addr::LOCALHOST, ARRIVAL_PORT))
+        .expect("a loopback send goes");
+    let mut buf = vec![0u8; 2048];
+    let deadline = Instant::now() + DELIVERY;
+    let mut taken = false;
+    while Instant::now() < deadline && !taken {
+        taken = matches!(c.recv(&mut buf), Ok(Some((data, _, _))) if data == PING);
     }
+    assert!(taken, "dropped on its own interface");
+
+    let lo = crate::wire::index_holding(Ipv4Addr::LOCALHOST).expect("lo has an index");
+    assert!(crate::wire::arrived_on(Some(lo), lo));
     assert!(
-        arrives(Some(Ipv4Addr::LOCALHOST)),
-        "dropped on its own interface"
+        !crate::wire::arrived_on(Some(lo), lo + 1),
+        "taken from another interface"
     );
     assert!(
-        !arrives(Some(other)),
-        "taken from {other}'s interface by way of lo"
+        crate::wire::arrived_on(None, lo + 1),
+        "no interface selected took nothing"
     );
 }
 
@@ -541,15 +542,13 @@ fn an_interface_only_announced_on_gets_the_hello_alone() {
     if !probe.host_loops_back() {
         return skipped("no multicast loopback delivery");
     }
-    let Some(interface) = crate::wire::default_local_ip()
-        .ok()
-        .and_then(crate::wire::name_holding)
-    else {
-        return skipped("the probe's interface has no name");
+    let Some(interface) = crate::wire::name_holding(Ipv4Addr::LOCALHOST) else {
+        return skipped("the loopback interface has no name");
     };
 
     let remote = Remote::new(
         Config {
+            local_ip: Some(Ipv4Addr::LOCALHOST),
             uid: Some(uid_n(211)),
             target_ip: Some(ANNOUNCED_ONLY.group),
             port: Some(ANNOUNCED_ONLY.port),
@@ -647,15 +646,13 @@ fn an_interface_named_while_running_is_announced_on() {
     if !probe.host_loops_back() {
         return skipped("no multicast loopback delivery");
     }
-    let Some(interface) = crate::wire::default_local_ip()
-        .ok()
-        .and_then(crate::wire::name_holding)
-    else {
-        return skipped("the probe's interface has no name");
+    let Some(interface) = crate::wire::name_holding(Ipv4Addr::LOCALHOST) else {
+        return skipped("the loopback interface has no name");
     };
 
     let remote = Remote::new(
         Config {
+            local_ip: Some(Ipv4Addr::LOCALHOST),
             uid: Some(uid_n(212)),
             target_ip: Some(ANNOUNCED_LATER.group),
             port: Some(ANNOUNCED_LATER.port),
@@ -728,16 +725,14 @@ fn the_mesh_is_handed_on_whole() {
     if !probe.host_loops_back() {
         return skipped("no multicast loopback delivery");
     }
-    let Some(interface) = crate::wire::default_local_ip()
-        .ok()
-        .and_then(crate::wire::name_holding)
-    else {
-        return skipped("the probe's interface has no name");
+    let Some(interface) = crate::wire::name_holding(Ipv4Addr::LOCALHOST) else {
+        return skipped("the loopback interface has no name");
     };
 
     let relayed = Arc::new(Relayed::default());
     let remote = Remote::new(
         Config {
+            local_ip: Some(Ipv4Addr::LOCALHOST),
             uid: Some(uid_n(240)),
             target_ip: Some(RELAYED.group),
             port: Some(RELAYED.port),
@@ -833,16 +828,14 @@ fn an_announce_interface_hears_the_announce_uid() {
     if !probe.host_loops_back() {
         return skipped("no multicast loopback delivery");
     }
-    let Some(interface) = crate::wire::default_local_ip()
-        .ok()
-        .and_then(crate::wire::name_holding)
-    else {
-        return skipped("the probe's interface has no name");
+    let Some(interface) = crate::wire::name_holding(Ipv4Addr::LOCALHOST) else {
+        return skipped("the loopback interface has no name");
     };
 
     let (own, alias) = (uid_n(254), uid_n(255));
     let remote = Remote::new(
         Config {
+            local_ip: Some(Ipv4Addr::LOCALHOST),
             uid: Some(own),
             announce_uid: Some(alias),
             target_ip: Some(ANNOUNCED_UID.group),
