@@ -26,7 +26,7 @@ const FROM: Ipv4Addr = Ipv4Addr::new(10, 8, 8, 9);
 /// Frames are assembled inside the method that sends them, so this is the only
 /// way to read back what the client would put on the wire.
 #[derive(Default)]
-pub(super) struct Tap(Mutex<Vec<Vec<u8>>>);
+pub(super) struct Tap(pub(super) Mutex<Vec<Vec<u8>>>);
 
 impl Tap {
     /// The opcodes captured so far.

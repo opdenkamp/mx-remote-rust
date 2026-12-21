@@ -30,6 +30,7 @@ mod netif;
 mod opcode;
 mod osd;
 mod payload;
+mod rtp_jpeg;
 mod signed;
 mod text;
 mod tx;
@@ -55,13 +56,16 @@ pub use enums::{
 pub use netif::valid_addresses;
 #[cfg(target_os = "espidf")]
 pub use netif::{set_host_interfaces, HostInterface};
+pub use rtp_jpeg::{
+    rtp_jpeg_headers, rtp_jpeg_quant_tables, JpegFrame, RtpJpegAssembler, RTP_JPEG_SCAN_MAX,
+};
 pub use tx::SendError;
 pub use uid::{BayUid, DeviceUid, UidParseError};
 
 pub(crate) use bayconfig::{parse_bay_config, BayConfig, BAY_CONFIG_SIZE};
 #[cfg(target_os = "linux")]
 pub(crate) use conn::arrived_on;
-pub(crate) use conn::{Announcer, Conn, Path, Reach};
+pub(crate) use conn::{is_timeout, open_preview, Announcer, Conn, Path, Reach};
 pub(crate) use controller::*;
 pub(crate) use frame::{Frame, DEVICE_NAME_LEN, FW_VERSION_LEN};
 pub(crate) use frame::{HEADER_LEN, MAGIC};

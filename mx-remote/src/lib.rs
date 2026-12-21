@@ -100,7 +100,8 @@ pub use runtime::{
     AuthFrame, AuthJoin, AuthPeer, AuthResend, AuthStatus, CarryPage, KeyControllerState,
 };
 pub use runtime::{
-    BayInfo, BayLinkRecord, Config, ControlError, DeviceInfo, DeviceTreeEntry, Remote,
+    BayInfo, BayLinkRecord, Config, ControlError, DeviceInfo, DeviceTreeEntry, Remote, V2ipPreview,
+    V2ipPreviewFrame, V2ipPreviewFrames, V2ipPreviewState, V2IP_PREVIEW_IDLE,
 };
 #[cfg(feature = "proxy")]
 pub use runtime::{ProxyConfig, ProxyJoinStatus, ProxyPairStatus, ProxyResult};

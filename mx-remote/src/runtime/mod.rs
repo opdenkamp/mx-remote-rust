@@ -13,6 +13,7 @@ mod logo_server;
 mod mesh;
 mod metadata;
 mod osd;
+mod preview;
 #[cfg(feature = "proxy")]
 mod proxy;
 mod relay;
@@ -57,6 +58,9 @@ pub use auth::{
 pub use control::ControlError;
 pub use info::{BayInfo, BayLinkRecord, DeviceInfo, DeviceTreeEntry};
 use osd::OsdSender;
+pub use preview::{
+    V2ipPreview, V2ipPreviewFrame, V2ipPreviewFrames, V2ipPreviewState, V2IP_PREVIEW_IDLE,
+};
 #[cfg(feature = "proxy")]
 pub use proxy::{ProxyConfig, ProxyJoinStatus, ProxyPairStatus, ProxyResult};
 use schedule::Schedule;
@@ -450,6 +454,8 @@ struct Shared {
     /// Frame authentication, when this client runs it.
     #[cfg(feature = "auth")]
     auth: Option<crate::auth::Shared>,
+    /// The live preview receivers, by unit.
+    previews: preview::Receivers,
 }
 
 /// The network parameters the socket was opened with, so it can be reopened.
@@ -657,6 +663,7 @@ impl Remote {
                 peer: Mutex::new(None),
                 #[cfg(feature = "auth")]
                 auth,
+                previews: Mutex::default(),
             }),
             workers: Mutex::new(Vec::new()),
         })
@@ -714,6 +721,7 @@ impl Remote {
             peer.leave();
         }
         self.shared.closing.store(true, Ordering::SeqCst);
+        self.shared.stop_previews();
         for worker in std::mem::take(&mut *lock(&self.workers)) {
             let _ = worker.join();
         }
@@ -1257,6 +1265,7 @@ impl Remote {
         lock(&self.shared.own_controller).sent = None;
         self.shared.announce();
         let _ = self.shared.discover();
+        self.shared.refresh_previews();
         self.shared.move_logo_server(network.listen_address())
     }
 
@@ -1384,6 +1393,15 @@ impl Shared {
     }
 
     fn dispatch(&self, events: Vec<Event>) {
+        // Ahead of the handler, so one reading a preview's state on either
+        // event finds it applied.
+        for event in &events {
+            match event {
+                Event::V2ipPreviewChanged { device, .. } => self.refresh_preview(*device, false),
+                Event::V2ipPrivacyChanged { device, .. } => self.refresh_preview(*device, true),
+                _ => {}
+            }
+        }
         for event in events {
             event.dispatch(&*self.handler);
         }

@@ -19,7 +19,7 @@ use super::*;
 const FROM: Ipv4Addr = Ipv4Addr::new(10, 8, 8, 9);
 
 #[derive(Debug, Default)]
-struct MemStore(Mutex<Option<Vec<u8>>>);
+pub(super) struct MemStore(Mutex<Option<Vec<u8>>>);
 
 impl AuthStore for MemStore {
     fn load(&self) -> io::Result<Option<Vec<u8>>> {

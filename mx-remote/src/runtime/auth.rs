@@ -11,9 +11,10 @@ use crate::auth::engine::Outbound;
 use crate::auth::msg;
 use crate::auth::store::{Epoch, Pin};
 use crate::auth::{
-    lock, AuthMode, CarryFrame, ClaimCode, KeysLost, MeshLogin, MoveGrant, PairFlags, PairKey,
-    PairingCode, PasswordSalt, PreviewCipher,
+    lock, AuthEvent, AuthMode, CarryFrame, ClaimCode, KeysLost, MeshLogin, MoveGrant, PairFlags,
+    PairKey, PairingCode, PasswordSalt, PreviewCipher,
 };
+use crate::types::V2ipPrivacyStream;
 use crate::wire::{op, Addressee, DeviceUid};
 
 /// A keyed peer: a unit that holds the mesh keys.
@@ -139,9 +140,35 @@ impl Shared {
             return;
         };
         let events = lock(auth).take_events();
+        // The mesh keys may have arrived after a unit's report named one.
+        if events.contains(&AuthEvent::Changed) {
+            self.refresh_previews();
+        }
         for event in events {
             self.handler.on_auth(event);
         }
+    }
+
+    /// The cipher of a preview the unit encrypts as `stream` says, under
+    /// whichever mesh key this client holds that it names.
+    pub(super) fn preview_cipher(
+        &self,
+        stream: &V2ipPrivacyStream,
+    ) -> Result<PreviewCipher, ControlError> {
+        let auth = self.auth.as_ref().ok_or(ControlError::Unsupported(
+            "frame authentication is not configured",
+        ))?;
+        let rec = lock(auth).record().clone();
+        let content_key = [rec.current, rec.next]
+            .into_iter()
+            .flatten()
+            .map(|epoch| epoch.key)
+            .find(|key| content_key_id(key) == stream.key_id)
+            .map(|key| content_key(&key))
+            .ok_or(ControlError::Unsupported(
+                "no mesh key held matches the preview's",
+            ))?;
+        Ok(PreviewCipher::new(&content_key, stream))
     }
 
     /// The protocol version this client's hello announces.
@@ -653,18 +680,7 @@ impl Remote {
                 "the unit sends its preview in the clear",
             ));
         }
-        let auth = self.auth_engine()?;
-        let rec = lock(auth).record().clone();
-        let content_key = [rec.current, rec.next]
-            .into_iter()
-            .flatten()
-            .map(|epoch| epoch.key)
-            .find(|key| content_key_id(key) == stream.key_id)
-            .map(|key| content_key(&key))
-            .ok_or(ControlError::Unsupported(
-                "no mesh key held matches the preview's",
-            ))?;
-        Ok(PreviewCipher::new(&content_key, &stream))
+        self.shared.preview_cipher(&stream)
     }
 
     fn nonce() -> Nonce24 {

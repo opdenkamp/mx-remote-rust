@@ -502,6 +502,44 @@ impl Announcer {
     }
 }
 
+/// How much a live preview socket may buffer: a unit sends each picture as
+/// one unpaced burst of some 13 KB.
+const PREVIEW_RECV_BUFFER: usize = 1 << 20;
+
+/// A receive-only socket for a OneIP unit's live preview: on `port`, joined
+/// to `group` on the interface the caller selected.
+///
+/// It is bound to the group's address where that is what limits it to the
+/// group's datagrams, as on Unix; elsewhere it is bound to every address,
+/// where two such sockets on the same port each get both groups' datagrams.
+/// SO_REUSEADDR lets other receivers on the host bind the same group, each
+/// getting every datagram.
+pub(crate) fn open_preview(
+    group: Ipv4Addr,
+    port: u16,
+    local_ip: Option<Ipv4Addr>,
+    interface: Option<&str>,
+    read_timeout: Duration,
+) -> io::Result<UdpSocket> {
+    let egress = egress_for(local_ip, interface)?;
+    let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
+    socket.set_reuse_address(true)?;
+    // A smaller buffer than asked for loses only the tail of a burst, which
+    // costs that one picture.
+    let _ = socket.set_recv_buffer_size(PREVIEW_RECV_BUFFER);
+    #[cfg(unix)]
+    let bound = group;
+    #[cfg(not(unix))]
+    let bound = Ipv4Addr::UNSPECIFIED;
+    socket.bind(&SockAddr::from(SocketAddrV4::new(bound, port)))?;
+    socket.set_read_timeout(Some(read_timeout))?;
+    match egress {
+        Egress::Address(ip) => socket.join_multicast_v4(&group, &ip)?,
+        Egress::Interface { index, .. } => join_by_index(&socket, &group, index)?,
+    }
+    Ok(socket.into())
+}
+
 /// Pins the socket to one interface, for an interface that has no address to
 /// select it by.
 ///
@@ -545,7 +583,7 @@ fn join_by_index(_socket: &Socket, _group: &Ipv4Addr, index: u32) -> io::Result<
 ///
 /// The two kinds are one condition under two names: a Unix socket reports the
 /// expired `SO_RCVTIMEO` as `EAGAIN` and a Windows one as `WSAETIMEDOUT`.
-fn is_timeout(e: &io::Error) -> bool {
+pub(crate) fn is_timeout(e: &io::Error) -> bool {
     matches!(
         e.kind(),
         io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
