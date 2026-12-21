@@ -61,6 +61,9 @@ pub(crate) struct State {
     pub(crate) frames_received: u64,
     /// A peer asked this client to announce itself, and it has not yet.
     pub(crate) hello_requested: bool,
+    /// A peer asked how this client's own streams are encrypted, and it has
+    /// not answered yet.
+    pub(crate) privacy_requested: bool,
     /// Devices that may hold state this client never received, and have not
     /// yet been asked for it.
     pub(crate) state_requests: Vec<DeviceUid>,
@@ -160,6 +163,7 @@ impl State {
             links: BayLinks::default(),
             frames_received: 0,
             hello_requested: false,
+            privacy_requested: false,
             state_requests: Vec::new(),
             osd_requests: Vec::new(),
             osd_sync_asked: None,

@@ -14,6 +14,7 @@ mod mesh;
 mod metadata;
 mod osd;
 mod preview;
+mod privacy;
 #[cfg(feature = "proxy")]
 mod proxy;
 mod relay;
@@ -25,6 +26,8 @@ mod auth_tests;
 mod control_tests;
 #[cfg(test)]
 mod controller_tests;
+#[cfg(test)]
+mod privacy_tests;
 #[cfg(test)]
 mod tests;
 
@@ -428,6 +431,8 @@ struct Shared {
     state: Mutex<State>,
     tx: Mutex<Tx>,
     schedule: Mutex<Schedule>,
+    /// How the streams this client sends itself are encrypted.
+    own_privacy: Mutex<privacy::OwnPrivacy>,
     network: Mutex<Network>,
     osd: Mutex<OsdSender>,
     /// Woken when units ask for overlay settings.
@@ -641,6 +646,7 @@ impl Remote {
                 state: Mutex::new(state),
                 tx: Mutex::new(tx),
                 schedule: Mutex::new(Schedule::new()),
+                own_privacy: Mutex::default(),
                 network: Mutex::new(Network {
                     target_ip: config.target_ip,
                     port: config.port,
@@ -1430,7 +1436,14 @@ impl Shared {
         path: Option<Path>,
     ) -> Option<(Vec<u8>, bool)> {
         let passed;
-        let (events, hello_requested, state_requests, osd_requests, controller_requests) = {
+        let (
+            events,
+            hello_requested,
+            state_requests,
+            osd_requests,
+            controller_requests,
+            privacy_requested,
+        ) = {
             let mut state = lock(&self.state);
             let now = Instant::now();
             #[cfg(feature = "auth")]
@@ -1462,6 +1475,7 @@ impl Shared {
                 std::mem::take(&mut state.state_requests),
                 std::mem::take(&mut state.osd_requests),
                 std::mem::take(&mut state.controller_state_requests),
+                std::mem::take(&mut state.privacy_requested),
             )
         };
         let reports: Vec<_> = events
@@ -1486,6 +1500,9 @@ impl Shared {
         }
         if !controller_requests.is_empty() {
             self.answer_controller_requests(controller_requests);
+        }
+        if privacy_requested {
+            self.repeat_privacy(Instant::now(), true);
         }
         self.send_controller_asks();
         self.send_metadata_outbox();
@@ -1843,6 +1860,7 @@ impl Shared {
         for device in owed {
             let _ = self.send(&Addressee::Broadcast, op::SYS_DISCOVER, device.as_bytes());
         }
+        self.repeat_privacy(now, false);
         self.send_controller_asks();
         self.send_metadata_outbox();
         #[cfg(feature = "auth")]

@@ -731,7 +731,7 @@ impl Remote {
 
     /// The key to encrypt streams of this client's own under, for a key
     /// generator and version the caller picks, with the key id to report
-    /// beside them.
+    /// beside them ([`Remote::announce_v2ip_privacy`]).
     ///
     /// It comes from the current epoch, which every member encrypts under
     /// until the controller activates the next. A mesh key change raises

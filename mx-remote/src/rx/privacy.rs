@@ -8,7 +8,7 @@ use std::net::Ipv4Addr;
 use crate::event::Event;
 use crate::state::State;
 use crate::types::{V2ipPrivacy, V2ipPrivacyStream};
-use crate::wire::UID_LEN;
+use crate::wire::{DeviceUid, UID_LEN};
 
 use super::handlers::{u16_at, u32_at};
 use super::Rx;
@@ -19,6 +19,9 @@ const PRIVACY_HEADER_SIZE: usize = UID_LEN + 4;
 
 /// The type of a frame a source unit reports its streams in.
 const PRIVACY_REPORT: u8 = 0;
+
+/// The type of a frame asking a source for its report.
+const PRIVACY_REQUEST: u8 = 1;
 
 /// The streams every report carries: video, audio and ancillary data.
 const PRIVACY_STREAMS: usize = 3;
@@ -34,10 +37,20 @@ const PRIVACY_STREAM_SIZE: usize = 48;
 /// Keeps the parameters a source unit reports, for the unit that sent them.
 ///
 /// The header's uid plays no part, as units file a report by its sender too.
-/// A request is for a unit with an encoder to answer, which this client is
-/// not.
+/// A request naming this client, or the zero uid for every source, is
+/// answered with the report of the streams this client sends itself.
 pub(super) fn privacy(state: &mut State, rx: &Rx<'_>, ev: &mut Vec<Event>) {
     let p = rx.frame.payload();
+    if p.len() >= PRIVACY_HEADER_SIZE && p[UID_LEN] == PRIVACY_REQUEST {
+        if rx
+            .frame
+            .uid(0)
+            .is_some_and(|to| to == state.uid || to == DeviceUid::ZERO)
+        {
+            state.privacy_requested = true;
+        }
+        return;
+    }
     let len = PRIVACY_HEADER_SIZE + PRIVACY_STREAMS * PRIVACY_STREAM_SIZE;
     if p.len() < len
         || p[UID_LEN] != PRIVACY_REPORT

@@ -11,9 +11,9 @@ use std::net::Ipv4Addr;
 
 use crate::types::{
     AmpZoneSettings, MeshOperation, RcSettings, ThirdPartyVendor, UnitNetConfig, UnitStatus,
-    V2ipAudioFormat, V2ipDeviceSettings, V2ipDownmix, V2ipPtpMessages, V2ipStreamSources,
-    V2ipTestcard, V2ipTilingConfig, V2ipVlan, VideoWallOp, VideoWallWindow, VolumeMuteStatus,
-    RC_STATUS_NAME_MAX, UNIT_MAX_TEMPERATURES, VIDEO_WALL_CLEARED,
+    V2ipAudioFormat, V2ipDeviceSettings, V2ipDownmix, V2ipPrivacy, V2ipPtpMessages,
+    V2ipStreamSources, V2ipTestcard, V2ipTilingConfig, V2ipVlan, VideoWallOp, VideoWallWindow,
+    VolumeMuteStatus, RC_STATUS_NAME_MAX, UNIT_MAX_TEMPERATURES, VIDEO_WALL_CLEARED,
 };
 
 use super::constants::{
@@ -381,6 +381,26 @@ pub(crate) fn build_privacy_request(target: DeviceUid) -> Vec<u8> {
     let mut p = Vec::with_capacity(20);
     p.extend_from_slice(target.as_bytes());
     p.extend_from_slice(&[1, 0, 0, 0]);
+    p
+}
+
+/// Builds a `V2IP_PRIVACY` (0x54) report of the streams `source` sends: the
+/// uid, type 0 (REPORT), a count of 3 and two reserved bytes, then 48 bytes
+/// for video, audio and ancillary data each. Every integer is little-endian.
+pub(crate) fn build_privacy_report(source: DeviceUid, report: &V2ipPrivacy) -> Vec<u8> {
+    let mut p = Vec::with_capacity(20 + 3 * 48);
+    p.extend_from_slice(source.as_bytes());
+    p.extend_from_slice(&[0, 3, 0, 0]);
+    for s in [&report.video, &report.audio, &report.anc] {
+        p.extend_from_slice(&s.group.octets());
+        p.extend_from_slice(&s.port.to_le_bytes());
+        p.extend_from_slice(&[s.version, 0, u8::from(s.on), s.full_id, s.short_id]);
+        p.extend_from_slice(&s.iv);
+        p.extend_from_slice(&s.key_generator);
+        p.extend_from_slice(&s.key_id);
+        p.extend_from_slice(&s.key_version.to_le_bytes());
+        p.push(0);
+    }
     p
 }
 
