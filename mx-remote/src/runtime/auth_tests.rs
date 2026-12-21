@@ -1909,3 +1909,81 @@ fn a_member_without_keys_is_unkeyed() {
     assert_eq!(member.remote.auth_unkeyed(), None);
     assert_eq!(member.events.take(), vec![AuthEvent::Keyed]);
 }
+
+/// Any stream a unit reports has its key under the held epoch it names, and
+/// a key not held is told apart from a stream in the clear. The stream key is
+/// OpenSSL's CMAC, as for the preview.
+#[test]
+fn a_reported_stream_has_its_key_under_the_epoch_it_names() {
+    use crate::auth::vectors::preview_stream;
+    let ctrl = Unit::new(10);
+    let mesh: [u8; 32] = core::array::from_fn(|i| i as u8);
+    let set = |current: [u8; 32], next: Option<[u8; 32]>| {
+        let mut state = KeyControllerState::new((2, current), AuthMode::Signing, Vec::new());
+        state.next = next.map(|key| (3, key));
+        ctrl.remote.auth_set_key_controller(&state).expect("auth");
+    };
+    let expected = [
+        0xd7, 0x6e, 0xf4, 0x0e, 0xc9, 0x4f, 0xfc, 0x2c, 0xa9, 0xed, 0x99, 0x1a, 0xad, 0x71, 0xc1,
+        0xdc,
+    ];
+    let stream = preview_stream();
+    let get = || ctrl.remote.auth_stream_key(&stream);
+
+    assert!(
+        matches!(get(), Err(ControlError::NotReported(_))),
+        "unpaired"
+    );
+    set(mesh, None);
+    let key = get().expect("the current epoch");
+    assert_eq!((key.key, key.key_id), (expected, stream.key_id));
+    assert!(!format!("{key:?}").contains("215, 110"), "Debug shows it");
+    set([0x77; 32], Some(mesh));
+    assert_eq!(get().expect("the next epoch").key, expected);
+    set([0x77; 32], None);
+    assert!(matches!(get(), Err(ControlError::NotReported(_))));
+    set(mesh, None);
+    assert!(matches!(
+        ctrl.remote.auth_stream_key(&V2ipPrivacyStream {
+            on: false,
+            ..stream
+        }),
+        Err(ControlError::Unsupported(_))
+    ));
+}
+
+/// A sender's key comes from the current epoch while a next one is held, and
+/// the switch to the next raises `Changed`. What it reports decrypts for a
+/// receiver holding the same mesh key.
+#[test]
+fn a_sender_encrypts_under_the_current_epoch() {
+    let ctrl = Unit::new(10);
+    let own = || ctrl.remote.auth_own_stream_key(&[0x42; 16], 7);
+    assert!(matches!(own(), Err(ControlError::NotReported(_))));
+    let set = |number, current, next: Option<(u32, [u8; 32])>| {
+        let mut state = KeyControllerState::new((number, current), AuthMode::Signing, Vec::new());
+        state.next = next;
+        ctrl.remote.auth_set_key_controller(&state).expect("auth");
+    };
+    set(2, [0x11; 32], None);
+    let first = own().expect("a key");
+    set(2, [0x11; 32], Some((3, [0x22; 32])));
+    assert_eq!(own().expect("a key"), first, "still the current epoch");
+    ctrl.events.take();
+    set(3, [0x22; 32], None);
+    assert!(ctrl.events.take().contains(&AuthEvent::Changed));
+    let second = own().expect("a key");
+    assert_ne!(second.key_id, first.key_id);
+    assert_ne!(second.key, first.key);
+
+    let reported = V2ipPrivacyStream {
+        key_generator: [0x42; 16],
+        key_version: 7,
+        key_id: second.key_id,
+        ..crate::auth::vectors::preview_stream()
+    };
+    assert_eq!(
+        ctrl.remote.auth_stream_key(&reported).expect("a key"),
+        second
+    );
+}

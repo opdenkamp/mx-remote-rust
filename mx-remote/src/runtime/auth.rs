@@ -9,10 +9,10 @@ use super::{ControlError, Remote, Shared};
 use crate::auth::crypto::{content_key, content_key_id, fingerprint, Key, Nonce24};
 use crate::auth::engine::Outbound;
 use crate::auth::msg;
-use crate::auth::store::{Epoch, Pin};
+use crate::auth::store::{Epoch, Pin, Record};
 use crate::auth::{
     lock, AuthEvent, AuthMode, CarryFrame, ClaimCode, KeysLost, MeshLogin, MoveGrant, PairFlags,
-    PairKey, PairingCode, PasswordSalt, PreviewCipher, PreviewStreamKey,
+    PairKey, PairingCode, PasswordSalt, PreviewCipher, PreviewStreamKey, StreamKey,
 };
 use crate::types::V2ipPrivacyStream;
 use crate::wire::{op, Addressee, DeviceUid};
@@ -38,6 +38,15 @@ impl AuthPeer {
             fingerprint: fingerprint(&public),
         }
     }
+}
+
+/// The mesh key held, current or next, whose content key id is `key_id`.
+fn held_key(record: &Record, key_id: [u8; 8]) -> Option<Key> {
+    [&record.current, &record.next]
+        .into_iter()
+        .flatten()
+        .map(|epoch| epoch.key)
+        .find(|key| content_key_id(key) == key_id)
 }
 
 /// Where this client's frame authentication stands.
@@ -166,12 +175,7 @@ impl Shared {
         let auth = self.auth.as_ref().ok_or(ControlError::Unsupported(
             "frame authentication is not configured",
         ))?;
-        let rec = lock(auth).record().clone();
-        let content_key = [rec.current, rec.next]
-            .into_iter()
-            .flatten()
-            .map(|epoch| epoch.key)
-            .find(|key| content_key_id(key) == stream.key_id)
+        let content_key = held_key(&lock(auth).record().clone(), stream.key_id)
             .map(|key| content_key(&key))
             .ok_or(ControlError::Unsupported(
                 "no mesh key held matches the preview's",
@@ -701,6 +705,54 @@ impl Remote {
             ));
         }
         self.shared.preview_stream_key(&stream)
+    }
+
+    /// The key of `stream`, one of those [`Remote::v2ip_privacy`] reports,
+    /// under whichever mesh key this client holds that the stream names:
+    /// during a rekey either the current or the next epoch may match.
+    ///
+    /// Refused as [`ControlError::Unsupported`] without frame authentication
+    /// and for a stream sent in the clear, and as
+    /// [`ControlError::NotReported`] when no held mesh key matches: this
+    /// client is not paired, or has yet to take the key of a rekey.
+    pub fn auth_stream_key(&self, stream: &V2ipPrivacyStream) -> Result<StreamKey, ControlError> {
+        let auth = self.auth_engine()?;
+        if !stream.on {
+            return Err(ControlError::Unsupported("the stream is sent in the clear"));
+        }
+        let key = held_key(&lock(auth).record().clone(), stream.key_id)
+            .ok_or(ControlError::NotReported("the mesh key the stream names"))?;
+        Ok(StreamKey::derive(
+            &key,
+            &stream.key_generator,
+            stream.key_version,
+        ))
+    }
+
+    /// The key to encrypt streams of this client's own under, for a key
+    /// generator and version the caller picks, with the key id to report
+    /// beside them.
+    ///
+    /// It comes from the current epoch, which every member encrypts under
+    /// until the controller activates the next. A mesh key change raises
+    /// [`AuthEvent::Changed`], as other changes do: ask again then, and when
+    /// [`StreamKey::key_id`] differs, step the key version, encrypt under
+    /// the key for that version and report it.
+    ///
+    /// Pick a random key generator at each start and use it for every
+    /// stream, each with an IV of its own: two streams with the same key, IV
+    /// and counter give their contents away.
+    ///
+    /// Refused as [`ControlError::Unsupported`] without frame authentication,
+    /// and as [`ControlError::NotReported`] while no mesh key is held.
+    pub fn auth_own_stream_key(
+        &self,
+        key_generator: &[u8; 16],
+        key_version: u32,
+    ) -> Result<StreamKey, ControlError> {
+        let current = lock(self.auth_engine()?).record().current;
+        let epoch = current.ok_or(ControlError::NotReported("a mesh key"))?;
+        Ok(StreamKey::derive(&epoch.key, key_generator, key_version))
     }
 
     fn nonce() -> Nonce24 {

@@ -16,6 +16,8 @@ use aes::Aes128;
 #[cfg(feature = "auth")]
 use cmac::{Cmac, Mac};
 
+#[cfg(feature = "auth")]
+use crate::auth::crypto::{content_key, content_key_id, Key};
 use crate::types::V2ipPrivacyStream;
 
 /// The byte a stream key's CMAC input opens with.
@@ -35,6 +37,54 @@ const FULL_COUNTER_LEN: usize = 15;
 /// Width of the RFC 2435 JPEG header, which goes in the clear.
 const JPEG_HEADER_LEN: usize = 8;
 
+/// The key of every stream a source sends under one key generator and version:
+/// `AES-CMAC(content key, 0xAB ‖ key generator ‖ key version BE)`.
+#[cfg(feature = "auth")]
+fn stream_key(content_key: &[u8; 16], key_generator: &[u8; 16], key_version: u32) -> [u8; 16] {
+    let mut mac =
+        <Cmac<Aes128> as Mac>::new_from_slice(content_key).expect("AES-128 takes a 16-byte key");
+    mac.update(&[STREAM_KEY_TAG]);
+    mac.update(key_generator);
+    mac.update(&key_version.to_be_bytes());
+    mac.finalize().into_bytes().into()
+}
+
+/// The AES-128 key of a OneIP stream, and the id of the mesh key it comes
+/// from. [`Debug`] leaves the key out.
+///
+/// It is derived from the mesh key, a key generator and a key version, so a
+/// source's video, audio, ancillary data and preview share it while they are
+/// reported with one generator and version. Only their IVs keep them apart.
+#[cfg(feature = "auth")]
+#[derive(Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct StreamKey {
+    /// Names the mesh key, as
+    /// [`V2ipPrivacyStream::key_id`] reports it.
+    pub key_id: [u8; 8],
+    /// The key.
+    pub key: [u8; 16],
+}
+
+#[cfg(feature = "auth")]
+impl StreamKey {
+    pub(crate) fn derive(mesh_key: &Key, key_generator: &[u8; 16], key_version: u32) -> Self {
+        Self {
+            key_id: content_key_id(mesh_key),
+            key: stream_key(&content_key(mesh_key), key_generator, key_version),
+        }
+    }
+}
+
+#[cfg(feature = "auth")]
+impl core::fmt::Debug for StreamKey {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("StreamKey")
+            .field("key_id", &self.key_id)
+            .finish_non_exhaustive()
+    }
+}
+
 /// A OneIP unit's preview stream key, with the report it was derived from.
 ///
 /// What a controller hands a driver behind its proxy, which decrypts the
@@ -52,14 +102,9 @@ pub struct PreviewStreamKey {
 impl PreviewStreamKey {
     #[cfg(feature = "auth")]
     pub(crate) fn derive(content_key: &[u8; 16], stream: &V2ipPrivacyStream) -> Self {
-        let mut mac = <Cmac<Aes128> as Mac>::new_from_slice(content_key)
-            .expect("AES-128 takes a 16-byte key");
-        mac.update(&[STREAM_KEY_TAG]);
-        mac.update(&stream.key_generator);
-        mac.update(&stream.key_version.to_be_bytes());
         Self {
             stream: *stream,
-            key: mac.finalize().into_bytes().into(),
+            key: stream_key(content_key, &stream.key_generator, stream.key_version),
         }
     }
 }

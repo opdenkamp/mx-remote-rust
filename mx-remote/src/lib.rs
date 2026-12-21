@@ -97,6 +97,8 @@ pub use auth::{
     Pairing, PairingCode, PasswordSalt,
 };
 pub use event::{Event, EventHandler};
+#[cfg(feature = "auth")]
+pub use preview_cipher::StreamKey;
 #[cfg(any(feature = "auth", feature = "proxy"))]
 pub use preview_cipher::{PreviewCipher, PreviewStreamKey};
 #[cfg(feature = "auth")]

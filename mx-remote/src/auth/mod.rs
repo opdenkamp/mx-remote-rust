@@ -18,7 +18,7 @@ pub(crate) mod msg;
 pub(crate) mod replay;
 pub(crate) mod store;
 
-pub use crate::preview_cipher::{PreviewCipher, PreviewStreamKey};
+pub use crate::preview_cipher::{PreviewCipher, PreviewStreamKey, StreamKey};
 pub use claim::{
     ClaimCode, InvalidClaimCode, InvalidPairingCode, PairFlags, PairKey, Pairing, PairingCode,
     PasswordSalt,
