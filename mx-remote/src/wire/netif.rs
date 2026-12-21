@@ -143,6 +143,14 @@ pub(crate) fn default_local_ip() -> io::Result<Ipv4Addr> {
     })
 }
 
+/// The interface named `name`: its first non-loopback address, or its
+/// loopback one when that is all it has.
+fn named(name: &str) -> Option<Interface> {
+    let mut every = every_interface();
+    every.sort_by_key(|i| i.address.is_loopback());
+    every.into_iter().find(|i| i.name == name)
+}
+
 /// The directed broadcast address of the interface holding `local`, or of the
 /// first interface when `local` is `None`.
 ///
@@ -150,44 +158,39 @@ pub(crate) fn default_local_ip() -> io::Result<Ipv4Addr> {
 /// interface: a limited broadcast is routed by the host, which puts it back
 /// under exactly the decision naming an interface was meant to settle.
 pub(crate) fn broadcast_address(local: Option<Ipv4Addr>) -> io::Result<Ipv4Addr> {
-    interfaces()
-        .into_iter()
-        .find(|i| local.map_or(true, |want| i.address == want))
-        .map(|i| {
-            let (a, m) = (i.address.octets(), i.netmask.octets());
-            Ipv4Addr::new(a[0] | !m[0], a[1] | !m[1], a[2] | !m[2], a[3] | !m[3])
-        })
-        .ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::AddrNotAvailable,
-                "no interface to derive a broadcast address from",
-            )
-        })
+    match local {
+        Some(want) => every_interface().into_iter().find(|i| i.address == want),
+        None => interfaces().into_iter().next(),
+    }
+    .map(|i| {
+        let (a, m) = (i.address.octets(), i.netmask.octets());
+        Ipv4Addr::new(a[0] | !m[0], a[1] | !m[1], a[2] | !m[2], a[3] | !m[3])
+    })
+    .ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::AddrNotAvailable,
+            "no interface to derive a broadcast address from",
+        )
+    })
 }
 
 /// The kernel index of the named interface.
 pub(crate) fn index_of(name: &str) -> io::Result<u32> {
-    interfaces()
-        .into_iter()
-        .find(|i| i.name == name)
-        .and_then(|i| i.index)
-        .ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::NotFound,
-                format!("no interface named {name:?}"),
-            )
-        })
+    named(name).and_then(|i| i.index).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("no interface named {name:?}"),
+        )
+    })
 }
 
-/// The first non-loopback IPv4 address of the named interface.
+/// The first non-loopback IPv4 address of the named interface, or its
+/// loopback address when that is all it has.
 ///
 /// An interface can carry discovery without having an address of its own, so
 /// this returns `None` rather than an error for one that has none.
 pub(crate) fn address_of(name: &str) -> Option<Ipv4Addr> {
-    interfaces()
-        .into_iter()
-        .find(|i| i.name == name)
-        .map(|i| i.address)
+    named(name).map(|i| i.address)
 }
 
 /// The kernel index of the interface holding `address`, loopback included.
@@ -208,7 +211,7 @@ pub(crate) fn index_holding(address: Ipv4Addr) -> io::Result<u32> {
 /// The name of the interface holding `address`.
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) fn name_holding(address: Ipv4Addr) -> Option<String> {
-    interfaces()
+    every_interface()
         .into_iter()
         .find(|i| i.address == address)
         .map(|i| i.name)
