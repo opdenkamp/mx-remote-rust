@@ -679,23 +679,22 @@ fn an_rc_status_name_starts_past_the_reserved_bits() {
     assert_eq!(s.status_name, "Detecting");
 }
 
-/// Bytes 16..19 and 24..27 of three real `RC_SETTINGS` frames, from units all
-/// configured for CEC.
+/// Bytes 16..19 and 24..27 of three `RC_SETTINGS` frames from units all
+/// configured for CEC, their padding made up.
 ///
 /// The control method is one byte and the three that follow are padding the
-/// firmware never clears, so they carry live stack content that differs per
-/// frame. Reading the field as a u32 makes one unchanged setting decode as
-/// three different values; the expectation below comes from the units' known
-/// configuration, not from what the decoder produces.
-const RC_SETTINGS_CAPTURES: [([u8; 4], [u8; 4]); 3] = [
-    ([0x01, 0x73, 0x20, 0x28], [0x0f, 0x6f, 0x05, 0x28]),
-    ([0x01, 0x6e, 0x1e, 0x28], [0x0f, 0x6f, 0x05, 0x28]),
-    ([0x01, 0xb5, 0x1b, 0x28], [0x0f, 0x00, 0x00, 0x00]),
+/// firmware never clears, so they carry whatever was on its stack, different
+/// per frame. Reading the field as a u32 makes one unchanged setting decode as
+/// three different values.
+const RC_SETTINGS_PADDED: [([u8; 4], [u8; 4]); 3] = [
+    ([0x01, 0xA5, 0x5A, 0xC3], [0x0f, 0x3C, 0x96, 0x69]),
+    ([0x01, 0x5A, 0xA5, 0x3C], [0x0f, 0x3C, 0x96, 0x69]),
+    ([0x01, 0xE7, 0x18, 0x81], [0x0f, 0x00, 0x00, 0x00]),
 ];
 
 #[test]
 fn rc_settings_padding_is_not_part_of_the_field() {
-    for (index, (rc_target, flags)) in RC_SETTINGS_CAPTURES.iter().enumerate() {
+    for (index, (rc_target, flags)) in RC_SETTINGS_PADDED.iter().enumerate() {
         let mut h = command_device(90 + index as u8);
         let sender = h.sender;
 
@@ -710,13 +709,13 @@ fn rc_settings_padding_is_not_part_of_the_field() {
 
         let s = h.device().rc_settings.clone().expect("no rc settings");
         // RC_TARGET_CEC, identical across all three despite the padding.
-        assert_eq!(s.rc_target, 1, "capture {index} swallowed the padding");
+        assert_eq!(s.rc_target, 1, "frame {index} swallowed the padding");
         assert!(
             s.cec_enabled && s.cec_auto_on && s.forward_rc && s.forward_ir,
-            "capture {index}: 0x0f should set all four flags"
+            "frame {index}: 0x0f should set all four flags"
         );
-        assert_eq!(s.rc_status, 0, "capture {index}");
-        assert_eq!(s.status_name, "", "capture {index}");
+        assert_eq!(s.rc_status, 0, "frame {index}");
+        assert_eq!(s.status_name, "", "frame {index}");
     }
 }
 
@@ -1978,7 +1977,7 @@ fn a_manual_source_switch_and_a_config_sink_block_decode_alike() {
     c[116] = 2;
     // A 120-byte configuration is the layout from before the codec word, so it
     // only ever arrives from a sender stamping below the version that added it.
-    h.feed_proto(op::V2IP_DEVICE_CFG, DEVICE_CFG_CAPTURE_PROTOCOL, &c);
+    h.feed_proto(op::V2IP_DEVICE_CFG, DEVICE_CFG_SHORT_PROTOCOL, &c);
 
     let sink = h.device().v2ip_sink.expect("no sink");
     assert_eq!(sink.addresses.video.ip, Ipv4Addr::new(239, 3, 3, 1));
@@ -2007,72 +2006,70 @@ fn scaling_from_a_sender_without_config_initialised_is_not_read() {
     assert_eq!(scaling.auto_scaling(), None);
 }
 
-/// A real `V2IP_DEVICE_CFG`, captured off a live mesh.
-///
-/// The expected values below come from the sending unit's own configuration
-/// and from firmware behaviour, not from what this decoder produces.
+/// A `V2IP_DEVICE_CFG` a unit sends about itself in the layout from before
+/// the processor word, made up: its own uid, its streams on 239.20.1.x.
 #[rustfmt::skip]
-const DEVICE_CFG_CAPTURE: [u8; 120] = [
-    0x27, 0x40, 0x01, 0x04, 0x85, 0xac, 0xb7, 0xaa, 0x3e, 0x7d, 0x2c, 0x67, 0xc6, 0x07, 0x00, 0xf5,
-    0xea, 0xda, 0x44, 0xf4, 0x64, 0xc3, 0x00, 0x00, // source.video 234.218.68.244:50020
-    0xea, 0xda, 0x44, 0xf5, 0x66, 0xc3, 0x00, 0x00, // source.audio 234.218.68.245:50022
-    0xea, 0xda, 0x44, 0xf4, 0x65, 0xc3, 0x00, 0x00, // source.anc   234.218.68.244:50021
+const DEVICE_CFG_SHORT: [u8; 120] = [
+    0x51, 0x52, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58, 0x59, 0x5a, 0x5b, 0x5c, 0x5d, 0x5e, 0x5f, 0x60,
+    0xef, 0x14, 0x01, 0x04, 0x64, 0xc3, 0x00, 0x00, // source.video 239.20.1.4:50020
+    0xef, 0x14, 0x01, 0x05, 0x66, 0xc3, 0x00, 0x00, // source.audio 239.20.1.5:50022
+    0xef, 0x14, 0x01, 0x04, 0x65, 0xc3, 0x00, 0x00, // source.anc   239.20.1.4:50021
     0x5a, 0x90, 0x90, 0x90, 0x00, 0x00, 0x00, 0x00, // tx_rate 90, dscp SET|16 on all three
-    0xea, 0xda, 0x44, 0xf6, 0x67, 0xc3, 0x00, 0x00, // audio_return 234.218.68.246:50023
+    0xef, 0x14, 0x01, 0x06, 0x67, 0xc3, 0x00, 0x00, // audio_return 239.20.1.6:50023
     0x13, 0x20, 0x32, 0x00, 0xdf, 0x1b, 0x00, 0x10, // scaling: svd 19, 8bpp, 50Hz, flags 0xdf
     0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,             // tiling, uid zero: not carried
     0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    0xea, 0xda, 0x44, 0xf4, 0x64, 0xc3, 0x00, 0x00, // sink.video
-    0xea, 0xda, 0x44, 0xf5, 0x66, 0xc3, 0x00, 0x00, // sink.audio
-    0xea, 0xda, 0x44, 0xf4, 0x65, 0xc3, 0x00, 0x00, // sink.anc
+    0xef, 0x14, 0x01, 0x04, 0x64, 0xc3, 0x00, 0x00, // sink.video
+    0xef, 0x14, 0x01, 0x05, 0x66, 0xc3, 0x00, 0x00, // sink.audio
+    0xef, 0x14, 0x01, 0x04, 0x65, 0xc3, 0x00, 0x00, // sink.anc
     0, 0, 0, 0, 0, 0, 0, 0,                         // sink_audio_fmt
 ];
 
-/// The protocol the captured frame was stamped with.
+/// The protocol [`DEVICE_CFG_SHORT`] is stamped with.
 ///
-/// Part of the capture, not a choice: the layout a frame carries is selected by
-/// its stamp, so feeding these bytes under any other one describes a frame no
-/// device has ever sent. A configuration this length is the form from before
-/// the codec word, and every sender of it stamps below that word's version.
-const DEVICE_CFG_CAPTURE_PROTOCOL: u16 = 0x12;
+/// The layout a frame carries is selected by its stamp, so feeding these bytes
+/// under any other one describes a frame no device sends. A configuration this
+/// length is the form from before the codec word, and every sender of it
+/// stamps below that word's version.
+const DEVICE_CFG_SHORT_PROTOCOL: u16 = 0x12;
 
-/// The unit the capture came from, as its own payload names it.
+/// The unit [`DEVICE_CFG_SHORT`] describes, as its own payload names it.
 ///
 /// A configuration frame carries its subject in the first sixteen bytes, and a
-/// device describing itself puts its own uid there. So the capture has to
-/// arrive from this uid to be the report it is: fed from any other sender it is
-/// a management write for a third device, which is a different frame with
+/// device describing itself puts its own uid there. So the frame has to arrive
+/// from this uid to be the report it is: fed from any other sender it is a
+/// management write for a third device, which is a different frame with
 /// different rules.
-const DEVICE_CFG_CAPTURE_UID: DeviceUid = DeviceUid::from_array([
-    0x27, 0x40, 0x01, 0x04, 0x85, 0xac, 0xb7, 0xaa, 0x3e, 0x7d, 0x2c, 0x67, 0xc6, 0x07, 0x00, 0xf5,
+const DEVICE_CFG_SHORT_UID: DeviceUid = DeviceUid::from_array([
+    0x51, 0x52, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58, 0x59, 0x5a, 0x5b, 0x5c, 0x5d, 0x5e, 0x5f, 0x60,
 ]);
 
-/// A harness whose peer is the unit the capture was taken from.
-fn capture_device() -> Harness {
+/// A harness whose peer is the unit [`DEVICE_CFG_SHORT`] describes.
+fn short_cfg_device() -> Harness {
     let mut h = Harness::new(0);
-    h.sender = DEVICE_CFG_CAPTURE_UID;
+    h.sender = DEVICE_CFG_SHORT_UID;
     h.hello(0x28, "ONEIP", "CM0001", DeviceFeature::VIDEO_ROUTING);
     h
 }
 
 #[test]
-fn a_captured_device_config_decodes_field_for_field() {
-    let mut h = capture_device();
+fn a_device_config_decodes_field_for_field() {
+    let mut h = short_cfg_device();
     h.feed_proto(
         op::V2IP_DEVICE_CFG,
-        DEVICE_CFG_CAPTURE_PROTOCOL,
-        &DEVICE_CFG_CAPTURE,
+        DEVICE_CFG_SHORT_PROTOCOL,
+        &DEVICE_CFG_SHORT,
     );
 
     let details = h.device().v2ip_details.expect("no details");
     // v2ip_stream_source is 8 bytes: the port is a uint_fast16_t, four bytes on
     // ARM, so the two bytes after it belong to the port's field rather than to
     // the next one.
-    assert_eq!(details.video.ip, Ipv4Addr::new(234, 218, 68, 244));
+    assert_eq!(details.video.ip, Ipv4Addr::new(239, 20, 1, 4));
     assert_eq!(details.video.port, 50020);
     assert_eq!(details.audio.port, 50022);
     assert_eq!(details.anc.port, 50021);
-    assert_eq!(details.arc.ip, Ipv4Addr::new(234, 218, 68, 246));
+    assert_eq!(details.arc.ip, Ipv4Addr::new(239, 20, 1, 6));
     assert_eq!(details.arc.port, 50023);
     assert_eq!(details.tx_rate, Some(90));
 
@@ -2082,7 +2079,7 @@ fn a_captured_device_config_decodes_field_for_field() {
     assert_eq!(details.dscp.audio, Some(V2IP_DSCP_DEFAULT));
     assert_eq!(details.dscp.anc, Some(V2IP_DSCP_DEFAULT));
 
-    // Flags 0xdf carry junk in bits 2, 3, 4 and 6: this unit does not
+    // Flags 0xdf carry junk in bits 2, 3, 4 and 6: the unit does not
     // announce that it initialises the configuration it broadcasts, so none
     // of its scaling is read.
     assert_eq!(details.scaling.flags, 0, "scaling read from a 0xdf frame");
@@ -2097,15 +2094,14 @@ fn a_captured_device_config_decodes_field_for_field() {
 
 /// A sender that stops at the sink block reports no processor features.
 ///
-/// The captured frame is exactly that sender, so this is a released shape
-/// rather than a truncation invented for the test.
+/// [`DEVICE_CFG_SHORT`] is that layout's full length, not a truncation.
 #[test]
 fn a_frame_ending_at_the_sink_block_reports_no_processor_features() {
-    let mut h = capture_device();
+    let mut h = short_cfg_device();
     h.feed_proto(
         op::V2IP_DEVICE_CFG,
-        DEVICE_CFG_CAPTURE_PROTOCOL,
-        &DEVICE_CFG_CAPTURE,
+        DEVICE_CFG_SHORT_PROTOCOL,
+        &DEVICE_CFG_SHORT,
     );
 
     assert!(
@@ -2119,43 +2115,43 @@ fn a_frame_ending_at_the_sink_block_reports_no_processor_features() {
     );
 }
 
-/// A real shipping `V2IP_DEVICE_CFG`, captured off a live mesh with the
-/// processor word behind the sink block.
+/// A `V2IP_DEVICE_CFG` a unit sends about itself with the processor word
+/// behind the sink block, made up: its own uid, its streams on 239.21.1.x.
 ///
-/// A different unit from `DEVICE_CFG_CAPTURE`, and the pair is what pins the
+/// A different unit from [`DEVICE_CFG_SHORT`], and the pair is what pins the
 /// move: bytes 88..120 are the sink block both of them carry at 88, and the
 /// feature mask is at 120 behind it rather than in front.
 #[rustfmt::skip]
-const DEVICE_CFG_CODEC_CAPTURE: [u8; 128] = [
-    0x1A, 0x30, 0x01, 0x10, 0xE1, 0xDC, 0x01, 0xAA, 0x78, 0x7D, 0x10, 0x63, 0xC2, 0x07, 0x00, 0xF5,
-    0xEA, 0x41, 0x6C, 0xC6, 0x64, 0xC3, 0x00, 0x00, // source.video 234.65.108.198:50020
-    0xEA, 0x41, 0x6C, 0xC7, 0x66, 0xC3, 0x00, 0x00, // source.audio 234.65.108.199:50022
-    0xEA, 0x41, 0x6C, 0xC6, 0x65, 0xC3, 0x00, 0x00, // source.anc   234.65.108.198:50021
+const DEVICE_CFG_CODEC: [u8; 128] = [
+    0x61, 0x62, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68, 0x69, 0x6A, 0x6B, 0x6C, 0x6D, 0x6E, 0x6F, 0x70,
+    0xEF, 0x15, 0x01, 0x06, 0x64, 0xC3, 0x00, 0x00, // source.video 239.21.1.6:50020
+    0xEF, 0x15, 0x01, 0x07, 0x66, 0xC3, 0x00, 0x00, // source.audio 239.21.1.7:50022
+    0xEF, 0x15, 0x01, 0x06, 0x65, 0xC3, 0x00, 0x00, // source.anc   239.21.1.6:50021
     0x5A, 0x90, 0x90, 0x90, 0x00, 0x00, 0x00, 0x00, // tx_rate 90, dscp SET|16 on all three
-    0xEA, 0x41, 0x6C, 0xC8, 0x67, 0xC3, 0x00, 0x00, // audio_return 234.65.108.200:50023
+    0xEF, 0x15, 0x01, 0x08, 0x67, 0xC3, 0x00, 0x00, // audio_return 239.21.1.8:50023
     0x00, 0xA0, 0x00, 0x00, 0xF2, 0x00, 0x00, 0x00, // scaling: mode 0xa000, refresh 0, flags 0xf2
     0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // tiling, uid zero: not carried
     0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
     0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-    0xEA, 0x41, 0x6C, 0xC6, 0x64, 0xC3, 0x00, 0x00, // sink.video
-    0xEA, 0x41, 0x6C, 0xC7, 0x66, 0xC3, 0x00, 0x00, // sink.audio
-    0xEA, 0x41, 0x6C, 0xC6, 0x65, 0xC3, 0x00, 0x00, // sink.anc
+    0xEF, 0x15, 0x01, 0x06, 0x64, 0xC3, 0x00, 0x00, // sink.video
+    0xEF, 0x15, 0x01, 0x07, 0x66, 0xC3, 0x00, 0x00, // sink.audio
+    0xEF, 0x15, 0x01, 0x06, 0x65, 0xC3, 0x00, 0x00, // sink.anc
     0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // sink_audio_fmt: no channels
     0x3F, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // codec: all six feature bits
 ];
 
-/// The stamp that capture carries. Nothing on this opcode is selected by it -
-/// every block is found by length - but a fixture fed under a stamp its sender
-/// does not use describes a frame no device sends.
+/// The stamp [`DEVICE_CFG_CODEC`] carries. Nothing on this opcode is selected
+/// by it - every block is found by length - but a fixture fed under a stamp
+/// its sender does not use describes a frame no device sends.
 const DEVICE_CFG_CODEC_PROTOCOL: u16 = 0x12;
 
-/// The unit the longer capture came from, as its own payload names it.
+/// The unit [`DEVICE_CFG_CODEC`] describes, as its own payload names it.
 const DEVICE_CFG_CODEC_UID: DeviceUid = DeviceUid::from_array([
-    0x1A, 0x30, 0x01, 0x10, 0xE1, 0xDC, 0x01, 0xAA, 0x78, 0x7D, 0x10, 0x63, 0xC2, 0x07, 0x00, 0xF5,
+    0x61, 0x62, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68, 0x69, 0x6A, 0x6B, 0x6C, 0x6D, 0x6E, 0x6F, 0x70,
 ]);
 
-/// A harness whose peer is the unit the longer capture was taken from.
-fn codec_capture_device() -> Harness {
+/// A harness whose peer is the unit [`DEVICE_CFG_CODEC`] describes.
+fn codec_cfg_device() -> Harness {
     let mut h = Harness::new(0);
     h.sender = DEVICE_CFG_CODEC_UID;
     h.hello(0x27, "ONEIP", "CM0002", DeviceFeature::VIDEO_ROUTING);
@@ -2168,12 +2164,12 @@ fn codec_capture_device() -> Harness {
 /// Read the word at the sink block's offset and it comes out as that block's
 /// video address instead - a large invented capability set rather than nothing.
 #[test]
-fn a_captured_processor_word_is_read_behind_the_sink_block() {
-    let mut h = codec_capture_device();
+fn a_processor_word_is_read_behind_the_sink_block() {
+    let mut h = codec_cfg_device();
     h.feed_proto(
         op::V2IP_DEVICE_CFG,
         DEVICE_CFG_CODEC_PROTOCOL,
-        &DEVICE_CFG_CODEC_CAPTURE,
+        &DEVICE_CFG_CODEC,
     );
 
     let features = h.device().v2ip_features.expect("no processor features");
@@ -2181,7 +2177,7 @@ fn a_captured_processor_word_is_read_behind_the_sink_block() {
     assert!(features.has(V2ipFpgaFeature::RTOS));
 
     let sink = h.device().v2ip_sink.expect("no sink block");
-    assert_eq!(sink.addresses.video.ip, Ipv4Addr::new(234, 65, 108, 198));
+    assert_eq!(sink.addresses.video.ip, Ipv4Addr::new(239, 21, 1, 6));
     assert_eq!(sink.addresses.video.port, 50020);
     assert_eq!(sink.addresses.audio.port, 50022);
     assert_eq!(sink.addresses.anc.port, 50021);
@@ -2189,7 +2185,7 @@ fn a_captured_processor_word_is_read_behind_the_sink_block() {
 
     let details = h.device().v2ip_details.expect("no details");
     assert_eq!(details.tx_rate, Some(90));
-    assert_eq!(details.arc.ip, Ipv4Addr::new(234, 65, 108, 200));
+    assert_eq!(details.arc.ip, Ipv4Addr::new(239, 21, 1, 8));
     assert_eq!(details.dscp.video, Some(V2IP_DSCP_DEFAULT));
     // The unit does not announce that it initialises the frame, so its
     // scaling flags 0xf2 are not read.
@@ -2199,18 +2195,18 @@ fn a_captured_processor_word_is_read_behind_the_sink_block() {
 
 /// A full-length frame from a current sender can still carry no mask.
 ///
-/// Observed on a unit that had just rebooted: every gate satisfied - 128 bytes,
-/// current stamp, subject equal to sender - and the processor had simply not
-/// answered its feature query yet, so the device had nothing to report. The
-/// same unit reported a real mask a minute later. Length is therefore not a
-/// promise that a mask is there, which is why zero reads as unknown and not as
-/// a device that supports nothing.
+/// A unit that has just booted sends one: every gate satisfied - 128 bytes,
+/// current stamp, subject equal to sender - but its processor has not yet
+/// answered the feature query, so it has nothing to report, and it reports
+/// the mask once the processor answers. Length is therefore not a promise
+/// that a mask is there, which is why zero reads as unknown and not as a
+/// device that supports nothing.
 #[test]
-fn a_zero_mask_in_a_full_length_capture_is_still_unknown() {
-    let mut just_booted = DEVICE_CFG_CODEC_CAPTURE;
+fn a_zero_mask_in_a_full_length_frame_is_still_unknown() {
+    let mut just_booted = DEVICE_CFG_CODEC;
     just_booted[120..128].fill(0);
 
-    let mut h = codec_capture_device();
+    let mut h = codec_cfg_device();
     h.feed_proto(op::V2IP_DEVICE_CFG, DEVICE_CFG_CODEC_PROTOCOL, &just_booted);
 
     assert_eq!(
@@ -2218,7 +2214,7 @@ fn a_zero_mask_in_a_full_length_capture_is_still_unknown() {
         None,
         "an unanswered processor was reported as supporting nothing"
     );
-    // Everything else in the frame is the capture, and still lands.
+    // Everything else in the frame still lands.
     let sink = h.device().v2ip_sink.expect("no sink block");
     assert_eq!(sink.addresses.video.port, 50020);
 
@@ -2226,7 +2222,7 @@ fn a_zero_mask_in_a_full_length_capture_is_still_unknown() {
     h.feed_proto(
         op::V2IP_DEVICE_CFG,
         DEVICE_CFG_CODEC_PROTOCOL,
-        &DEVICE_CFG_CODEC_CAPTURE,
+        &DEVICE_CFG_CODEC,
     );
     assert_eq!(
         h.device()
@@ -2516,21 +2512,22 @@ fn a_frame_carrying_one_setting_keeps_the_rest() {
     assert_eq!(s.valid.bits(), ALL_SETTINGS);
 }
 
-/// The settings block of a 0x3C a unit sent about itself: every setting up
-/// to the clock bit, the clock set, 15 idle minutes and no power save window.
-const CAPTURED_SETTINGS: [u8; 48] = [
+/// The settings block of a 0x3C a unit sends about itself, made up: every
+/// setting up to the clock bit, the clock set, 15 idle minutes and no power
+/// save window.
+const SETTINGS_BLOCK: [u8; 48] = [
     0xFF, 0x3F, 0x00, 0x00, 0x1C, 0x20, 0x00, 0x00, 0x07, 0x00, 0x00, 0x00, 0x00, 0xFF, 0x0F, 0x00,
     0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
     0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
 ];
 
-/// A captured settings block reads as the unit reported it. The zero
-/// schedule leaves the schedule's offsets unpinned; the next test covers them.
+/// A settings block reads as the unit reported it. The zero schedule leaves
+/// the schedule's offsets unpinned; the next test covers them.
 #[test]
-fn a_captured_settings_block_reads_as_the_unit_reported_it() {
+fn a_settings_block_reads_as_the_unit_reported_it() {
     let mut h = command_device(114);
     let mut frame = Cfg::addresses(h.sender, "239.1.2.3").bytes_with_options();
-    frame.extend_from_slice(&CAPTURED_SETTINGS);
+    frame.extend_from_slice(&SETTINGS_BLOCK);
     h.feed(op::V2IP_DEVICE_CFG, &frame);
 
     let s = h.device().v2ip_settings.expect("no settings were read");
@@ -2923,14 +2920,13 @@ fn a_configuration_from_before_the_tiling_window_is_still_read() {
 
 #[test]
 fn a_stamped_tiling_block_is_told_from_an_absent_one() {
-    let mut h = capture_device();
+    let mut h = short_cfg_device();
     let target = uid_n(99);
 
-    let mut p = DEVICE_CFG_CAPTURE;
+    let mut p = DEVICE_CFG_SHORT;
     p[64..80].copy_from_slice(target.as_bytes());
-    let feed = |h: &mut Harness, p: &[u8]| {
-        h.feed_proto(op::V2IP_DEVICE_CFG, DEVICE_CFG_CAPTURE_PROTOCOL, p)
-    };
+    let feed =
+        |h: &mut Harness, p: &[u8]| h.feed_proto(op::V2IP_DEVICE_CFG, DEVICE_CFG_SHORT_PROTOCOL, p);
     p[80..82].copy_from_slice(&1920u16.to_le_bytes());
     p[84..86].copy_from_slice(&3840u16.to_le_bytes());
     p[86..88].copy_from_slice(&2160u16.to_le_bytes());

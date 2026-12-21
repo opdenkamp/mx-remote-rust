@@ -750,37 +750,91 @@ fn signal_status_hands_over_the_signal_s_mode_size_and_flags() {
     );
 }
 
-/// The two payloads below came off a live mesh, from the input and the output
-/// bay of one OneIP unit. Every other signal-report fixture here is one this
-/// file made up, which can only show that the decoder agrees with its author;
-/// these are checked against the published CTA-861 timings for the modes they
-/// name, so agreement means the offsets are right rather than merely
-/// self-consistent.
-const CAPTURED_INPUT_BAY: [u8; 112] = [
-    0x01, 0x00, 0xFF, 0x28, 0x00, 0x00, 0x00, 0x00, 0x02, 0x50, 0xA8, 0x00, 0x10, 0x00, 0x00, 0x34,
-    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-    0x00, 0x00, 0x01, 0x02, 0x80, 0xBB, 0x00, 0x00, 0x10, 0x01, 0x08, 0x02, 0x01, 0x00, 0x00, 0x00,
-    0x3C, 0x00, 0x20, 0xEE, 0xD9, 0x08, 0x00, 0x00, 0x98, 0x08, 0x80, 0x07, 0x58, 0x00, 0x94, 0x00,
-    0x2C, 0x00, 0x65, 0x04, 0x38, 0x04, 0x04, 0x00, 0x24, 0x00, 0x05, 0x00, 0x00, 0x00, 0x00, 0x00,
-    0x00, 0x00, 0x00, 0x00, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x88, 0x01, 0x81, 0x00, 0x00, 0x00, 0x20, 0xEE, 0xD9, 0x08,
-];
+/// A mode's CTA-861 timing: the horizontal total, active, front porch, back
+/// porch and sync, then the same five vertically.
+struct Timing {
+    h: [u16; 5],
+    v: [u16; 5],
+}
 
-const CAPTURED_OUTPUT_BAY: [u8; 112] = [
-    0x01, 0x00, 0xFF, 0x28, 0x00, 0x00, 0x00, 0x00, 0x02, 0x72, 0xA8, 0x00, 0x61, 0x00, 0x00, 0xA4,
-    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-    0x00, 0x00, 0x01, 0x02, 0x80, 0xBB, 0x00, 0x00, 0x61, 0x03, 0x08, 0x02, 0x01, 0x00, 0x00, 0x00,
-    0x3C, 0x00, 0x80, 0xB8, 0x67, 0x23, 0x00, 0x00, 0x30, 0x11, 0x00, 0x0F, 0xB0, 0x00, 0x28, 0x01,
-    0x58, 0x00, 0xCA, 0x08, 0x70, 0x08, 0x08, 0x00, 0x48, 0x00, 0x0A, 0x00, 0x00, 0x00, 0x00, 0x00,
-    0x00, 0x00, 0x00, 0x00, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-    0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x98, 0x01, 0x81, 0x00, 0x00, 0xA0, 0x40, 0xDC, 0xB3, 0x11,
-];
+/// 1920x1080p60, CTA-861 mode 16.
+const MODE_16: Timing = Timing {
+    h: [2200, 1920, 88, 148, 44],
+    v: [1125, 1080, 4, 36, 5],
+};
 
-/// A unit with the two bays the captured reports name: an input on port 0 and
-/// an output on port 16.
-fn captured_unit() -> Harness {
+/// 3840x2160p60, CTA-861 mode 97.
+const MODE_97: Timing = Timing {
+    h: [4400, 3840, 176, 296, 88],
+    v: [2250, 2160, 8, 72, 10],
+};
+
+/// A signal report in the layout a OneIP unit sends, made up: a detected,
+/// valid stream at 59.94 Hz with its audio infoframe and 48 kHz two-channel
+/// L-PCM, in mode `svd` of colour space `colour` at 8 bpp, timed as `timing`
+/// at `tmds` Hz, from the bay on `port` with status `status`, scaling word
+/// `scaling` and clock `clock`.
+#[allow(clippy::too_many_arguments)]
+fn signal_report(
+    port: u16,
+    svd: u8,
+    colour: u8,
+    tmds: u32,
+    timing: &Timing,
+    status: u32,
+    scaling: u16,
+    clock: u32,
+) -> [u8; 112] {
+    let mut p = [0u8; 112];
+    p[0] = 0x01;
+    p[2] = 0xFF; // every block claimed
+    p[3] = 0x08 | 0x20; // non-integer clock
+    p[24] = 0x01;
+    p[25] = 0x01; // infoframe: coding type 0, two channels
+    p[34] = 1; // L-PCM
+    p[35] = 2;
+    p[36..40].copy_from_slice(&48_000u32.to_le_bytes());
+    p[40] = svd;
+    p[41] = colour;
+    p[42] = 8;
+    p[48..50].copy_from_slice(&60u16.to_le_bytes());
+    p[50..54].copy_from_slice(&tmds.to_le_bytes());
+    for (i, v) in timing.h.iter().chain(&timing.v).enumerate() {
+        p[56 + 2 * i..58 + 2 * i].copy_from_slice(&v.to_le_bytes());
+    }
+    p[100..102].copy_from_slice(&port.to_le_bytes());
+    p[102..106].copy_from_slice(&status.to_le_bytes());
+    p[106..108].copy_from_slice(&scaling.to_le_bytes());
+    p[108..112].copy_from_slice(&clock.to_le_bytes());
+    p
+}
+
+/// The input bay's report: 1080p60 in RGB, no scaling, at the mode's
+/// 148.5 MHz.
+fn input_report() -> [u8; 112] {
+    signal_report(0, 16, 1, 148_500_000, &MODE_16, 0x0081_0188, 0, 148_500_000)
+}
+
+/// The output bay's report: 2160p60 in 4:2:0 at 594 MHz, a display driven,
+/// no scaling stamped with bpp index 5, at a 297 MHz clock.
+fn output_report() -> [u8; 112] {
+    signal_report(
+        16,
+        97,
+        3,
+        594_000_000,
+        &MODE_97,
+        0x0081_0198,
+        0xA000,
+        297_000_000,
+    )
+}
+
+/// A unit with the two bays the reports name: an input on port 0 and an
+/// output on port 16.
+fn two_bay_unit() -> Harness {
     let mut h = Harness::new(27);
-    h.hello(0x28, "ONEIP", "CAP0001", DeviceFeature::V2IP_SOURCE);
+    h.hello(0x28, "ONEIP", "SR0001", DeviceFeature::V2IP_SOURCE);
     h.feed(
         op::SYS_BAY_CONFIG,
         &bay_config_rec(
@@ -809,9 +863,9 @@ fn captured_unit() -> Harness {
 }
 
 #[test]
-fn a_captured_input_report_decodes_to_the_mode_it_names() {
-    let mut h = captured_unit();
-    h.feed(op::BAY_SIGNAL_STATUS, &CAPTURED_INPUT_BAY);
+fn an_input_report_decodes_to_the_mode_it_names() {
+    let mut h = two_bay_unit();
+    h.feed(op::BAY_SIGNAL_STATUS, &input_report());
 
     let d = h.bay(0).signal_details.expect("no signal details");
     // CTA-861 mode 16 is 1920x1080p60, whose pixel clock is 148.5MHz. The
@@ -840,8 +894,8 @@ fn a_captured_input_report_decodes_to_the_mode_it_names() {
 /// infoframe's count stands in for it. Without an infoframe there is none.
 #[test]
 fn an_iec61937_report_takes_its_channels_from_the_infoframe() {
-    let mut h = captured_unit();
-    let mut report = CAPTURED_INPUT_BAY;
+    let mut h = two_bay_unit();
+    let mut report = input_report();
     report[24 + 1] = 0x05; // infoframe: coding type 0, channel count 6
     report[24 + 10] = 3; // IEC 61937
     report[24 + 11] = 0; // no stream channel count
@@ -864,9 +918,9 @@ fn an_iec61937_report_takes_its_channels_from_the_infoframe() {
 }
 
 #[test]
-fn a_captured_output_report_decodes_to_the_mode_it_names() {
-    let mut h = captured_unit();
-    h.feed(op::BAY_SIGNAL_STATUS, &CAPTURED_OUTPUT_BAY);
+fn an_output_report_decodes_to_the_mode_it_names() {
+    let mut h = two_bay_unit();
+    h.feed(op::BAY_SIGNAL_STATUS, &output_report());
 
     let d = h.bay(16).signal_details.expect("no signal details");
     // Mode 97 is 3840x2160p60 at 594MHz.
@@ -900,8 +954,8 @@ fn a_captured_output_report_decodes_to_the_mode_it_names() {
 /// second spelling would show a caller two states where there is one.
 #[test]
 fn a_bay_with_no_signal_is_described_as_firmware_describes_it() {
-    let mut h = captured_unit();
-    let mut p = CAPTURED_INPUT_BAY;
+    let mut h = two_bay_unit();
+    let mut p = input_report();
     p[2] &= !(1 << 1); // a stream that is detected but not valid
     h.feed(op::BAY_SIGNAL_STATUS, &p);
     assert_eq!(h.bay(0).signal_type.as_deref(), Some("invalid signal"));
@@ -915,8 +969,8 @@ fn a_bay_with_no_signal_is_described_as_firmware_describes_it() {
 
 #[test]
 fn a_report_without_the_audio_bit_carries_no_audio() {
-    let mut h = captured_unit();
-    let mut p = CAPTURED_INPUT_BAY;
+    let mut h = two_bay_unit();
+    let mut p = input_report();
     // Support flags with the audio block and the infoframe both unclaimed.
     p[2] &= !((1 << 4) | (1 << 5));
     h.feed(op::BAY_SIGNAL_STATUS, &p);
@@ -927,8 +981,8 @@ fn a_report_without_the_audio_bit_carries_no_audio() {
 
 #[test]
 fn a_source_sending_no_infoframe_claims_no_coding() {
-    let mut h = captured_unit();
-    let mut p = CAPTURED_INPUT_BAY;
+    let mut h = two_bay_unit();
+    let mut p = input_report();
     // The audio block stays claimed; only the infoframe bit goes.
     p[2] &= !(1 << 4);
     h.feed(op::BAY_SIGNAL_STATUS, &p);

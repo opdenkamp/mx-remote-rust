@@ -222,6 +222,11 @@ decoder was written rules out a slip, never a shared misreading, and agreement
 with it shows only that two things built from one description match. Say which
 kind a fixture is where a reader meets it.
 
+**Only synthetic test material goes into the repository.** No real keys, no
+captured frames or packets - encrypted or not, addresses replaced or not - and
+no real pictures. A capture may settle a layout locally; the fixture that pins
+it is composed in that layout.
+
 **A prose claim about the wire has no failing state.** Nothing in the suite
 contradicts a doc comment that states the wrong thing, it survives every sweep,
 and it is read before the code. Only the firmware, a captured frame, or another

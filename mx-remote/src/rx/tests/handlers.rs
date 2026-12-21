@@ -520,11 +520,11 @@ fn a_bay_status_frame_reports_every_bay_it_holds() {
     assert_eq!(h.bay(3).signal_detected, Some(true));
 }
 
-/// A unit with the bays the captured 0x08 frames name: inputs on 6 and 8, an
+/// A unit with the bays [`route_frame`]s here name: inputs on 6 and 8, an
 /// output on 16.
-fn captured_route_unit(n: u8) -> Harness {
+fn route_unit(n: u8) -> Harness {
     let mut h = Harness::new(n);
-    h.hello(0x28, "V2IP", "CAP0008", DeviceFeature::V2IP_SINK);
+    h.hello(0x28, "V2IP", "RT0008", DeviceFeature::V2IP_SINK);
     let mut cfg = Vec::new();
     for (port, mode, name, features) in [
         (6, 0, "In 6", BayFeatures::HDMI_IN),
@@ -545,21 +545,30 @@ fn captured_route_unit(n: u8) -> Harness {
     h
 }
 
-/// 0x08 MX_ROUTE as a unit sent it: a local sink switched to source 8, then a
-/// split route taking video from 6 and audio from 8. The expected ports are the
-/// unit's own report of what it sent, not this decoder's reading.
+/// An 0x08 MX_ROUTE as a unit sends it: the sink's port, the video source's
+/// twice, a zero byte, then the audio source's, each a little-endian `u16`.
+fn route_frame(sink: u16, video: u16, audio: u16) -> Vec<u8> {
+    let mut f = Vec::new();
+    f.extend_from_slice(&sink.to_le_bytes());
+    f.extend_from_slice(&video.to_le_bytes());
+    f.extend_from_slice(&video.to_le_bytes());
+    f.push(0);
+    f.extend_from_slice(&audio.to_le_bytes());
+    f
+}
+
+/// A local sink switched to source 8, then a split route taking video from 6
+/// and audio from 8.
 ///
 /// The split frame is the one that pins anything: packed as bytes rather than
 /// u16s, its audio reads 6 instead of 8. Video is not pinned - it equals the
 /// selected input in both frames, so a read from 2 or 4 agrees - and neither is
 /// any width, since every port here is below 256.
 #[test]
-fn a_captured_route_decodes_to_the_bays_it_names() {
-    for (raw, video, audio) in [
-        ([0x10, 0x00, 0x08, 0x00, 0x08, 0x00, 0x00, 0x08, 0x00], 8, 8),
-        ([0x10, 0x00, 0x06, 0x00, 0x06, 0x00, 0x00, 0x08, 0x00], 6, 8),
-    ] {
-        let mut h = captured_route_unit(117);
+fn a_route_decodes_to_the_bays_it_names() {
+    for (video, audio) in [(8, 8), (6, 8)] {
+        let raw = route_frame(16, video, audio);
+        let mut h = route_unit(117);
         h.feed(op::MX_ROUTE, &raw);
         let sink = h.bay(16);
         assert_eq!(sink.video_source.map(|b| b.port), Some(video), "{raw:02X?}");
@@ -577,7 +586,7 @@ fn a_captured_route_decodes_to_the_bays_it_names() {
 /// not.
 #[test]
 fn a_route_made_on_the_unit_is_reported_every_time() {
-    let mut h = captured_route_unit(118);
+    let mut h = route_unit(118);
     let own = |h: &super::Harness| {
         h.events
             .iter()
@@ -1306,23 +1315,23 @@ fn network_status_layouts() {
     use crate::types::MacAddress;
     use std::net::Ipv4Addr;
 
-    // The later 0x22 form, as measured on a live mesh: name at 4, MAC at 21.
+    // The later 0x22 form: name at 4, MAC at 21.
     let mut late = poisoned(144);
     late[0..2].copy_from_slice(&4u16.to_le_bytes());
     late[2..4].copy_from_slice(&((1u16 << 3) | (1 << 6)).to_le_bytes()); // igmp + uplink
     field(&mut late, 4, 17, "UTP PoE+");
-    late[21..27].copy_from_slice(&[0x00, 0x15, 0x82, 0x13, 0x89, 0xae]);
-    late[28..32].copy_from_slice(&[10, 8, 83, 228]);
-    late[32..36].copy_from_slice(&[10, 8, 8, 254]);
+    late[21..27].copy_from_slice(&[0x02, 0x00, 0x00, 0x00, 0x00, 0x28]);
+    late[28..32].copy_from_slice(&[192, 0, 2, 28]);
+    late[32..36].copy_from_slice(&[192, 0, 2, 254]);
 
     let s = parse_modern(&late).expect("late form did not parse");
     assert_eq!((s.port, s.name.as_str()), (4, "UTP PoE+"));
     assert_eq!(
         s.mac_address,
-        Some(MacAddress([0x00, 0x15, 0x82, 0x13, 0x89, 0xae]))
+        Some(MacAddress([0x02, 0x00, 0x00, 0x00, 0x00, 0x28]))
     );
-    assert_eq!(s.ip, Some(Ipv4Addr::new(10, 8, 83, 228)));
-    assert_eq!(s.querier, Some(Ipv4Addr::new(10, 8, 8, 254)));
+    assert_eq!(s.ip, Some(Ipv4Addr::new(192, 0, 2, 28)));
+    assert_eq!(s.querier, Some(Ipv4Addr::new(192, 0, 2, 254)));
     let mut no_querier = late.clone();
     no_querier[32..36].fill(0);
     let s = parse_modern(&no_querier).expect("did not parse");
@@ -1379,18 +1388,18 @@ fn network_status_legacy_gating() {
         let mut d = poisoned(len);
         field(&mut d, 112, 16, "UTP PoE+");
         if len >= 140 {
-            d[132..136].copy_from_slice(&[10, 8, 83, 228]);
-            d[136..140].copy_from_slice(&[10, 8, 8, 254]);
+            d[132..136].copy_from_slice(&[192, 0, 2, 28]);
+            d[136..140].copy_from_slice(&[192, 0, 2, 254]);
         }
         if len >= 152 {
-            d[140..146].copy_from_slice(&[0x00, 0x15, 0x82, 0x13, 0x89, 0xae]);
+            d[140..146].copy_from_slice(&[0x02, 0x00, 0x00, 0x00, 0x00, 0x28]);
         }
         d
     };
 
     let s = parse_legacy(&fill(152), 0x21).expect("0x21 form did not parse");
     assert_eq!(s.name, "UTP PoE+");
-    assert_eq!(s.ip, Some(Ipv4Addr::new(10, 8, 83, 228)));
+    assert_eq!(s.ip, Some(Ipv4Addr::new(192, 0, 2, 28)));
     assert!(s.mac_address.is_some());
 
     // At 0x12 the struct ends before the MAC, so the frame is eight bytes
@@ -1398,7 +1407,7 @@ fn network_status_legacy_gating() {
     let s = parse_legacy(&fill(144), 0x12).expect("0x12 form did not parse");
     assert_eq!(
         s.ip,
-        Some(Ipv4Addr::new(10, 8, 83, 228)),
+        Some(Ipv4Addr::new(192, 0, 2, 28)),
         "0x12 should still carry an address"
     );
     assert_eq!(s.mac_address, None, "0x12 predates the MAC");
@@ -1415,26 +1424,22 @@ fn network_status_legacy_gating() {
     );
 }
 
-/// A 0x4B a mesh controller sent: the IANA name in a 48-byte field, then the
-/// POSIX rule in a 64-byte one.
-const CAPTURED_TIME_ZONE: &str = "4575726f70652f416d7374657264616d0000000000000000000000000000000000000000000000000000000000000000\
-    3c2b30313e2d313c2b30323e2c4d332e352e302c4d31302e352e302f330000000000000000000000000000000000000000000000000000000000000000000000";
-
-fn unhex(s: &str) -> Vec<u8> {
-    let s: String = s.split_whitespace().collect();
-    (0..s.len())
-        .step_by(2)
-        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).expect("hex"))
-        .collect()
+/// A 0x4B a mesh controller sends: the IANA name in a 48-byte field, then
+/// the POSIX rule in a 64-byte one.
+fn time_zone_frame() -> Vec<u8> {
+    let mut f = vec![0; 112];
+    field(&mut f, 0, 48, "Europe/Amsterdam");
+    field(&mut f, 48, 64, "<+01>-1<+02>,M3.5.0,M10.5.0/3");
+    f
 }
 
 /// The time zone a controller announces is read field by field, and a repeat
 /// of the same one is not a change.
 #[test]
-fn a_captured_time_zone_reads_as_the_controller_announced_it() {
+fn a_time_zone_reads_as_the_controller_announced_it() {
     let mut h = Harness::new(139);
     h.hello(0x2A, "ONEIP", "TZ0001", DeviceFeature::V2IP_SINK);
-    let frame = unhex(CAPTURED_TIME_ZONE);
+    let frame = time_zone_frame();
     assert_eq!(frame.len(), 112);
     h.feed(op::TIME_ZONE, &frame);
     h.feed(op::TIME_ZONE, &frame);
@@ -1459,7 +1464,7 @@ fn a_captured_time_zone_reads_as_the_controller_announced_it() {
 fn an_empty_time_zone_replaces_the_announced_one() {
     let mut h = Harness::new(141);
     h.hello(0x2B, "ONEIP", "TZ0002", DeviceFeature::V2IP_SINK);
-    h.feed(op::TIME_ZONE, &unhex(CAPTURED_TIME_ZONE));
+    h.feed(op::TIME_ZONE, &time_zone_frame());
     h.feed(op::TIME_ZONE, &[0; 112]);
 
     assert_eq!(h.device().time_zone, Some(TimeZone::default()));
@@ -1471,18 +1476,18 @@ fn an_empty_time_zone_replaces_the_announced_one() {
     assert_eq!(changes, 2, "clearing the zone was not reported");
 }
 
-/// A 0x4D a mesh controller sent: seconds since 1970 as a little-endian u32.
+/// A 0x4D a mesh controller sends: seconds since 1970 as a little-endian u32.
 #[test]
-fn a_captured_time_reads_as_seconds_since_1970() {
+fn a_time_reads_as_seconds_since_1970() {
     let mut h = Harness::new(140);
     h.hello(0x2A, "ONEIP", "TM0001", DeviceFeature::V2IP_SINK);
-    h.feed(op::TIME, &[0xC6, 0x8F, 0xBB, 0x6A]);
-    assert_eq!(h.device().clock.map(|(utc, _)| utc), Some(0x6ABB_8FC6));
+    h.feed(op::TIME, &[0x67, 0x45, 0x23, 0x71]);
+    assert_eq!(h.device().clock.map(|(utc, _)| utc), Some(0x7123_4567));
 
-    h.feed(op::TIME, &[0xFF, 0x8F, 0xBB]);
+    h.feed(op::TIME, &[0xFF, 0x45, 0x23]);
     assert_eq!(
         h.device().clock.map(|(utc, _)| utc),
-        Some(0x6ABB_8FC6),
+        Some(0x7123_4567),
         "a short frame was read"
     );
 }
