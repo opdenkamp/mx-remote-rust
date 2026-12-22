@@ -2804,6 +2804,308 @@ fn a_volume_set_alone_carries_the_reported_mute() {
     }
 }
 
+/// A connected client, and an amplifier of `model` with its outputs at volume
+/// 30, muted. A `mode` of `None` is a four-zone group with its Dolby settings
+/// unreported. Only the outputs in the group have the Dolby feature.
+fn amplifier_of(model: &str, mode: Option<u8>) -> (Fixture, DeviceUid) {
+    let (f, amp) = dolby_amplifier(mode.unwrap_or(0));
+    f.remote.shared.mutate(|state, _| {
+        let device = state.device_mut(amp).expect("the amplifier");
+        device.hello.name = model.into();
+        if mode.is_none() {
+            device.dolby_settings = None;
+        }
+        let group: &[u16] = match mode {
+            Some(0) => &[],
+            Some(1) => &[9, 10, 11, 17],
+            _ => &[9, 10, 11, 12, 17],
+        };
+        for bay in device
+            .bays
+            .values_mut()
+            .filter(|b| !group.contains(&b.port))
+        {
+            bay.features = BayFeatures::AUDIO_AMP_OUT;
+        }
+    });
+    for port in [9, 10, 11, 12, 13, 17] {
+        f.feed(amp, op::AUDIO_VOLUME_MUTE, &[port, 30, 30, 3]);
+    }
+    f.connect();
+    f.tap.clear();
+    (f, amp)
+}
+
+/// The volume bytes of every volume command sent since the last call.
+fn volumes_sent(f: &Fixture) -> Vec<[u8; 3]> {
+    let frames = f.tap.frames();
+    f.tap.clear();
+    let at = HEADER_LEN + 18;
+    frames
+        .iter()
+        .map(|frame| [frame[at], frame[at + 1], frame[at + 2]])
+        .collect()
+}
+
+/// A ProAmp8's leading Dolby zone ignores a mute state beside a volume, so it
+/// is sent apart, after a volume that changes.
+#[test]
+fn a_dolby_zone_is_muted_apart_from_its_volume() {
+    for mode in [None, Some(1), Some(2)] {
+        let (f, amp) = amplifier_of("PROAMP8", mode);
+        let zone = BayUid::new(amp, 9);
+        let unchanged = VOLUME_UNCHANGED;
+
+        f.remote.set_muted(zone, false).expect("sent");
+        assert_eq!(volumes_sent(&f), [[unchanged, unchanged, 0]], "{mode:?}");
+        assert_eq!(volume_of(&f, zone), (30, Some(false)));
+
+        f.remote.set_volume(zone, 40, Some(true)).expect("sent");
+        let both = [[40, 40, unchanged], [unchanged, unchanged, 3]];
+        assert_eq!(volumes_sent(&f), both, "{mode:?}");
+        // The first frame's answer still has the old mute state.
+        f.feed(amp, op::AUDIO_VOLUME_MUTE, &[9, 40, 40, 0]);
+        assert_eq!(volume_of(&f, zone), (40, Some(true)));
+
+        f.remote.set_volume(zone, 40, Some(false)).expect("sent");
+        assert_eq!(volumes_sent(&f), [[unchanged, unchanged, 0]], "{mode:?}");
+
+        // One channel off is a volume that changes.
+        for (left, right) in [(40, 38), (38, 40)] {
+            age_volume_commands(&f, amp, Duration::from_secs(10));
+            f.feed(amp, op::AUDIO_VOLUME_MUTE, &[9, left, right, 0]);
+            f.remote.set_volume(zone, 40, Some(false)).expect("sent");
+            let both = [[40, 40, unchanged], [unchanged, unchanged, 0]];
+            assert_eq!(volumes_sent(&f), both, "{mode:?} {left} {right}");
+        }
+
+        // With no mute state given there is nothing to send apart.
+        f.remote.set_volume(zone, 41, None).expect("sent");
+        assert_eq!(volumes_sent(&f), [[41, 41, 0]], "{mode:?}");
+    }
+}
+
+/// A zone reads a command sent as two frames once both are away, so one whose
+/// second frame fails changes nothing.
+#[test]
+fn a_mute_sent_apart_is_read_after_its_last_frame() {
+    #[derive(Default)]
+    struct SentBefore {
+        tap: std::sync::OnceLock<Arc<Tap>>,
+        frames: std::sync::Mutex<Vec<usize>>,
+    }
+    impl EventHandler for SentBefore {
+        fn on_volume_changed(&self, _: BayUid, _: VolumeMuteStatus) {
+            if let Some(tap) = self.tap.get() {
+                let sent = tap.frames().len();
+                self.frames.lock().expect("test handler").push(sent);
+            }
+        }
+    }
+    let seen = Arc::new(SentBefore::default());
+    let f = Fixture::with_handler(Arc::clone(&seen) as Arc<dyn EventHandler>);
+    let amp = uid_n(0x50);
+    let features = DeviceFeature::AUDIO_AMPLIFIER
+        | DeviceFeature::VOLUME_CONTROL
+        | DeviceFeature::AUDIO_ROUTING;
+    let hello = hello_payload(PROTOCOL_VERSION, "PROAMP8", "AMP00002", "4.8.0", features);
+    f.feed(amp, op::SYS_HELLO, &hello);
+    let zone = bay_config_rec(
+        9,
+        1,
+        0,
+        "Output 1",
+        "Hall",
+        BayStatus::NONE,
+        dolby_output(8),
+    );
+    f.feed(amp, op::SYS_BAY_CONFIG, &zone);
+    f.connect();
+    f.tap.clear();
+    assert!(seen.tap.set(Arc::clone(&f.tap)).is_ok());
+    let zone = BayUid::new(amp, 9);
+    f.remote.set_volume(zone, 40, Some(true)).expect("sent");
+    assert_eq!(*seen.frames.lock().expect("test handler"), [2]);
+}
+
+/// Muting a zone alone leaves a volume its channels do not share as it is.
+#[test]
+fn muting_a_dolby_zone_keeps_each_channels_volume() {
+    let (f, amp) = amplifier_of("PROAMP8", Some(2));
+    f.feed(amp, op::AUDIO_VOLUME_MUTE, &[9, 20, 40, 0]);
+    let zone = BayUid::new(amp, 9);
+    f.remote.set_muted(zone, true).expect("sent");
+    let held = f.remote.bay(zone).and_then(|b| b.volume).expect("a volume");
+    assert_eq!((held.volume_left, held.volume_right), (Some(20), Some(40)));
+    assert_eq!(held.muted(), Some(true));
+}
+
+/// Every other output takes both from one command, and splitting it could let
+/// a muted output be heard.
+#[test]
+fn every_other_output_is_muted_with_its_volume() {
+    let cases = [
+        ("PROAMP8", Some(0), 9),
+        ("PROAMP8", Some(0), 10),
+        ("PROAMP8", Some(1), 12),
+        ("PROAMP8", Some(2), 13),
+        ("PROAMPv2", Some(2), 9),
+        ("PROAMPv2", None, 9),
+    ];
+    for (model, mode, port) in cases {
+        let (f, amp) = amplifier_of(model, mode);
+        let zone = BayUid::new(amp, port);
+        f.remote.set_muted(zone, false).expect("sent");
+        f.remote.set_volume(zone, 40, Some(true)).expect("sent");
+        let sent = volumes_sent(&f);
+        assert_eq!(sent, [[30, 30, 0], [40, 40, 3]], "{model} {mode:?} {port}");
+    }
+}
+
+/// The outputs that follow a ProAmp8's Dolby group take no command, so one to
+/// them is refused and changes nothing; every other output takes its own.
+#[test]
+fn an_output_that_follows_a_dolby_group_takes_no_volume() {
+    let cases: [(&str, Option<u8>, &[u8]); 6] = [
+        ("PROAMP8", Some(1), &[10, 11, 17]),
+        ("PROAMP8", Some(2), &[10, 11, 12, 17]),
+        ("PROAMP8", Some(0), &[17]),
+        ("PROAMP8", None, &[10, 11, 12, 17]),
+        ("PROAMPv2", Some(2), &[]),
+        ("PROAMPv2", Some(1), &[]),
+    ];
+    for (model, mode, followers) in cases {
+        let (f, amp) = amplifier_of(model, mode);
+        for port in [9, 10, 11, 12, 13, 17] {
+            let zone = BayUid::new(amp, port.into());
+            let follows = followers.contains(&port);
+            for call in [
+                f.remote.set_volume(zone, 40, None),
+                f.remote.volume_up(zone),
+                f.remote.set_muted(zone, false),
+            ] {
+                let refused = matches!(call, Err(ControlError::Unsupported(_)));
+                assert_eq!(refused, follows, "{model} {mode:?} {port}: {call:?}");
+            }
+            assert_eq!(
+                volumes_sent(&f).is_empty(),
+                follows,
+                "{model} {mode:?} {port}"
+            );
+            if follows {
+                // A zone reads its group's volume, the subwoofer its own.
+                let group = (41, Some(false));
+                let grouped = port != 17 && mode.is_some();
+                let held = if grouped { group } else { (30, Some(true)) };
+                assert_eq!(volume_of(&f, zone), held, "{mode:?} {port}");
+            }
+        }
+    }
+    // Neither does an input, and a group reported gone has no followers left.
+    for (port, input) in [(10, true), (17, true), (10, false)] {
+        let (f, amp) = amplifier_of("PROAMP8", Some(2));
+        let zone = BayUid::new(amp, port);
+        f.remote.shared.mutate(|state, _| {
+            if input {
+                state.bay_mut(zone).expect("the zone").mode = 0;
+            } else {
+                let device = state.device_mut(amp).expect("the amplifier");
+                device.dolby_settings = Some(AmpDolbySettings::default());
+            }
+        });
+        f.remote.set_volume(zone, 40, None).expect("sent");
+    }
+}
+
+/// A higher volume unmutes a leading Dolby zone, so its mute is sent again.
+#[test]
+fn a_muted_dolby_zone_stays_muted_when_raised() {
+    let (f, amp) = amplifier_of("PROAMP8", Some(2));
+    let zone = BayUid::new(amp, 9);
+    let unchanged = VOLUME_UNCHANGED;
+    f.remote.volume_up(zone).expect("sent");
+    let both = [[31, 31, unchanged], [unchanged, unchanged, 3]];
+    assert_eq!(volumes_sent(&f), both);
+    assert_eq!(volume_of(&f, zone), (31, Some(true)));
+    // The answer to the first frame says unmuted.
+    f.feed(amp, op::AUDIO_VOLUME_MUTE, &[9, 31, 31, 0]);
+    assert_eq!(volume_of(&f, zone), (31, Some(true)));
+
+    // The same volume and a lower one leave it muted.
+    f.remote.set_volume(zone, 31, None).expect("sent");
+    f.remote.volume_down(zone).expect("sent");
+    assert_eq!(volumes_sent(&f), [[31, 31, 3], [30, 30, 3]]);
+
+    // Either channel below the new volume makes it a higher one, and one
+    // muted channel makes the zone muted.
+    for (left, right, mute) in [(40, 38, 3), (38, 40, 3), (38, 38, 1)] {
+        age_volume_commands(&f, amp, Duration::from_secs(10));
+        f.feed(amp, op::AUDIO_VOLUME_MUTE, &[9, left, right, mute]);
+        f.remote.set_volume(zone, 40, None).expect("sent");
+        let both = [[40, 40, unchanged], [unchanged, unchanged, mute]];
+        assert_eq!(volumes_sent(&f), both, "{left} {right} {mute}");
+    }
+
+    // A volume the zone never reported may be a lower one.
+    f.remote.shared.mutate(|state, _| {
+        let bay = state.bay_mut(zone).expect("the zone");
+        let volume = bay.audio_volume.as_mut().expect("a volume");
+        (volume.volume_left, volume.volume_right) = (None, None);
+    });
+    f.remote.set_volume(zone, 40, None).expect("sent");
+    let both = [[40, 40, unchanged], [unchanged, unchanged, 1]];
+    assert_eq!(volumes_sent(&f), both);
+
+    // The zones behind it are not muted apart: they take no command at all.
+    let apart = |port| {
+        let read = |state: &crate::state::State| state.device(amp).map(|d| d.mutes_apart(port));
+        f.remote.shared.read(read)
+    };
+    assert_eq!(
+        [9, 10, 17].map(apart),
+        [Some(true), Some(false), Some(false)]
+    );
+
+    // An unmuted zone has nothing to send again, and another output keeps
+    // its mute.
+    f.remote.set_muted(zone, false).expect("sent");
+    f.remote.set_volume(zone, 50, None).expect("sent");
+    f.remote.volume_up(BayUid::new(amp, 13)).expect("sent");
+    let sent = volumes_sent(&f);
+    assert_eq!(sent, [[unchanged, unchanged, 0], [50, 50, 0], [31, 31, 3]]);
+}
+
+/// A first output without Dolby, and an input with it, lead no group.
+#[test]
+fn a_first_bay_outside_dolby_is_muted_with_its_volume() {
+    for input in [false, true] {
+        let (f, amp) = amplifier_of("PROAMP8", None);
+        let zone = BayUid::new(amp, 9);
+        f.remote.shared.mutate(|state, _| {
+            let bay = state.bay_mut(zone).expect("the zone");
+            if input {
+                bay.mode = 0;
+            } else {
+                bay.features = BayFeatures::AUDIO_AMP_OUT;
+            }
+        });
+        f.remote.set_muted(zone, false).expect("sent");
+        assert_eq!(volumes_sent(&f), [[30, 30, 0]], "input: {input}");
+    }
+}
+
+/// A mute without a known volume is refused, on a zone muted apart as well.
+#[test]
+fn a_mute_needs_a_reported_volume() {
+    let (f, amp) = dolby_amplifier(2);
+    f.connect();
+    let call = f.remote.set_muted(BayUid::new(amp, 9), true);
+    assert!(
+        matches!(call, Err(ControlError::NotReported(_))),
+        "{call:?}"
+    );
+}
+
 /// A window index the multiviewer is not showing never reaches the wire.
 ///
 /// Firmware accepts an index one past the last window and then indexes its

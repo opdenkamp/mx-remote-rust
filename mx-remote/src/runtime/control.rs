@@ -1040,6 +1040,14 @@ impl Remote {
     /// for its state a second after the last command, and what it reported
     /// last counts when the ten seconds are over.
     ///
+    /// The first zone of a ProAmp8's Dolby group ignores a mute state sent
+    /// with a volume, so a command giving both goes to it as two: the volume,
+    /// when it differs from the one held, and then the mute state. A higher
+    /// volume unmutes that zone, so a muted one is muted again after it, and
+    /// can be heard in between. The other zones of the group, and the
+    /// subwoofer output in every mode, take no command of their own: one to
+    /// them is refused as [`ControlError::Unsupported`].
+    ///
     /// A bay with no volume control of its own is set through its
     /// [`linked_bay`](crate::BayInfo::linked_bay), so an output wired to an
     /// amplifier zone reaches that zone. [`volume_up`](Self::volume_up),
@@ -1051,8 +1059,17 @@ impl Remote {
         volume: u8,
         muted: Option<bool>,
     ) -> Result<(), ControlError> {
-        let volume = volume.min(100);
-        self.shared.command(move |state| {
+        self.command_volume(bay, Some(volume.min(100)), muted)
+    }
+
+    /// Sends a volume, or the one the bay holds with a new mute state.
+    fn command_volume(
+        &self,
+        bay: BayUid,
+        volume: Option<u8>,
+        muted: Option<bool>,
+    ) -> Result<(), ControlError> {
+        self.shared.commands(move |state| {
             // The mesh may put this bay's volume control on another device, and
             // the command belongs where the volume lives, not where it was
             // addressed.
@@ -1061,23 +1078,72 @@ impl Remote {
             if !b.has_volume_control() {
                 return Err(ControlError::Unsupported("the bay has no volume control"));
             }
-            let held = b.audio_volume.unwrap_or_default();
-            let wanted = VolumeMuteStatus {
-                volume_left: Some(volume),
-                volume_right: Some(volume),
+            if device.takes_no_volume(target.port) {
+                return Err(ControlError::Unsupported(
+                    "the amplifier sets this output's volume itself",
+                ));
+            }
+            let held = b.audio_volume;
+            let level = volume
+                .or(held.map(|v| v.volume()))
+                .ok_or(ControlError::NotReported("the bay's volume"))?;
+            let held = held.unwrap_or_default();
+            let mut wanted = VolumeMuteStatus {
+                volume_left: Some(level),
+                volume_right: Some(level),
                 muted_left: muted.or(held.muted_left),
                 muted_right: muted.or(held.muted_right),
             };
-            Ok(Command::new(
-                Addressee::device(device),
-                op::AUDIO_SET_VOLUME,
-                build_set_volume(device.uid, target.port, wanted),
-            )
-            .then(move |state, ev| {
-                if let Some(device) = state.device_mut(target.device) {
-                    device.command_bay_volume(target.port, wanted, Instant::now(), ev);
+            let mut frames = vec![wanted];
+            // A muted zone that takes its mute apart is unmuted by a higher
+            // volume, so the mute it holds is sent again after one.
+            let unmutes = held.muted() == Some(true)
+                && [held.volume_left, held.volume_right]
+                    .iter()
+                    .any(|v| v.map_or(true, |v| v < level));
+            if (muted.is_some() || unmutes) && device.mutes_apart(target.port) {
+                let level_only = VolumeMuteStatus {
+                    muted_left: None,
+                    muted_right: None,
+                    ..wanted
+                };
+                let mute_only = VolumeMuteStatus {
+                    volume_left: None,
+                    volume_right: None,
+                    ..wanted
+                };
+                let set = (held.volume_left, held.volume_right);
+                if volume.is_none() {
+                    wanted = mute_only;
                 }
-            }))
+                // The volume goes first: raising it unmutes a muted zone. One
+                // the zone already has is left out, as setting it can let a
+                // muted zone be heard.
+                frames = if volume.is_none() || set == (volume, volume) {
+                    vec![mute_only]
+                } else {
+                    vec![level_only, mute_only]
+                };
+            }
+            let mut commands: Vec<Command> = frames
+                .into_iter()
+                .map(|frame| {
+                    Command::new(
+                        Addressee::device(device),
+                        op::AUDIO_SET_VOLUME,
+                        build_set_volume(device.uid, target.port, frame),
+                    )
+                })
+                .collect();
+            // Written back once every frame is away.
+            if let Some(last) = commands.pop() {
+                commands.push(last.then(move |state, ev| {
+                    if let Some(device) = state.device_mut(target.device) {
+                        device.command_bay_volume(target.port, wanted, Instant::now(), ev);
+                    }
+                }));
+            }
+            Ok(commands)
         })
     }
 
@@ -1094,10 +1160,10 @@ impl Remote {
 
     /// Mutes or unmutes a bay, keeping the volume it is set to.
     pub fn set_muted(&self, bay: BayUid, muted: bool) -> Result<(), ControlError> {
-        self.set_volume(bay, self.current_volume(bay)?, Some(muted))
+        self.command_volume(bay, None, Some(muted))
     }
 
-    /// The volume a step is relative to, or a mute keeps.
+    /// The volume a step is relative to.
     fn current_volume(&self, bay: BayUid) -> Result<u8, ControlError> {
         self.shared.read(|state| {
             let (_, b) = bay_of(state, state.volume_bay(acted_on(state, bay)?.1.uid()))?;

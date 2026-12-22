@@ -6787,6 +6787,10 @@ mxr_result_t mxr_power_off(const mxr_remote_t *remote, mxr_bay_uid_t bay);
  * A bay with no volume control of its own is set through its `linked_bay`,
  * so an output wired to an amplifier zone reaches that zone.
  *
+ * A ProAmp8's Dolby group is set through its first zone. A command to another
+ * output of the group, or to its subwoofer output, is refused as
+ * `MXR_ERR_UNSUPPORTED`.
+ *
  * # Safety
  *
  * `remote` is null or a live handle from `mxr_remote_new()`.

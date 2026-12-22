@@ -24,6 +24,12 @@ use crate::wire::{
 
 use super::bay::{Bay, VOLUME_ASK_DELAY};
 
+/// The model a ProAmp8 (v1) gives in its hello.
+const MODEL_PROAMP8: &str = "PROAMP8";
+
+/// The bay number of a ProAmp8's subwoofer output, "Output 9".
+const PROAMP8_SUBWOOFER: u8 = 8;
+
 /// A session description arriving in pages, as far as it has got.
 #[derive(Clone, Debug)]
 pub(crate) struct SdpPages {
@@ -703,7 +709,7 @@ impl Device {
             };
         }
         match self.hello.name.as_str() {
-            "PROAMP8" => "ProAmp8",
+            MODEL_PROAMP8 => "ProAmp8",
             "PROAMPv2" => "ProAmp8 v2",
             "FFMB44" => "neo:4 Bronze",
             "FFMS44" => "neo:4 Silver",
@@ -1059,6 +1065,40 @@ impl Device {
             );
         }
         group
+    }
+
+    /// Whether the bay on `port` is in a ProAmp8 (v1)'s Dolby group: its
+    /// record says so, unless the amplifier reported it has none.
+    fn in_proamp8_dolby(&self, port: u16) -> bool {
+        self.hello.name == MODEL_PROAMP8
+            && self.dolby_settings.map_or(true, |d| d.mode != 0)
+            && self
+                .bay(port)
+                .is_some_and(|b| b.is_output() && b.has_dolby())
+    }
+
+    /// Whether the bay on `port` takes a mute only from a command that sets
+    /// no volume, and is unmuted by a higher volume.
+    ///
+    /// That is the first zone of a ProAmp8 (v1)'s Dolby group. The firmware
+    /// version does not tell whether it still does, so none is looked at.
+    pub(crate) fn mutes_apart(&self, port: u16) -> bool {
+        self.in_proamp8_dolby(port) && self.bay(port).is_some_and(|b| b.bay_num() == 0)
+    }
+
+    /// Whether the bay on `port` refuses every volume command.
+    ///
+    /// On a ProAmp8 (v1) that is each output of the Dolby group but the first,
+    /// and the subwoofer output in every mode.
+    pub(crate) fn takes_no_volume(&self, port: u16) -> bool {
+        let Some(bay) = self.bay(port).filter(|b| b.is_output()) else {
+            return false;
+        };
+        match bay.bay_num() {
+            0 => false,
+            PROAMP8_SUBWOOFER => self.hello.name == MODEL_PROAMP8,
+            _ => self.in_proamp8_dolby(port),
+        }
     }
 
     /// Applies a reported volume to a bay and the group it leads.

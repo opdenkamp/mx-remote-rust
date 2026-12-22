@@ -177,11 +177,13 @@ impl VolumeMuteStatus {
     }
 
     /// Encodes the 3-byte `[volume_left, volume_right, muted]` field. A channel
-    /// that reported no volume is sent the combined one.
+    /// with no volume is sent the other one's, or [`VOLUME_UNCHANGED`] when
+    /// neither has one.
     pub(crate) fn wire(&self) -> [u8; 3] {
+        let (left, right) = (self.volume_left, self.volume_right);
         [
-            self.volume_left.unwrap_or_else(|| self.volume()),
-            self.volume_right.unwrap_or_else(|| self.volume()),
+            left.or(right).unwrap_or(VOLUME_UNCHANGED),
+            right.or(left).unwrap_or(VOLUME_UNCHANGED),
             self.muted_value(),
         ]
     }
