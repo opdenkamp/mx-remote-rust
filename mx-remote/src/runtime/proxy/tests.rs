@@ -73,6 +73,13 @@ fn joined(now: Instant) -> Link {
     l
 }
 
+/// Lets a link joined at `now` find that its controller reports no mesh
+/// preset, so no later tick says so.
+fn judge_preset(l: &mut Link, now: Instant) {
+    let outs = l.tick(now + Duration::from_secs(5), fixed);
+    assert!(matches!(outs[..], [Out::Preset(_)]), "{outs:?}");
+}
+
 /// A `PROXY` frame from `sender`.
 fn proxy(sender: DeviceUid, payload: &[u8]) -> Vec<u8> {
     let mut f = vec![0; FrameHeader::LEN];
@@ -283,6 +290,7 @@ fn a_refused_join_is_reported_and_backs_off() {
 fn a_silent_lease_expires_and_joins_again() {
     let now = Instant::now();
     let mut l = joined(now);
+    judge_preset(&mut l, now);
     let _ = l.receive(AT, &hex(INFO_SEALED), now + Duration::from_secs(30));
     let lease_end = now + Duration::from_secs(90);
     assert_eq!(l.tick(lease_end - Duration::from_millis(1), fixed), vec![]);
@@ -492,6 +500,7 @@ fn a_followed_join_fails_quietly_while_a_session_holds() {
     let now = Instant::now();
     let refusal = proxy(UC, &[4, 1, 0, 60]);
     let mut l = joined(now);
+    judge_preset(&mut l, now);
     let _ = l.overheard(MOVED, &hello_from(UC), now, fixed);
     assert_eq!(l.receive(MOVED, &refusal, now), vec![], "refused");
     let later = now + Duration::from_secs(10);
@@ -991,5 +1000,154 @@ mod preview {
         let inner = super::super::crypto::open(&d2c, counter, &datagram[..33], &datagram[33..])
             .expect("opens");
         assert_eq!(inner, proxy(UD, &hex(OPEN)));
+    }
+}
+
+mod preset {
+    use super::super::link::{preset_set, PresetReport};
+    use super::super::{
+        ProxyAes67Output, ProxyAes67OutputState, ProxyMeshPreset, ProxyPresetStatus,
+    };
+    use super::*;
+
+    /// AES67, with 0x10.. as output 0x0102 pending and 0x20.. as output 3
+    /// unrouted.
+    const PRESET: &str = "0f040202\
+        10101010101010101010101010101010010201\
+        20202020202020202020202020202020000303";
+
+    fn aes67() -> PresetReport {
+        let output = |n, bay, state| ProxyAes67Output {
+            unit: DeviceUid::from_array([n; 16]),
+            bay,
+            state,
+        };
+        PresetReport {
+            preset: Some(ProxyMeshPreset::AES67),
+            outputs: vec![
+                output(0x10, 0x0102, ProxyAes67OutputState::PENDING),
+                output(0x20, 3, ProxyAes67OutputState::UNROUTED),
+            ],
+            supported: Some(true),
+        }
+    }
+
+    fn none() -> PresetReport {
+        PresetReport {
+            supported: Some(false),
+            ..PresetReport::default()
+        }
+    }
+
+    fn sent(l: &mut Link, counter: u64, payload: &[u8], now: Instant) -> Vec<Out> {
+        l.receive(AT, &from_controller(counter, &proxy(UC, payload)), now)
+    }
+
+    fn at(now: Instant, millis: u64) -> Instant {
+        now + Duration::from_millis(millis)
+    }
+
+    #[test]
+    fn a_change_is_built_byte_for_byte() {
+        assert_eq!(preset_set(ProxyMeshPreset::ONEIP), [13, 4, 1]);
+        assert_eq!(preset_set(ProxyMeshPreset::AES67), [13, 4, 2]);
+    }
+
+    /// Reported once, however often the controller repeats it.
+    #[test]
+    fn a_report_reads_field_for_field_and_tells_changes_alone() {
+        let now = Instant::now();
+        let mut l = joined(now);
+        assert_eq!(l.preset(), &PresetReport::default());
+        assert_eq!(sent(&mut l, 1, &hex(PRESET), now), [Out::Preset(aes67())]);
+        assert_eq!(l.preset(), &aes67());
+        assert_eq!(sent(&mut l, 2, &hex(PRESET), now), []);
+        let mut moved = hex(PRESET);
+        moved[22] = 0;
+        assert_eq!(sent(&mut l, 3, &moved, now).len(), 1, "an output's state");
+        assert_eq!(l.tick(at(now, 6000), fixed), [], "it is supported");
+    }
+
+    /// Taken from the controller alone, at version 4, and whole.
+    #[test]
+    fn a_report_or_answer_is_taken_only_whole_from_the_controller() {
+        let now = Instant::now();
+        let mut l = joined(now);
+        let preset = hex(PRESET);
+        let mut counter = 0;
+        let mut takes = |sender, payload: &[u8]| {
+            counter += 1;
+            let f = from_controller(counter, &proxy(sender, payload));
+            l.receive(AT, &f, now).len()
+        };
+        assert_eq!(takes(UC, &preset[..preset.len() - 1]), 0, "cut short");
+        assert_eq!(takes(uid(0x77), &preset), 0, "another sender");
+        let mut v3 = preset.clone();
+        v3[1] = 3;
+        assert_eq!(takes(UC, &v3), 0, "version 3");
+        assert_eq!(takes(UC, &[14, 4, 2]), 0, "an answer cut short");
+        assert_eq!(takes(UC, &[14, 3, 2, 0]), 0, "an answer at version 3");
+        assert_eq!(takes(UC, &[15, 4, 0, 0]), 1, "no outputs");
+    }
+
+    #[test]
+    fn an_answer_names_its_preset() {
+        let now = Instant::now();
+        assert_eq!(
+            sent(&mut joined(now), 1, &[14, 4, 2, 4], now),
+            [Out::PresetResult(
+                ProxyMeshPreset::AES67,
+                ProxyPresetStatus::PARTLY
+            )]
+        );
+    }
+
+    /// A controller that reports nothing within 5 s of a join has none, and
+    /// one that reports later has it after all.
+    #[test]
+    fn a_silent_controller_has_no_preset() {
+        let now = Instant::now();
+        let mut l = joined(now);
+        assert_eq!(l.tick(at(now, 4900), fixed), []);
+        assert_eq!(l.preset().supported, None);
+        assert_eq!(l.tick(at(now, 5000), fixed), [Out::Preset(none())]);
+        assert_eq!(l.tick(at(now, 6000), fixed), [], "told once");
+        assert_eq!(
+            sent(&mut l, 1, &hex(PRESET), at(now, 7000)),
+            [Out::Preset(aes67())]
+        );
+    }
+
+    /// The next join judges it again, and keeps what was reported until then.
+    #[test]
+    fn a_new_join_keeps_the_report_until_it_is_judged() {
+        let now = Instant::now();
+        let mut l = joined(now);
+        sent(&mut l, 1, &hex(PRESET), now);
+        sent(&mut l, 2, &[5], now);
+        assert!(!l.joined());
+        assert_eq!(l.preset(), &aes67(), "without a session");
+
+        let again = at(now, 20_000);
+        let _ = l.tick(again, fixed);
+        let _ = l.receive(AT, &hex(CHALLENGE), again);
+        let _ = l.receive(AT, &hex(RESULT_0), again);
+        assert!(l.joined());
+        assert_eq!(l.tick(at(again, 4900), fixed), []);
+        assert_eq!(l.preset(), &aes67());
+        assert_eq!(l.tick(at(again, 5000), fixed), [Out::Preset(none())]);
+    }
+
+    /// Nothing is judged while no session is up.
+    #[test]
+    fn a_session_that_ended_judges_nothing() {
+        let now = Instant::now();
+        let mut l = joined(now);
+        sent(&mut l, 1, &[5], now);
+        let outs = l.tick(at(now, 5000), fixed);
+        assert!(
+            !outs.iter().any(|o| matches!(o, Out::Preset(_))),
+            "{outs:?}"
+        );
     }
 }

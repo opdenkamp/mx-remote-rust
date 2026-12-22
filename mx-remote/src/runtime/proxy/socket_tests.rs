@@ -18,6 +18,7 @@ use super::crypto::{
 };
 use super::{preview_close, preview_open};
 use super::{ProxyConfig, ProxyJoinStatus};
+use super::{ProxyMeshPreset, ProxyPresetStatus};
 use crate::raw::FrameHeader;
 use crate::runtime::tests::hello_datagram;
 use crate::testing::uid_n;
@@ -41,11 +42,22 @@ fn key(driver: DeviceUid, uplink: DeviceUid) -> Key {
 }
 
 #[derive(Default)]
-struct Statuses(Mutex<Vec<ProxyJoinStatus>>);
+struct Statuses(
+    Mutex<Vec<ProxyJoinStatus>>,
+    Mutex<Vec<Option<ProxyMeshPreset>>>,
+);
 
 impl EventHandler for Statuses {
     fn on_proxy_join_status(&self, status: ProxyJoinStatus) {
         self.0.lock().expect("only pushed to").push(status);
+    }
+
+    fn on_proxy_mesh_preset(
+        &self,
+        preset: Option<ProxyMeshPreset>,
+        _outputs: &[crate::ProxyAes67Output],
+    ) {
+        self.1.lock().expect("only pushed to").push(preset);
     }
 }
 
@@ -546,4 +558,59 @@ fn an_unanswered_preview_is_asked_for_again() {
         asked_again_after >= Duration::from_millis(4500),
         "{asked_again_after:?}"
     );
+}
+
+/// The mesh preset through the proxy, end to end: refused before it can be
+/// sent, asked for and answered, and refused by a controller that has none.
+#[test]
+fn a_mesh_preset_is_set_and_answered() {
+    use crate::runtime::ControlError;
+    const PORT: u16 = 18839;
+    let address = Ipv4Addr::new(127, 0, 0, 8);
+    let controller = stand_in(address, PORT).expect("a loopback address binds");
+    let (driver, uplink) = (uid_n(236), uid_n(237));
+    let (remote, events) = peer(driver, uplink, address, PORT);
+    let soon = Duration::from_millis(10);
+    let early = remote.proxy_set_preset(ProxyMeshPreset::AES67, soon);
+    let (to, nd, nc) = accept_join(&controller, PORT, driver, uplink);
+    let d2c = session_key(&key(driver, uplink), &nd, &nc, driver, uplink, b"d2c");
+    let say = |counter, payload: &[u8]| {
+        let f = sealed(driver, uplink, (nd, nc), counter, &proxy(uplink, payload));
+        controller.send_to(&f, to).expect("sent");
+    };
+    assert!(wait_for(|| remote.proxy_joined()), "not joined");
+    let custom = remote.proxy_set_preset(ProxyMeshPreset::CUSTOM, soon);
+
+    // Judged as if 5 s had passed since the join without a report.
+    let later = std::time::Instant::now() + Duration::from_secs(6);
+    let link = remote.shared.peer().expect("running");
+    let _ = crate::runtime::lock(&link.link).tick(later, || None);
+    let untaken = remote.proxy_set_preset(ProxyMeshPreset::AES67, soon);
+    say(1, &[15, 4, 2, 0]);
+    let reported = wait_for(|| remote.proxy_mesh_preset() == Some(ProxyMeshPreset::AES67));
+    let supported = remote.proxy_preset_supported();
+
+    let (asked, answer) = std::thread::scope(|s| {
+        let set =
+            s.spawn(|| remote.proxy_set_preset(ProxyMeshPreset::AES67, Duration::from_secs(5)));
+        let asked = next_proxy(&controller, &d2c, &[13]);
+        say(2, &[14, 4, 2, 0]);
+        (asked, set.join().expect("no panic"))
+    });
+    remote.close();
+
+    assert!(matches!(early, Err(ControlError::Send(_))), "{early:?}");
+    assert!(matches!(custom, Err(ControlError::InvalidRequest(_))));
+    assert!(matches!(untaken, Err(ControlError::Unsupported(_))));
+    assert_eq!(asked, Some(vec![13, 4, 2]));
+    assert!(
+        matches!(answer, Ok(Some(ProxyPresetStatus::TAKEN))),
+        "{answer:?}"
+    );
+    assert!(reported);
+    assert_eq!(
+        *events.1.lock().expect("read"),
+        [Some(ProxyMeshPreset::AES67)]
+    );
+    assert_eq!(supported, Some(true));
 }

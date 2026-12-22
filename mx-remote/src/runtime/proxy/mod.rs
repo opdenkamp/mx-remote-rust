@@ -14,6 +14,7 @@
 
 mod crypto;
 mod link;
+mod preset;
 mod socket;
 
 use std::io;
@@ -29,6 +30,10 @@ use crate::wire::{latin1, DeviceUid, SendError, Wrap, PROXY_PORT};
 pub(super) use self::link::PreviewKey;
 pub(super) use self::link::{preview_close, preview_open, PreviewAnswer};
 use self::link::{Link, Out};
+use self::preset::Asks;
+pub use self::preset::{
+    ProxyAes67Output, ProxyAes67OutputState, ProxyMeshPreset, ProxyPresetStatus,
+};
 use self::socket::{Datagram, ProxySocket};
 use super::{lock, Shared};
 
@@ -275,6 +280,8 @@ pub(super) struct Peer {
     socket: ProxySocket,
     inbox: Mutex<Receiver<Datagram>>,
     link: Mutex<Link>,
+    /// The mesh preset changes waiting for the controller's answer.
+    preset_asks: Asks,
 }
 
 impl Peer {
@@ -289,6 +296,7 @@ impl Peer {
             socket,
             inbox: Mutex::new(inbox),
             link: Mutex::new(link),
+            preset_asks: Asks::default(),
         })
     }
 
@@ -354,6 +362,10 @@ impl Shared {
                     let _ = self.process_datagram_on(&frame, from, None);
                 }
                 Out::Preview(from, answer) => self.preview_answer(from, answer),
+                Out::Preset(report) => self
+                    .handler
+                    .on_proxy_mesh_preset(report.preset, &report.outputs),
+                Out::PresetResult(asked, status) => peer.preset_asks.answer(asked, status),
             }
         }
         // A new session: the mesh learns of this client and is asked for

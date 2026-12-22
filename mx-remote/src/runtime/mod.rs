@@ -65,7 +65,10 @@ pub use preview::{
     V2ipPreview, V2ipPreviewFrame, V2ipPreviewFrames, V2ipPreviewState, V2IP_PREVIEW_IDLE,
 };
 #[cfg(feature = "proxy")]
-pub use proxy::{ProxyConfig, ProxyJoinStatus, ProxyPairStatus, ProxyResult};
+pub use proxy::{
+    ProxyAes67Output, ProxyAes67OutputState, ProxyConfig, ProxyJoinStatus, ProxyMeshPreset,
+    ProxyPairStatus, ProxyPresetStatus, ProxyResult,
+};
 use schedule::Schedule;
 
 /// The name this client advertises when the caller sets none.
@@ -348,9 +351,10 @@ pub struct Config {
     /// [`Config::announce_interfaces`], [`Config::mesh_device`],
     /// [`Config::dedicated_controller`] or [`Config::osd_sync`], and under
     /// the controller's own uid, and with a pairing request out of the
-    /// bounds [`ProxyConfig`] sets. Overlay syncs and previews are refused:
-    /// the controller is the mesh's overlay source and drops them. Overlay
-    /// messages pass.
+    /// bounds [`ProxyConfig`] sets. Overlay syncs and their previews are
+    /// refused: the controller is the mesh's overlay source and drops them.
+    /// Overlay messages pass, and so does a unit's live preview
+    /// ([`Remote::open_v2ip_preview`]).
     #[cfg(feature = "proxy")]
     pub proxy: Option<ProxyConfig>,
     /// Run frame authentication, keeping its record in this store.

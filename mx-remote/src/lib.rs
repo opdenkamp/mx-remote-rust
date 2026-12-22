@@ -110,7 +110,10 @@ pub use runtime::{
     V2ipPreviewFrame, V2ipPreviewFrames, V2ipPreviewState, V2IP_PREVIEW_IDLE,
 };
 #[cfg(feature = "proxy")]
-pub use runtime::{ProxyConfig, ProxyJoinStatus, ProxyPairStatus, ProxyResult};
+pub use runtime::{
+    ProxyAes67Output, ProxyAes67OutputState, ProxyConfig, ProxyJoinStatus, ProxyMeshPreset,
+    ProxyPairStatus, ProxyPresetStatus, ProxyResult,
+};
 pub use rx::{lookup_svd, Svd};
 pub use types::*;
 pub use wire::*;

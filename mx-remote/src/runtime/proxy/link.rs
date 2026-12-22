@@ -24,7 +24,10 @@ use super::crypto::{
     controller_proof, driver_proof, open, paired_proof, pairing_key, proofs_match, seal,
     session_key, JoinNonce, Key, Proof, Replay, TAG_LEN, X25519,
 };
-use super::{ProxyJoinStatus, ProxyPairStatus, ProxyResult};
+use super::{
+    ProxyAes67Output, ProxyAes67OutputState, ProxyJoinStatus, ProxyMeshPreset, ProxyPairStatus,
+    ProxyPresetStatus, ProxyResult,
+};
 
 /// The `PROXY` opcode.
 const OP_PROXY: u16 = 0x59;
@@ -37,6 +40,12 @@ pub(super) const VERSION: u8 = 2;
 /// The version the live preview's sub-ops carry; a controller that speaks
 /// only [`VERSION`] drops them.
 pub(super) const PREVIEW_VERSION: u8 = 3;
+
+/// The version the mesh preset's sub-ops carry.
+pub(super) const PRESET_VERSION: u8 = 4;
+/// How long after a join a controller that knows the mesh preset has to
+/// report it.
+pub(super) const PRESET_WAIT: Duration = Duration::from_secs(5);
 
 /// The `PROXY` sub-ops this client sends or takes.
 pub(super) mod sub {
@@ -53,6 +62,9 @@ pub(super) mod sub {
     pub(super) const PREVIEW_OPEN: u8 = 10;
     pub(super) const PREVIEW_KEY: u8 = 11;
     pub(super) const PREVIEW_CLOSE: u8 = 12;
+    pub(super) const PRESET_SET: u8 = 13;
+    pub(super) const PRESET_RESULT: u8 = 14;
+    pub(super) const PRESET: u8 = 15;
 }
 
 /// The stream key part of a `PREVIEW_KEY` that says the preview is
@@ -131,6 +143,49 @@ pub(crate) fn preview_close(unit: DeviceUid) -> Vec<u8> {
     p
 }
 
+/// A `PRESET_SET` asking the controller to put its mesh on `preset`.
+pub(super) fn preset_set(preset: ProxyMeshPreset) -> Vec<u8> {
+    vec![sub::PRESET_SET, PRESET_VERSION, preset.0]
+}
+
+/// What the controller last said of its mesh's network preset.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct PresetReport {
+    /// The preset, `None` before a report.
+    pub(super) preset: Option<ProxyMeshPreset>,
+    pub(super) outputs: Vec<ProxyAes67Output>,
+    /// Whether the controller reports presets, `None` before that is known.
+    pub(super) supported: Option<bool>,
+}
+
+impl PresetReport {
+    /// Reads a `PRESET` after its sub-op and version: the preset, a count,
+    /// and that many outputs of a uid, a bay and a state. `None` when it is
+    /// shorter than its count.
+    fn parse(p: &[u8]) -> Option<Self> {
+        let (preset, count) = (*p.first()?, usize::from(*p.get(1)?));
+        let outputs = p
+            .get(2..2 + count * PRESET_OUTPUT_LEN)?
+            .chunks_exact(PRESET_OUTPUT_LEN)
+            .map(|o| {
+                Some(ProxyAes67Output {
+                    unit: DeviceUid::from_array(o[..16].try_into().ok()?),
+                    bay: u16::from_be_bytes([o[16], o[17]]),
+                    state: ProxyAes67OutputState(o[18]),
+                })
+            })
+            .collect::<Option<_>>()?;
+        Some(Self {
+            preset: Some(ProxyMeshPreset(preset)),
+            outputs,
+            supported: Some(true),
+        })
+    }
+}
+
+/// Width of one output in a `PRESET`.
+const PRESET_OUTPUT_LEN: usize = 19;
+
 /// How long a join waits for the controller's answer, from `JOIN` to
 /// `RESULT`: as long as the controller holds its nonce.
 pub(crate) const JOIN_TIMEOUT: Duration = Duration::from_secs(10);
@@ -170,6 +225,10 @@ pub(crate) enum Out {
     Frame(Ipv4Addr, Vec<u8>),
     /// The controller at this address answered a preview's `PREVIEW_OPEN`.
     Preview(Ipv4Addr, PreviewAnswer),
+    /// What the controller says of the mesh preset changed.
+    Preset(PresetReport),
+    /// The controller answered a `PRESET_SET` for this preset.
+    PresetResult(ProxyMeshPreset, ProxyPresetStatus),
 }
 
 /// A join under way.
@@ -249,6 +308,10 @@ pub(crate) struct Link {
     backoff: HashMap<Ipv4Addr, Backoff>,
     /// The controller's uid on its mesh, from its last `INFO`.
     mesh_uid: Option<DeviceUid>,
+    preset: PresetReport,
+    /// Until when this session's first `PRESET` may take, `None` once it
+    /// came or that was judged.
+    preset_due: Option<Instant>,
 }
 
 /// A `PROXY` frame from `sender`.
@@ -301,6 +364,8 @@ impl Link {
             pending: None,
             backoff: HashMap::new(),
             mesh_uid: None,
+            preset: PresetReport::default(),
+            preset_due: None,
         })
     }
 
@@ -318,6 +383,21 @@ impl Link {
     /// The controller's uid on its mesh, once its `INFO` has said.
     pub(crate) fn mesh_uid(&self) -> Option<DeviceUid> {
         self.mesh_uid
+    }
+
+    /// What the controller last said of the mesh preset. Kept across a
+    /// session's end and the next join.
+    pub(super) fn preset(&self) -> &PresetReport {
+        &self.preset
+    }
+
+    /// Keeps `report`, reporting it when it differs from the one held.
+    fn take_preset(&mut self, report: PresetReport, out: &mut Vec<Out>) {
+        self.preset_due = None;
+        if self.preset != report {
+            self.preset = report.clone();
+            out.push(Out::Preset(report));
+        }
     }
 
     /// Whether a join to `address` may go at `now`.
@@ -425,7 +505,8 @@ impl Link {
     /// What is due at `now`: a join that went unanswered fails, a lease
     /// with nothing from the controller expires, a link with no key pinned
     /// or its key revoked asks to pair, and one paired with no session joins
-    /// again, as the backoff allows. `nd` makes a fresh nonce, or
+    /// again, as the backoff allows; and a controller that reported no mesh
+    /// preset within [`PRESET_WAIT`] of the join has none. `nd` makes a fresh nonce, or
     /// none when the host has no entropy to give, and then no join goes.
     pub(crate) fn tick(
         &mut self,
@@ -447,6 +528,13 @@ impl Link {
             .is_some_and(|s| now.saturating_duration_since(s.heard) >= s.lease)
         {
             self.drop_session(ProxyJoinStatus::LeaseExpired, &mut out);
+        }
+        if self.session.is_some() && self.preset_due.is_some_and(|due| now >= due) {
+            let none = PresetReport {
+                supported: Some(false),
+                ..PresetReport::default()
+            };
+            self.take_preset(none, &mut out);
         }
         if self.key.is_none() && self.pairing.is_none() {
             self.start_pairing(now);
@@ -702,6 +790,7 @@ impl Link {
             heard: now,
         });
         self.address = address;
+        self.preset_due = Some(now + PRESET_WAIT);
         out.push(Out::Status(ProxyJoinStatus::Joined { lease }));
     }
 
@@ -733,8 +822,9 @@ impl Link {
         }
     }
 
-    /// A `PROXY` frame inside `DATA`: the controller's `INFO`, `LEAVE` and
-    /// `PREVIEW_KEY` are taken, and any other is ignored.
+    /// A `PROXY` frame inside `DATA`: the controller's `INFO`, `LEAVE`,
+    /// `PREVIEW_KEY`, `PRESET_RESULT` and `PRESET` are taken, and any other
+    /// is ignored.
     fn inner_proxy(
         &mut self,
         address: Ipv4Addr,
@@ -755,6 +845,17 @@ impl Link {
             Some([sub::PREVIEW_KEY, PREVIEW_VERSION, rest @ ..]) => {
                 if let Some(answer) = PreviewAnswer::parse(rest) {
                     out.push(Out::Preview(address, answer));
+                }
+            }
+            Some([sub::PRESET_RESULT, PRESET_VERSION, asked, status, ..]) => {
+                out.push(Out::PresetResult(
+                    ProxyMeshPreset(*asked),
+                    ProxyPresetStatus(*status),
+                ));
+            }
+            Some([sub::PRESET, PRESET_VERSION, rest @ ..]) => {
+                if let Some(report) = PresetReport::parse(rest) {
+                    self.take_preset(report, out);
                 }
             }
             _ => {}

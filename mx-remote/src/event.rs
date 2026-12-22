@@ -169,6 +169,18 @@ macro_rules! events {
             #[cfg(feature = "proxy")]
             fn on_proxy_join_status(&self, status: crate::ProxyJoinStatus) {}
 
+            /// The controller of the driver proxy reported another network
+            /// preset for its mesh, or another state of an output's AES67
+            /// stream ([`Remote::proxy_mesh_preset`](crate::Remote::proxy_mesh_preset)).
+            /// `None` and no outputs when it reports none.
+            #[cfg(feature = "proxy")]
+            fn on_proxy_mesh_preset(
+                &self,
+                preset: Option<crate::ProxyMeshPreset>,
+                outputs: &[crate::ProxyAes67Output],
+            ) {
+            }
+
             /// Something frame authentication reports
             /// ([`Config::auth`](crate::Config::auth)).
             #[cfg(feature = "auth")]
