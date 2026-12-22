@@ -22,7 +22,7 @@ use crate::wire::{
     V2ipFpgaFeature,
 };
 
-use super::bay::Bay;
+use super::bay::{Bay, VOLUME_ASK_DELAY};
 
 /// A session description arriving in pages, as far as it has got.
 #[derive(Clone, Debug)]
@@ -1036,41 +1036,75 @@ impl Device {
         }
     }
 
-    /// Applies a volume to a bay, and to the rest of its Dolby group.
+    /// The bays that hold the volume of the bay on `port`: that bay, and the
+    /// rest of the Dolby group it leads.
     ///
     /// An amplifier reports one volume for a Dolby group, against its first
     /// output, because the group is driven as one. Every output in it holds
     /// that volume, so a caller reading any of them sees what the zone is set
     /// to rather than nothing at all.
-    pub(crate) fn apply_bay_volume(
+    fn volume_group(&self, port: u16) -> Vec<u16> {
+        let Some(bay) = self.bay(port) else {
+            return Vec::new();
+        };
+        let mut group = vec![port];
+        let leads_group = bay.is_output() && bay.has_dolby() && bay.bay_num() == 0;
+        if self.is_amp() && leads_group {
+            let zones = self.dolby_zones();
+            group.extend(
+                self.bays
+                    .values()
+                    .filter(|b| b.is_output() && b.has_dolby() && (1..zones).contains(&b.bay_num()))
+                    .map(|b| b.port),
+            );
+        }
+        group
+    }
+
+    /// Applies a reported volume to a bay and the group it leads.
+    pub(crate) fn report_bay_volume(
         &mut self,
         port: u16,
         volume: VolumeMuteStatus,
+        now: Instant,
         ev: &mut Vec<Event>,
     ) {
-        let Some(bay) = self.bay_mut(port) else {
-            return;
-        };
-        bay.set_volume_status(volume, ev);
-
-        let zones = self.dolby_zones();
-        let leads_group = self
-            .bay(port)
-            .is_some_and(|b| b.is_output() && b.has_dolby() && b.bay_num() == 0);
-        if zones == 0 || !self.is_amp() || !leads_group {
-            return;
-        }
-        let group: Vec<u16> = self
-            .bays
-            .values()
-            .filter(|b| b.is_output() && b.has_dolby() && (1..zones).contains(&b.bay_num()))
-            .map(|b| b.port)
-            .collect();
-        for port in group {
+        for port in self.volume_group(port) {
             if let Some(bay) = self.bay_mut(port) {
-                bay.set_volume_status(volume, ev);
+                bay.report_volume(volume, now, ev);
             }
         }
+    }
+
+    /// Applies a volume this client sent to a bay and the group it leads.
+    pub(crate) fn command_bay_volume(
+        &mut self,
+        port: u16,
+        volume: VolumeMuteStatus,
+        now: Instant,
+        ev: &mut Vec<Event>,
+    ) {
+        for port in self.volume_group(port) {
+            if let Some(bay) = self.bay_mut(port) {
+                bay.command_volume(volume, now, ev);
+            }
+        }
+    }
+
+    /// Ends the volume guards that ran out, and reports whether to ask the
+    /// device for its state: once, [`VOLUME_ASK_DELAY`] after the last volume
+    /// command to any of its bays.
+    pub(crate) fn check_volumes(&mut self, now: Instant, ev: &mut Vec<Event>) -> bool {
+        let guards = || self.bays.values().filter_map(|b| b.volume_guard.as_ref());
+        let last = guards().filter(|g| !g.asked).map(|g| g.since).max();
+        let ask = last.is_some_and(|at| now.saturating_duration_since(at) >= VOLUME_ASK_DELAY);
+        for bay in self.bays.values_mut() {
+            if let Some(guard) = bay.volume_guard.as_mut().filter(|_| ask) {
+                guard.asked = true;
+            }
+            bay.settle_volume(now, ev);
+        }
+        ask
     }
 
     pub(crate) fn set_dolby_settings(&mut self, settings: AmpDolbySettings, ev: &mut Vec<Event>) {

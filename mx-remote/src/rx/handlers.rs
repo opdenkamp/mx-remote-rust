@@ -306,7 +306,7 @@ pub(super) fn volume_set(state: &mut State, rx: &Rx<'_>, ev: &mut Vec<Event>) {
         muted_right: muted.map(|m| MuteStatus::from_wire(m).right()),
     };
     if let Some(device) = state.device_mut(target) {
-        device.apply_bay_volume(port, volume, ev);
+        device.report_bay_volume(port, volume, rx.timestamp, ev);
     }
 }
 

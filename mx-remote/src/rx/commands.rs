@@ -330,7 +330,7 @@ pub(super) fn volume_mute(state: &mut State, rx: &Rx<'_>, ev: &mut Vec<Event>) {
         muted_right: Some(mute.right()),
     };
     if let Some(device) = state.device_mut(rx.sender()) {
-        device.apply_bay_volume(u16::from(p[0]), volume, ev);
+        device.report_bay_volume(u16::from(p[0]), volume, rx.timestamp, ev);
     }
 }
 

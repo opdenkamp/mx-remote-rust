@@ -1030,6 +1030,16 @@ impl Remote {
     /// Both channels are set together: the wire carries them separately, but
     /// nothing on this surface splits them.
     ///
+    /// With no mute state given, the command carries the one the bay last
+    /// reported, per channel. "Unchanged", which an older matrix reads as
+    /// mute, is sent only while none is known.
+    ///
+    /// The bay reads the new values once the command is sent. For ten seconds
+    /// after it, a report that contradicts them is held back: some amplifiers
+    /// answer with the mute state from before the command. The device is asked
+    /// for its state a second after the last command, and what it reported
+    /// last counts when the ten seconds are over.
+    ///
     /// A bay with no volume control of its own is set through its
     /// [`linked_bay`](crate::BayInfo::linked_bay), so an output wired to an
     /// amplifier zone reaches that zone. [`volume_up`](Self::volume_up),
@@ -1042,12 +1052,6 @@ impl Remote {
         muted: Option<bool>,
     ) -> Result<(), ControlError> {
         let volume = volume.min(100);
-        let wanted = VolumeMuteStatus {
-            volume_left: Some(volume),
-            volume_right: Some(volume),
-            muted_left: muted,
-            muted_right: muted,
-        };
         self.shared.command(move |state| {
             // The mesh may put this bay's volume control on another device, and
             // the command belongs where the volume lives, not where it was
@@ -1057,6 +1061,13 @@ impl Remote {
             if !b.has_volume_control() {
                 return Err(ControlError::Unsupported("the bay has no volume control"));
             }
+            let held = b.audio_volume.unwrap_or_default();
+            let wanted = VolumeMuteStatus {
+                volume_left: Some(volume),
+                volume_right: Some(volume),
+                muted_left: muted.or(held.muted_left),
+                muted_right: muted.or(held.muted_right),
+            };
             Ok(Command::new(
                 Addressee::device(device),
                 op::AUDIO_SET_VOLUME,
@@ -1064,39 +1075,34 @@ impl Remote {
             )
             .then(move |state, ev| {
                 if let Some(device) = state.device_mut(target.device) {
-                    device.apply_bay_volume(target.port, wanted, ev);
+                    device.command_bay_volume(target.port, wanted, Instant::now(), ev);
                 }
             }))
         })
     }
 
-    /// Raises a bay's volume by one percent.
-    ///
-    /// The step carries the mute state the bay last reported rather than
-    /// "unchanged", which an older matrix reads as mute.
+    /// Raises a bay's volume by one percent, keeping its mute state as
+    /// [`Remote::set_volume`] does.
     pub fn volume_up(&self, bay: BayUid) -> Result<(), ControlError> {
-        let (volume, muted) = self.current_volume(bay)?;
-        self.set_volume(bay, volume.saturating_add(1), muted)
+        self.set_volume(bay, self.current_volume(bay)?.saturating_add(1), None)
     }
 
     /// Lowers a bay's volume by one percent, as [`Remote::volume_up`] does.
     pub fn volume_down(&self, bay: BayUid) -> Result<(), ControlError> {
-        let (volume, muted) = self.current_volume(bay)?;
-        self.set_volume(bay, volume.saturating_sub(1), muted)
+        self.set_volume(bay, self.current_volume(bay)?.saturating_sub(1), None)
     }
 
     /// Mutes or unmutes a bay, keeping the volume it is set to.
     pub fn set_muted(&self, bay: BayUid, muted: bool) -> Result<(), ControlError> {
-        self.set_volume(bay, self.current_volume(bay)?.0, Some(muted))
+        self.set_volume(bay, self.current_volume(bay)?, Some(muted))
     }
 
-    /// The volume a step or a mute is relative to, and the mute state it
-    /// keeps.
-    fn current_volume(&self, bay: BayUid) -> Result<(u8, Option<bool>), ControlError> {
+    /// The volume a step is relative to, or a mute keeps.
+    fn current_volume(&self, bay: BayUid) -> Result<u8, ControlError> {
         self.shared.read(|state| {
             let (_, b) = bay_of(state, state.volume_bay(acted_on(state, bay)?.1.uid()))?;
             b.audio_volume
-                .map(|v| (v.volume(), v.muted()))
+                .map(|v| v.volume())
                 .ok_or(ControlError::NotReported("the bay's volume"))
         })
     }

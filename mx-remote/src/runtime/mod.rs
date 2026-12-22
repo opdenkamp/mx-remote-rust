@@ -1891,6 +1891,9 @@ impl Shared {
     /// [`CONFIG_GRACE`] is asked by a discover naming it, as
     /// [`OWED_ASK_INTERVAL`] and [`OWED_ASK_LIMIT`] allow. An ask skipped
     /// because a discover to every device covers it is not counted.
+    ///
+    /// A device sent a volume command is asked the same way, whatever it owes
+    /// and whatever discover went before the command.
     pub(super) fn probe_once(&self, now: Instant) {
         let covered = lock(&self.schedule).discover_covers(now);
         let (none_known, owed, fault_changed) = self.mutate(|state, ev| {
@@ -1915,6 +1918,9 @@ impl Shared {
                 {
                     device.owed_asks += 1;
                     device.last_owed_ask = Some(now);
+                    owed.push(device.uid);
+                }
+                if device.check_volumes(now, ev) && !owed.contains(&device.uid) {
                     owed.push(device.uid);
                 }
             }

@@ -3,6 +3,8 @@
 
 //! A single input or output port on a device.
 
+use std::time::{Duration, Instant};
+
 use crate::event::Event;
 use crate::types::{
     AmpZoneSettings, ArcStatus, BayContentField, BayMirrorStatus, BaySignalDetails, ConnectStatus,
@@ -11,6 +13,28 @@ use crate::types::{
 use crate::wire::{
     BayConfig, BayFeatures, BayStatus, BayUid, DeviceUid, EdidProfile, MxrSignalType, RcType,
 };
+
+/// How long after a volume command a report that contradicts it is held back.
+///
+/// Some amplifiers answer a command with the new volume and the mute state
+/// from before it, and report the new mute state only later. Asked for its
+/// state [`VOLUME_ASK_DELAY`] after the command, such a device has answered
+/// for every output within some seven seconds.
+pub(crate) const VOLUME_REPORT_GUARD: Duration = Duration::from_secs(10);
+
+/// How long after the last volume command its device is asked for its state.
+pub(crate) const VOLUME_ASK_DELAY: Duration = Duration::from_secs(1);
+
+/// A volume command this client sent, while reports are held against it.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct VolumeGuard {
+    command: VolumeMuteStatus,
+    pub(crate) since: Instant,
+    /// The device was asked for its state after the command.
+    pub(crate) asked: bool,
+    /// What the reports since the command add up to.
+    latest: Option<VolumeMuteStatus>,
+}
 
 /// One port on a device.
 ///
@@ -54,6 +78,7 @@ pub(crate) struct Bay {
     pub(crate) filtered: Vec<DeviceUid>,
     pub(crate) arc: ArcStatus,
     pub(crate) audio_volume: Option<VolumeMuteStatus>,
+    pub(crate) volume_guard: Option<VolumeGuard>,
     pub(crate) rc_type: Option<RcType>,
     pub(crate) edid_profile: Option<EdidProfile>,
     /// The source device this OneIP bay maps to, from the bay-mapping report.
@@ -145,6 +170,7 @@ impl Bay {
             filtered: Vec::new(),
             arc: ArcStatus::Inactive,
             audio_volume: None,
+            volume_guard: None,
             rc_type: None,
             edid_profile: None,
             v2ip_uid: DeviceUid::ZERO,
@@ -414,7 +440,56 @@ impl Bay {
         });
     }
 
-    pub(crate) fn set_volume_status(&mut self, other: VolumeMuteStatus, ev: &mut Vec<Event>) {
+    /// Takes a volume this client set, and holds back the reports that
+    /// contradict it for [`VOLUME_REPORT_GUARD`].
+    pub(crate) fn command_volume(
+        &mut self,
+        command: VolumeMuteStatus,
+        now: Instant,
+        ev: &mut Vec<Event>,
+    ) {
+        if !self.has_volume_control() {
+            return;
+        }
+        self.volume_guard = Some(VolumeGuard {
+            command,
+            since: now,
+            asked: false,
+            latest: None,
+        });
+        self.set_volume_status(command, ev);
+    }
+
+    /// Takes a volume another device reported or set: at once, unless it
+    /// contradicts a command [`VOLUME_REPORT_GUARD`] still covers.
+    pub(crate) fn report_volume(
+        &mut self,
+        report: VolumeMuteStatus,
+        now: Instant,
+        ev: &mut Vec<Event>,
+    ) {
+        self.settle_volume(now, ev);
+        if let Some(guard) = self.volume_guard.as_mut() {
+            merge_volume(guard.latest.get_or_insert(report), report);
+            if contradicts(guard.command, report) {
+                return;
+            }
+        }
+        self.set_volume_status(report, ev);
+    }
+
+    /// Ends a guard that has run out, and takes what was reported during it.
+    pub(crate) fn settle_volume(&mut self, now: Instant, ev: &mut Vec<Event>) {
+        let over = |g: &VolumeGuard| now.saturating_duration_since(g.since) >= VOLUME_REPORT_GUARD;
+        if !self.volume_guard.as_ref().is_some_and(over) {
+            return;
+        }
+        if let Some(latest) = self.volume_guard.take().and_then(|g| g.latest) {
+            self.set_volume_status(latest, ev);
+        }
+    }
+
+    fn set_volume_status(&mut self, other: VolumeMuteStatus, ev: &mut Vec<Event>) {
         if !self.has_volume_control() {
             return;
         }
@@ -595,6 +670,18 @@ fn set_bool(slot: &mut Option<bool>, value: bool) -> bool {
     let changed = slot.unwrap_or(false) != value;
     *slot = Some(value);
     changed
+}
+
+/// Whether a report gives another value for a field the command set. A field
+/// that either leaves out contradicts nothing.
+fn contradicts(command: VolumeMuteStatus, report: VolumeMuteStatus) -> bool {
+    fn differ<T: PartialEq>(a: Option<T>, b: Option<T>) -> bool {
+        matches!((a, b), (Some(a), Some(b)) if a != b)
+    }
+    differ(command.volume_left, report.volume_left)
+        || differ(command.volume_right, report.volume_right)
+        || differ(command.muted_left, report.muted_left)
+        || differ(command.muted_right, report.muted_right)
 }
 
 /// Merges a volume report into the state, reporting whether anything changed.

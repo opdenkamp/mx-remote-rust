@@ -2526,6 +2526,284 @@ fn a_volume_against_a_later_zone_is_not_spread_over_the_group() {
     );
 }
 
+/// A connected client, and an amplifier zone reporting volume 30, muted.
+fn muted_zone() -> (Fixture, BayUid) {
+    let f = Fixture::new();
+    let amp = uid_n(0x40);
+    f.amplifier(amp, PROTOCOL_VERSION, "AMP00001");
+    f.feed(amp, op::AUDIO_VOLUME_MUTE, &[1, 30, 30, 3]);
+    f.connect();
+    f.tap.clear();
+    (f, BayUid::new(amp, 1))
+}
+
+/// The volume and the mute state a bay reads.
+fn volume_of(f: &Fixture, bay: BayUid) -> (u8, Option<bool>) {
+    let volume = f.remote.bay(bay).and_then(|b| b.volume);
+    volume.map_or((0, None), |v| (v.volume(), v.muted()))
+}
+
+/// Runs the once-a-second pass as it would run `ms` from now.
+fn pass_in(f: &Fixture, ms: u64) {
+    let now = Instant::now() + Duration::from_millis(ms);
+    f.remote.shared.probe_once(now);
+}
+
+/// Makes every volume command to `device` this much older.
+fn age_volume_commands(f: &Fixture, device: DeviceUid, age: Duration) {
+    f.remote.shared.mutate(|state, _| {
+        let device = state.device_mut(device).expect("the amplifier");
+        for guard in device
+            .bays
+            .values_mut()
+            .filter_map(|b| b.volume_guard.as_mut())
+        {
+            guard.since = guard.since.checked_sub(age).expect("a clock this old");
+        }
+    });
+}
+
+/// How many discovers name `device`.
+fn asks(f: &Fixture, device: DeviceUid) -> usize {
+    let named = |frame: &Vec<u8>| {
+        frame[HEADER_LEN..] == device.as_bytes()[..]
+            && crate::wire::Frame::parse(frame).is_ok_and(|f| f.opcode() == op::SYS_DISCOVER)
+    };
+    f.tap.frames().iter().filter(|frame| named(frame)).count()
+}
+
+/// An amplifier that answers a command with the mute state from before it
+/// does not undo the command, and is believed once the guard is over.
+#[test]
+fn a_report_against_a_volume_command_is_held_back() {
+    let (f, zone) = muted_zone();
+    f.remote.set_volume(zone, 40, Some(false)).expect("sent");
+    assert_eq!(volume_of(&f, zone), (40, Some(false)));
+
+    f.feed(zone.device, op::AUDIO_VOLUME_MUTE, &[1, 40, 40, 3]);
+    pass_in(&f, 9_500);
+    assert_eq!(volume_of(&f, zone), (40, Some(false)), "taken too early");
+    pass_in(&f, 10_100);
+    assert_eq!(volume_of(&f, zone), (40, Some(true)), "never taken");
+}
+
+/// Any field a report contradicts holds it back.
+#[test]
+fn every_field_of_a_report_is_held_against_the_command() {
+    for report in [[41, 40, 0], [40, 41, 0], [40, 40, 1], [40, 40, 2]] {
+        let (f, zone) = muted_zone();
+        f.remote.set_volume(zone, 40, Some(false)).expect("sent");
+        let [left, right, mute] = report;
+        f.feed(zone.device, op::AUDIO_VOLUME_MUTE, &[1, left, right, mute]);
+        let held = f.remote.bay(zone).and_then(|b| b.volume).expect("a volume");
+        assert_eq!(
+            (
+                held.volume_left,
+                held.volume_right,
+                held.muted_left,
+                held.muted_right
+            ),
+            (Some(40), Some(40), Some(false), Some(false)),
+            "{report:?}"
+        );
+    }
+}
+
+/// The last report counts, so one that agrees replaces a stale one before it.
+#[test]
+fn a_later_report_replaces_one_held_back() {
+    let (f, zone) = muted_zone();
+    f.remote.set_volume(zone, 40, Some(false)).expect("sent");
+    f.feed(zone.device, op::AUDIO_VOLUME_MUTE, &[1, 40, 40, 3]);
+    f.feed(zone.device, op::AUDIO_VOLUME_MUTE, &[1, 40, 40, 0]);
+    pass_in(&f, 10_100);
+    assert_eq!(volume_of(&f, zone), (40, Some(false)));
+}
+
+/// Another client's command leaves out what it does not set, and what was
+/// held back before it for that field still counts.
+#[test]
+fn a_held_report_keeps_what_a_later_one_leaves_out() {
+    let (f, zone) = muted_zone();
+    f.remote.set_volume(zone, 40, Some(false)).expect("sent");
+    f.feed(zone.device, op::AUDIO_VOLUME_MUTE, &[1, 40, 40, 3]);
+    let mut p = zone.device.as_bytes().to_vec();
+    p.extend([1, 0, 50, 50, VOLUME_UNCHANGED, 0, 0, 0]);
+    f.feed(uid_n(0x40), op::AUDIO_SET_VOLUME, &p);
+    assert_eq!(volume_of(&f, zone), (40, Some(false)));
+    pass_in(&f, 10_100);
+    assert_eq!(volume_of(&f, zone), (50, Some(true)));
+}
+
+/// A new command starts the guard again and drops what was held back.
+#[test]
+fn a_new_volume_command_restarts_the_guard() {
+    let (f, zone) = muted_zone();
+    f.remote.set_volume(zone, 40, Some(false)).expect("sent");
+    f.feed(zone.device, op::AUDIO_VOLUME_MUTE, &[1, 40, 40, 3]);
+    age_volume_commands(&f, zone.device, Duration::from_secs(9));
+    f.remote.set_volume(zone, 41, Some(false)).expect("sent");
+    pass_in(&f, 2_000);
+    f.feed(zone.device, op::AUDIO_VOLUME_MUTE, &[1, 40, 40, 0]);
+    assert_eq!(volume_of(&f, zone), (41, Some(false)), "not guarded again");
+
+    let (f, zone) = muted_zone();
+    f.remote.set_volume(zone, 40, Some(false)).expect("sent");
+    f.feed(zone.device, op::AUDIO_VOLUME_MUTE, &[1, 40, 40, 3]);
+    f.remote.set_volume(zone, 41, Some(false)).expect("sent");
+    pass_in(&f, 10_100);
+    assert_eq!(
+        volume_of(&f, zone),
+        (41, Some(false)),
+        "an old report taken"
+    );
+}
+
+/// The guard ends by the clock, whether or not a pass has run since.
+#[test]
+fn a_report_after_the_guard_is_taken_at_once() {
+    let (f, zone) = muted_zone();
+    f.remote.set_volume(zone, 40, Some(false)).expect("sent");
+    age_volume_commands(&f, zone.device, Duration::from_secs(10));
+    f.feed(zone.device, op::AUDIO_VOLUME_MUTE, &[1, 40, 40, 3]);
+    assert_eq!(volume_of(&f, zone), (40, Some(true)));
+}
+
+/// A mute state neither the command nor the bay knew contradicts nothing,
+/// and neither does a volume the report leaves out.
+#[test]
+fn a_report_of_what_the_command_left_open_is_taken_at_once() {
+    let f = Fixture::new();
+    let zone = BayUid::new(uid_n(0x40), 1);
+    f.amplifier(zone.device, PROTOCOL_VERSION, "AMP00001");
+    f.connect();
+    f.remote.set_volume(zone, 40, None).expect("sent");
+    f.feed(zone.device, op::AUDIO_VOLUME_MUTE, &[1, 40, 40, 3]);
+    assert_eq!(volume_of(&f, zone), (40, Some(true)));
+    f.feed(zone.device, op::AUDIO_VOLUME_MUTE, &[1, 0xFF, 0xFF, 0]);
+    assert_eq!(volume_of(&f, zone), (40, Some(false)));
+}
+
+/// A command that was not sent changes nothing and holds nothing back.
+#[test]
+fn an_unsent_volume_command_guards_nothing() {
+    let (f, _, zone) = linked_to_amplifier();
+    f.feed(zone.device, op::AUDIO_VOLUME_MUTE, &[1, 30, 30, 3]);
+    assert!(f.remote.set_volume(zone, 40, Some(false)).is_err());
+    assert_eq!(volume_of(&f, zone), (30, Some(true)));
+    f.feed(zone.device, op::AUDIO_VOLUME_MUTE, &[1, 31, 31, 3]);
+    assert_eq!(volume_of(&f, zone), (31, Some(true)));
+}
+
+/// The other zones of a Dolby group are guarded with the one that leads it.
+#[test]
+fn a_volume_command_guards_its_whole_dolby_group() {
+    let (f, amp) = dolby_amplifier(2);
+    f.connect();
+    let zones = [9, 10, 11, 12].map(|port| BayUid::new(amp, port));
+    f.remote
+        .set_volume(zones[0], 40, Some(false))
+        .expect("sent");
+    f.feed(amp, op::AUDIO_VOLUME_MUTE, &[9, 40, 40, 3]);
+    assert_eq!(zones.map(|z| volume_of(&f, z)), [(40, Some(false)); 4]);
+    // One zone's own report leaves the others as they are.
+    f.feed(amp, op::AUDIO_VOLUME_MUTE, &[11, 20, 20, 0]);
+    pass_in(&f, 10_100);
+    let read = zones.map(|z| volume_of(&f, z));
+    let group = (40, Some(true));
+    assert_eq!(read, [group, group, (20, Some(false)), group]);
+}
+
+/// The device is asked for its state once, a second after the last command to
+/// any of its bays.
+#[test]
+fn a_device_is_asked_once_after_its_volume_commands() {
+    let (f, amp) = dolby_amplifier(0);
+    f.connect();
+    f.tap.clear();
+    f.remote
+        .set_volume(BayUid::new(amp, 9), 40, None)
+        .expect("sent");
+    age_volume_commands(&f, amp, Duration::from_millis(900));
+    f.remote
+        .set_volume(BayUid::new(amp, 10), 40, None)
+        .expect("sent");
+    pass_in(&f, 500);
+    assert_eq!(asks(&f, amp), 0, "asked before the commands were over");
+    pass_in(&f, 1_100);
+    pass_in(&f, 2_100);
+    assert_eq!(asks(&f, amp), 1);
+
+    f.remote
+        .set_volume(BayUid::new(amp, 9), 41, None)
+        .expect("sent");
+    pass_in(&f, 1_100);
+    assert_eq!(asks(&f, amp), 2, "a new command was not asked after");
+}
+
+/// A unit due to be asked for what it still owes and after a volume command
+/// gets one discover for both.
+#[test]
+fn a_volume_ask_is_not_sent_beside_one_for_what_is_owed() {
+    let f = Fixture::new();
+    let uid = uid_n(214);
+    f.feed(
+        uid,
+        op::SYS_HELLO,
+        &hello_payload(
+            PROTOCOL_VERSION,
+            "OneIP",
+            "ONE00001",
+            "4.8.0",
+            DeviceFeature::V2IP_SINK,
+        ),
+    );
+    let zone = bay_config_rec(
+        1,
+        1,
+        0,
+        "Output 1",
+        "Hall",
+        BayStatus::NONE,
+        BayFeatures::AUDIO_AMP_OUT,
+    );
+    f.feed(uid, op::SYS_BAY_CONFIG, &zone);
+    f.connect();
+    f.tap.clear();
+    pass_in(&f, 16_000);
+    assert_eq!(asks(&f, uid), 1, "the unit owes nothing");
+
+    f.remote.shared.mutate(|state, _| {
+        let device = state.device_mut(uid).expect("the unit");
+        (device.owed_asks, device.last_owed_ask) = (0, None);
+    });
+    f.remote
+        .set_volume(BayUid::new(uid, 1), 40, None)
+        .expect("sent");
+    f.tap.clear();
+    pass_in(&f, 16_000);
+    assert_eq!(asks(&f, uid), 1);
+}
+
+/// A volume set alone carries the mute state the bay last reported, for each
+/// channel, as an older matrix reads "unchanged" as mute.
+#[test]
+fn a_volume_set_alone_carries_the_reported_mute() {
+    for mute in [0, 1, 2, 3] {
+        let (f, zone) = muted_zone();
+        f.feed(zone.device, op::AUDIO_VOLUME_MUTE, &[1, 30, 30, mute]);
+        let sent = |call: Result<(), ControlError>| {
+            call.expect("sent");
+            let frame = f.tap.frames().pop().expect("a frame");
+            frame[HEADER_LEN + 18..HEADER_LEN + 21].to_vec()
+        };
+        assert_eq!(sent(f.remote.set_volume(zone, 40, None)), [40, 40, mute]);
+        assert_eq!(sent(f.remote.volume_up(zone)), [41, 41, mute]);
+        assert_eq!(sent(f.remote.volume_down(zone)), [40, 40, mute]);
+        assert_eq!(sent(f.remote.set_muted(zone, true)), [40, 40, 3]);
+    }
+}
+
 /// A window index the multiviewer is not showing never reaches the wire.
 ///
 /// Firmware accepts an index one past the last window and then indexes its

@@ -6778,7 +6778,11 @@ mxr_result_t mxr_power_off(const mxr_remote_t *remote, mxr_bay_uid_t bay);
 
 /**
  * Sets a bay's volume percentage, and its mute state when `muted` is not
- * `MXR_UNKNOWN`.
+ * `MXR_UNKNOWN`. With `MXR_UNKNOWN` the bay keeps the mute state it last
+ * reported.
+ *
+ * For ten seconds after the command, a report that contradicts it is held
+ * back: some amplifiers answer with the mute state from before it.
  *
  * A bay with no volume control of its own is set through its `linked_bay`,
  * so an output wired to an amplifier zone reaches that zone.
