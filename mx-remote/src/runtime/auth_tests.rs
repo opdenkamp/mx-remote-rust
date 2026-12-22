@@ -84,12 +84,24 @@ impl Unit {
     /// A client keeping its record in `store`: a restart, given the store of
     /// one before it.
     fn with_store(n: u8, store: Arc<MemStore>) -> Self {
+        Self::with_config(
+            n,
+            Config {
+                auth: Some(store),
+                ..Config::default()
+            },
+        )
+    }
+
+    /// A client of `config`, authenticating frames.
+    fn with_config(n: u8, config: Config) -> Self {
         let events = Arc::new(Events::default());
+        let store = || Arc::new(MemStore::default()) as Arc<dyn AuthStore>;
         let remote = Remote::new(
             Config {
                 uid: Some(uid_n(n)),
-                auth: Some(store),
-                ..Config::default()
+                auth: Some(config.auth.clone().unwrap_or_else(store)),
+                ..config
             },
             Arc::clone(&events) as Arc<dyn EventHandler>,
         )
@@ -1358,6 +1370,85 @@ fn an_unregistered_member_releases_its_keys() {
         "a plain JOIN"
     );
     assert_eq!(join[0].len(), HEADER_LEN + 52);
+}
+
+/// Gives `member` the mesh key of `ctrl`, with signing on, by its claim code.
+fn pair_in_signing(ctrl: &Unit, member: &Unit) {
+    let mesh_key = [0xC0; 32];
+    let own = ctrl.remote.auth_public_key().expect("auth");
+    ctrl.remote
+        .auth_set_key_controller(&KeyControllerState::new(
+            (1, mesh_key),
+            AuthMode::Signing,
+            vec![(ctrl.uid(), own)],
+        ))
+        .expect("auth");
+    ctrl.events.take();
+    let code = member.remote.auth_claim_code().expect("auth");
+    let (flags, public) = pubkey(ctrl, member);
+    let pairing = flags.pairing(code);
+    assert!(keyed(ctrl, member, &public, &mesh_key, pairing));
+}
+
+/// A client that is a OneIP unit takes only a signed operation once it holds
+/// mesh keys, and leaves by itself on one, its last words still signed.
+#[test]
+fn a_keyed_unit_moves_only_on_a_signed_operation() {
+    let ctrl = Unit::new(10);
+    let member = Unit::with_config(
+        20,
+        Config {
+            serial: Some("APP0123456789".to_owned()),
+            mesh_device: true,
+            v2ip_unit: Some(V2ipUnit::new(None, Some(V2ipUnitOutput::new("Player")))),
+            ..Config::default()
+        },
+    );
+    ctrl.knows(&member);
+    member.knows(&ctrl);
+    let stranger = uid_n(77);
+    member.knows_uid(stranger, 0);
+    let plain = |operation: &crate::MeshOperation, from| {
+        let p = crate::wire::build_mesh_operation(operation);
+        let d = crate::testing::datagram(from, op::MESH_OPERATION, 0x1D, &p);
+        member.remote.shared.process_datagram(&d, FROM);
+    };
+
+    // Without keys it joins whoever takes it in.
+    plain(
+        &crate::MeshOperation::register(member.uid(), ctrl.uid()),
+        ctrl.uid(),
+    );
+    assert_eq!(member.remote.mesh_controller(), ctrl.uid());
+    pair_in_signing(&ctrl, &member);
+
+    plain(
+        &crate::MeshOperation::register(member.uid(), stranger),
+        stranger,
+    );
+    let unregister = crate::MeshOperation::unregister(member.uid(), ctrl.uid());
+    plain(&unregister, ctrl.uid());
+    assert_eq!(member.remote.mesh_controller(), ctrl.uid(), "unsigned");
+
+    for _ in 0..3 {
+        member.tap.clear();
+        let _ = ctrl.remote.send_mesh_operation(unregister);
+        member.hear(&ctrl);
+        if member.remote.mesh_controller().is_zero() {
+            break;
+        }
+        ctrl.hear(&member);
+    }
+    assert!(member.remote.mesh_controller().is_zero(), "signed");
+    let said: Vec<bool> = member
+        .tap
+        .frames()
+        .iter()
+        .filter(|f| f[20..22] == op::MESH_OPERATION.0.to_le_bytes())
+        .map(|f| f[3] & 0x80 != 0)
+        .collect();
+    assert_eq!(said[..2], [true, true], "its mesh drops the unsigned");
+    assert_eq!(member.remote.auth_status().expect("status").epoch, 0);
 }
 
 /// The new controller asks the old one; the installer approves there; the

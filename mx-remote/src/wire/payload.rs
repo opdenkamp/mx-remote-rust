@@ -12,17 +12,19 @@ use std::net::Ipv4Addr;
 use crate::types::{
     AmpZoneSettings, MeshOperation, RcSettings, ThirdPartyVendor, UnitNetConfig, UnitStatus,
     V2ipAudioFormat, V2ipDeviceSettings, V2ipDownmix, V2ipPrivacy, V2ipPtpMessages,
-    V2ipStreamSources, V2ipTestcard, V2ipTilingConfig, V2ipVlan, VideoWallOp, VideoWallWindow,
-    VolumeMuteStatus, RC_STATUS_NAME_MAX, UNIT_MAX_TEMPERATURES, VIDEO_WALL_CLEARED,
+    V2ipStreamSources, V2ipTestcard, V2ipTilingConfig, V2ipUnitRoute, V2ipUnitSignal, V2ipVlan,
+    VideoWallOp, VideoWallWindow, VolumeMuteStatus, RC_STATUS_NAME_MAX, UNIT_MAX_TEMPERATURES,
+    VIDEO_WALL_CLEARED,
 };
 
+use super::bayconfig::BAY_CONFIG_SIZE;
 use super::constants::{
     TIME_ZONE_NAME_LEN, TIME_ZONE_RULE_LEN, V2IP_DSCP_SET, V2IP_LOCALE_MAX,
     V2IP_SETTING_EXT_DOWNMIX, V2IP_SETTING_EXT_LOCALE,
 };
 use super::enums::{
-    EdidProfile, MxrSignalType, RcAction, RcKey, UnitCommandFlag, UnitCommandKind,
-    V2ipDeviceSetting,
+    BayFeatures, BayStatus, EdidProfile, MxrSignalType, RcAction, RcKey, UnitCommandFlag,
+    UnitCommandKind, V2ipDeviceSetting,
 };
 use super::opcode::audio_sub;
 use super::text::to_latin1;
@@ -544,6 +546,233 @@ pub(crate) fn build_v2ip_source_frames(sources: &[V2ipStreamSources]) -> Vec<Vec
         })
         .collect()
 }
+
+/// A bay of the OneIP unit this client is, with the name users see.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum OwnBay<'a> {
+    Input {
+        name: &'a str,
+        signal: Option<&'a V2ipUnitSignal>,
+    },
+    Output {
+        name: &'a str,
+        /// The ports of its video and audio source, if it has them.
+        route: [Option<u8>; 2],
+    },
+}
+
+/// A port no bay has, in a field of one byte and of two.
+const NO_PORT_8: u8 = 0xFF;
+const NO_PORT: u16 = 0xFFFF;
+/// The port of the video source of an output that plays nothing.
+const UNROUTED: u16 = 0xFFFE;
+
+/// The port of a OneIP unit's own output, whatever the size of its mesh. Its
+/// own input is port 0, and those of other units follow that.
+const V2IP_OUTPUT_PORT: u8 = 127;
+
+impl OwnBay<'_> {
+    fn port(&self) -> u8 {
+        match self {
+            Self::Input { .. } => 0,
+            Self::Output { .. } => V2IP_OUTPUT_PORT,
+        }
+    }
+
+    fn signal(&self) -> Option<&V2ipUnitSignal> {
+        match self {
+            Self::Input { signal, .. } => *signal,
+            Self::Output { .. } => None,
+        }
+    }
+
+    fn features(&self) -> BayFeatures {
+        match self {
+            Self::Input { .. } => BayFeatures::HDMI_IN | BayFeatures::V2IP_SOURCE_LOCAL,
+            Self::Output { .. } => BayFeatures::HDMI_OUT | BayFeatures::V2IP_SINK_LOCAL,
+        }
+    }
+
+    fn status(&self) -> BayStatus {
+        self.signal()
+            .map_or(BayStatus::default(), |_| BayStatus::SIGNAL_DETECTED)
+    }
+
+    /// Appends the signal as text, 14 bytes, and as a type.
+    fn append_signal(&self, p: &mut Vec<u8>) {
+        let (text, kind) = match self.signal() {
+            Some(s) => (
+                format!("{}x{}", s.video.width, s.video.height),
+                MxrSignalType::of_signal(s),
+            ),
+            None => ("no signal".to_owned(), MxrSignalType::NONE),
+        };
+        append_fixed_str(p, &text, 13);
+        p.push(0);
+        p.extend_from_slice(&kind.to_wire().to_le_bytes());
+    }
+}
+
+/// Builds the `SYS_BAY_CONFIG` (0x02) payload describing this client's own
+/// bays, one record of [`BAY_CONFIG_SIZE`] bytes each.
+///
+/// Port, mode and bay number lead a record. An output then has the ports of
+/// its video and audio source, 0xFF for none, where an input has its EDID
+/// profile and remote control target. The bay's fixed name follows at 5, the
+/// name users see at 21, the signal as text at 37 and as a type at 51, the
+/// status at 53 and the features at 57.
+pub(crate) fn build_own_bay_config(bays: &[OwnBay<'_>]) -> Vec<u8> {
+    let mut p = Vec::with_capacity(bays.len() * BAY_CONFIG_SIZE);
+    for bay in bays {
+        let (mode, sources, fixed, name) = match bay {
+            OwnBay::Input { name, .. } => (0, [0, 0], "Input 1", name),
+            OwnBay::Output { name, route } => {
+                (1, route.map(|p| p.unwrap_or(NO_PORT_8)), "Output 1", name)
+            }
+        };
+        p.extend_from_slice(&[bay.port(), mode, 0]);
+        p.extend_from_slice(&sources);
+        append_fixed_str(&mut p, fixed, 16);
+        append_fixed_str(&mut p, name, 15);
+        p.push(0);
+        bay.append_signal(&mut p);
+        p.extend_from_slice(&bay.status().bits().to_le_bytes());
+        p.extend_from_slice(&bay.features().bits().to_le_bytes());
+    }
+    p
+}
+
+/// Builds the `BAY_STATUS` (0x39) payload of this client's own bays, 32 bytes
+/// each: the port, the signal at 2 as in a bay configuration, the status at
+/// 20 and the features at 24.
+pub(crate) fn build_own_bay_status(bays: &[OwnBay<'_>]) -> Vec<u8> {
+    let mut p = Vec::with_capacity(bays.len() * 32);
+    for bay in bays {
+        p.extend_from_slice(&u16::from(bay.port()).to_le_bytes());
+        bay.append_signal(&mut p);
+        p.extend_from_slice(&[0; 2]);
+        p.extend_from_slice(&bay.status().bits().to_le_bytes());
+        p.extend_from_slice(&bay.features().bits().to_le_bytes());
+        p.extend_from_slice(&[0; 4]);
+    }
+    p
+}
+
+/// Builds the `BAY_SIGNAL_STATUS` (0x31) payload of one of this client's own
+/// bays: 112 bytes, packed.
+///
+/// What is present and the flags of the stream are at 2 and 3, the sound at
+/// 34, the picture at 40, its active size at 58 and 68, and the bay's port,
+/// status and scaled format at 100, 102 and 106. What this client does not
+/// know stays zero.
+pub(crate) fn build_own_signal(bay: &OwnBay<'_>) -> Vec<u8> {
+    let mut p = vec![0; 112];
+    if let Some(s) = bay.signal() {
+        // Detected, valid, with a colour depth and video details.
+        p[2] = 1 | 1 << 1 | 1 << 2 | 1 << 6;
+        p[3] = u8::from(s.video.interlaced) << 1
+            | u8::from(s.non_integer) << 3
+            | u8::from(s.video.hdr) << 4;
+        p[4] = s.video.bpp;
+        if let Some(audio) = s.audio {
+            p[2] |= 1 << 5;
+            // LPCM.
+            p[34] = 1;
+            p[35] = audio.channels;
+            p[36..40].copy_from_slice(&audio.sample_rate.to_le_bytes());
+        }
+        p[40..43].copy_from_slice(&[s.video.svd, s.video.colour, s.video.bpp]);
+        p[48..50].copy_from_slice(&s.frame_rate.to_le_bytes());
+        p[58..60].copy_from_slice(&s.video.width.to_le_bytes());
+        p[68..70].copy_from_slice(&s.video.height.to_le_bytes());
+    }
+    p[100..102].copy_from_slice(&u16::from(bay.port()).to_le_bytes());
+    p[102..106].copy_from_slice(&bay.status().bits().to_le_bytes());
+    if matches!(bay, OwnBay::Output { .. }) {
+        p[106..108].copy_from_slice(&MxrSignalType::UNSCALED.to_wire().to_le_bytes());
+    }
+    p
+}
+
+/// The most units one mapping frame names: what a signed frame carries.
+const MAPPINGS_PER_FRAME: usize = 88;
+
+/// Builds the `V2IP_BAY_MAPPINGS` (0x44) frames naming the unit behind each
+/// input this client numbers from port 1, none without any.
+pub(crate) fn build_own_input_mappings(units: &[DeviceUid]) -> Vec<Vec<u8>> {
+    let page = |(i, page): (usize, &[DeviceUid])| {
+        let first = (1 + i * MAPPINGS_PER_FRAME) as u16;
+        let mut p = Vec::with_capacity(8 + 16 * page.len());
+        // The count, above the bit that says these are inputs.
+        p.extend_from_slice(&((page.len() as u16) << 1 | 1).to_le_bytes());
+        p.extend_from_slice(&first.to_le_bytes());
+        p.extend_from_slice(&[0; 4]);
+        for unit in page {
+            p.extend_from_slice(unit.as_bytes());
+        }
+        p
+    };
+    units
+        .chunks(MAPPINGS_PER_FRAME)
+        .enumerate()
+        .map(page)
+        .collect()
+}
+
+/// Builds the `MX_ROUTE` (0x08) payload reporting the route of this client's
+/// own output: 10 bytes, the output's port, the selected and played video
+/// source at 2 and 4, whether it is scrambled at 6, the audio source at 7 and
+/// at 9 whether this client chose the route itself.
+pub(crate) fn build_own_route([video, audio]: [Option<u8>; 2], own: bool) -> Vec<u8> {
+    let video = video.map_or(UNROUTED, u16::from).to_le_bytes();
+    let mut p = u16::from(V2IP_OUTPUT_PORT).to_le_bytes().to_vec();
+    p.extend_from_slice(&video);
+    p.extend_from_slice(&video);
+    p.push(0);
+    p.extend_from_slice(&audio.map_or(NO_PORT, u16::from).to_le_bytes());
+    p.push(u8::from(own));
+    p
+}
+
+/// Builds the `V2IP_DEVICE_CFG` (0x3C) payload in which this client reports
+/// its own configuration: the groups its input sends to and, at 88, those its
+/// output plays, with the audio's format at 112.
+///
+/// The whole 256 bytes a unit sends. The rate is out of range and no
+/// validity bit is set, so nothing else is taken as reported.
+pub(crate) fn build_own_v2ip_config(
+    own: &V2ipStreamSources,
+    played: Option<&V2ipUnitRoute>,
+) -> Vec<u8> {
+    let append = |p: &mut Vec<u8>, streams: &V2ipStreamSources| {
+        for stream in [streams.video, streams.audio, streams.anc] {
+            append_stream_addr(
+                p,
+                StreamAddr {
+                    ip: stream.ip,
+                    port: stream.port,
+                },
+            );
+        }
+    };
+    let mut p = Vec::with_capacity(V2IP_OWN_CONFIG_LEN);
+    p.extend_from_slice(own.uid.as_bytes());
+    append(&mut p, own);
+    p.push(V2IP_RATE_UNSET);
+    p.resize(88, 0);
+    if let Some(route) = played {
+        append(&mut p, &route.streams);
+        if let Some(format) = route.audio_format {
+            p.extend_from_slice(&format.sample_rate.to_le_bytes());
+            p.push(format.channels);
+        }
+    }
+    p.resize(V2IP_OWN_CONFIG_LEN, 0);
+    p
+}
+
+/// The length of a unit's report of its own configuration.
+const V2IP_OWN_CONFIG_LEN: usize = 256;
 
 /// Builds the `BAY_EDID_PROFILE` (0x34) payload.
 pub(crate) fn build_edid_profile(target: DeviceUid, profile: EdidProfile) -> Vec<u8> {

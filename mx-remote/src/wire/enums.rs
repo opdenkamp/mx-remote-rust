@@ -1523,6 +1523,21 @@ impl MxrSignalType {
         Self((svd as u16) | (((colour & 0xF) as u16) << 8) | (((bpp_index & 0x7) as u16) << 13))
     }
 
+    /// What an output that does not scale reports as its scaled format.
+    pub(crate) const UNSCALED: Self = Self(SIG_BPP_UNSET << 13);
+
+    /// The word for the signal on an input. A depth no index names is left
+    /// out, as an unknown one is.
+    pub(crate) fn of_signal(signal: &crate::types::V2ipUnitSignal) -> Self {
+        let video = &signal.video;
+        let bpp = match video.bpp {
+            16 => 4,
+            depth => Self::bpp_index_for_depth(depth).unwrap_or(0),
+        };
+        let word = Self::from_parts(video.svd, video.colour, bpp).0;
+        Self(word | u16::from(signal.non_integer) << 12)
+    }
+
     /// The bpp index that stands for a bit depth, `None` for a depth no index
     /// names.
     ///

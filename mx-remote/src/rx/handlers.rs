@@ -418,7 +418,7 @@ pub(super) fn v2ip_source_switch(state: &mut State, rx: &Rx<'_>, ev: &mut Vec<Ev
 /// and only at 40 bytes or more.
 /// The shortest manual source switch a unit takes: the sink and three
 /// streams of an address and a four-byte port each.
-const MANUAL_SWITCH_SIZE: usize = 40;
+pub(super) const MANUAL_SWITCH_SIZE: usize = 40;
 
 pub(super) fn v2ip_manual_source_switch(state: &mut State, rx: &Rx<'_>, ev: &mut Vec<Event>) {
     let target = rx.uid_or_zero(0);
@@ -576,7 +576,7 @@ fn scaling_flag_mask(state: &State, rx: &Rx<'_>) -> u8 {
 /// Every field ahead of the window sits at the same offset in both forms, so a
 /// sender of this one is decoded in full rather than refused: it is a complete
 /// configuration, just an older one.
-const V2IP_CONFIG_SIZE_BASE: usize = 64;
+pub(super) const V2IP_CONFIG_SIZE_BASE: usize = 64;
 
 /// The configuration block with the tiling window on the end.
 const V2IP_CONFIG_SIZE: usize = 88;
@@ -1110,29 +1110,30 @@ const MESH_OPERATION_PROTOCOL: u16 = 0x1A;
 /// id in its second word. Below it units read no installer from the frame.
 const MESH_REPORT_INSTALLER_PROTOCOL: u16 = 0x1D;
 
-pub(super) fn mesh_operation(state: &mut State, rx: &Rx<'_>, ev: &mut Vec<Event>) {
-    if rx.frame.payload().len() < MESH_OPERATION_SIZE
-        || rx.frame.protocol() < MESH_OPERATION_PROTOCOL
-    {
-        return;
+/// The mesh operation a frame carries, `None` for one no unit takes.
+pub(super) fn read_mesh_operation(frame: &Frame<'_>) -> Option<MeshOperation> {
+    if frame.payload().len() < MESH_OPERATION_SIZE || frame.protocol() < MESH_OPERATION_PROTOCOL {
+        return None;
     }
-    let (Some(kind), Some(target), Some(param)) =
-        (rx.frame.u8(0), rx.frame.uid(4), rx.frame.uid(20))
-    else {
-        return;
-    };
     // A unit reads the token and flags only from a payload carrying both.
-    let (token, flags) = match (rx.frame.u32(40), rx.frame.u32(44)) {
+    let (token, flags) = match (frame.u32(40), frame.u32(44)) {
         (Some(token), Some(flags)) => (token, flags),
         _ => (0, 0),
     };
-    let mut operation = MeshOperation {
-        kind: MeshOperationKind::from_wire(kind),
-        target,
-        param,
+    Some(MeshOperation {
+        kind: MeshOperationKind::from_wire(frame.u8(0)?),
+        target: frame.uid(4)?,
+        param: frame.uid(20)?,
         token,
         flags: MeshOperationFlag::from_bits(flags),
+    })
+}
+
+pub(super) fn mesh_operation(state: &mut State, rx: &Rx<'_>, ev: &mut Vec<Event>) {
+    let Some(mut operation) = read_mesh_operation(&rx.frame) else {
+        return;
     };
+    let target = operation.target;
     let sender = rx.sender();
     match operation.kind {
         MeshOperationKind::REPORT_MEMBERSHIP => {
@@ -1459,7 +1460,7 @@ pub(super) fn stream_source(kind: StreamKind, p: &[u8], idx: usize) -> V2ipStrea
 }
 
 /// Reads an audio format block, which is absent when it reports no channels.
-fn audio_format(p: &[u8]) -> Option<crate::types::V2ipAudioFormat> {
+pub(super) fn audio_format(p: &[u8]) -> Option<crate::types::V2ipAudioFormat> {
     let channels = byte(p, 4);
     (channels != 0).then(|| crate::types::V2ipAudioFormat {
         sample_rate: u32_at(p, 0),

@@ -107,7 +107,8 @@ pub use runtime::{
 };
 pub use runtime::{
     BayInfo, BayLinkRecord, Config, ControlError, DeviceInfo, DeviceTreeEntry, Remote, V2ipPreview,
-    V2ipPreviewFrame, V2ipPreviewFrames, V2ipPreviewState, V2IP_PREVIEW_IDLE,
+    V2ipPreviewFrame, V2ipPreviewFrames, V2ipPreviewState, V2ipUnit, V2ipUnitInput, V2ipUnitOutput,
+    V2IP_PREVIEW_IDLE,
 };
 #[cfg(feature = "proxy")]
 pub use runtime::{

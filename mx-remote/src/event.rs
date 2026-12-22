@@ -181,6 +181,25 @@ macro_rules! events {
             ) {
             }
 
+            /// The mesh told the output of the OneIP unit this client is
+            /// ([`Config::v2ip_unit`](crate::Config::v2ip_unit)) to play
+            /// this, `None` for nothing. It has been reported as the unit's
+            /// route already. Called for the route it has already too, which
+            /// is how one is asked for again.
+            fn on_v2ip_unit_route(&self, route: Option<crate::V2ipUnitRoute>) {}
+
+            /// The mesh asks the input of the OneIP unit this client is to
+            /// send to other groups.
+            /// [`Remote::set_v2ip_unit`](crate::Remote::set_v2ip_unit) with
+            /// the groups it sends to from then on answers it. Not called for
+            /// the groups it reports already.
+            fn on_v2ip_unit_streams(&self, request: crate::V2ipStreamsRequest) {}
+
+            /// The mesh took in the OneIP unit this client is, moved it to
+            /// another controller or token, or let it go. To be kept for
+            /// [`Config::mesh_membership`](crate::Config::mesh_membership).
+            fn on_mesh_membership(&self, membership: crate::MeshMembership) {}
+
             /// Something frame authentication reports
             /// ([`Config::auth`](crate::Config::auth)).
             #[cfg(feature = "auth")]
@@ -307,7 +326,9 @@ events! {
         MeshControllerReportChanged => on_mesh_controller_report_changed(report: MeshControllerReport);
         /// The device sent a mesh operation other than a membership or
         /// controller report, which [`Event::MeshMasterChanged`] and
-        /// [`Event::MeshControllerReportChanged`] cover.
+        /// [`Event::MeshControllerReportChanged`] cover. A client that is a
+        /// OneIP unit ([`Config::v2ip_unit`](crate::Config::v2ip_unit)) acts
+        /// on those that concern it by itself.
         MeshOperationReceived => on_mesh_operation_received(operation: MeshOperation);
         /// A unit outside any mesh asked which units it can replace. A
         /// controller answers with its offline units, and a member whose

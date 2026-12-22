@@ -1690,9 +1690,12 @@ fn an_announced_only_hello_leaves_out_what_invites_action() {
         | DeviceFeature::STATUS_REBOOT
         | DeviceFeature::BOOTING
         | DeviceFeature::STATUS_POWER_SAVE
-        | DeviceFeature::V2IP_SINK;
+        | DeviceFeature::IR_RX;
     for left_out in [
         DeviceFeature::MANAGER,
+        DeviceFeature::V2IP_SOURCE,
+        DeviceFeature::V2IP_SINK,
+        DeviceFeature::VIDEO_ROUTING,
         DeviceFeature::MESH_MASTER,
         DeviceFeature::OSD_SYNC,
         DeviceFeature::STATUS_MCAST_FAULT,

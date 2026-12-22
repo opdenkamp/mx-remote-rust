@@ -10,9 +10,11 @@ mod control;
 mod controller;
 mod info;
 mod logo_server;
+mod membership;
 mod mesh;
 mod metadata;
 mod osd;
+mod own_unit;
 mod preview;
 mod privacy;
 #[cfg(feature = "proxy")]
@@ -26,6 +28,10 @@ mod auth_tests;
 mod control_tests;
 #[cfg(test)]
 mod controller_tests;
+#[cfg(test)]
+mod own_unit_mesh_tests;
+#[cfg(test)]
+mod own_unit_tests;
 #[cfg(test)]
 mod privacy_tests;
 #[cfg(test)]
@@ -61,6 +67,7 @@ pub use auth::{
 pub use control::ControlError;
 pub use info::{BayInfo, BayLinkRecord, DeviceInfo, DeviceTreeEntry};
 use osd::OsdSender;
+pub use own_unit::{V2ipUnit, V2ipUnitInput, V2ipUnitOutput};
 pub use preview::{
     V2ipPreview, V2ipPreviewFrame, V2ipPreviewFrames, V2ipPreviewState, V2IP_PREVIEW_IDLE,
 };
@@ -124,6 +131,10 @@ fn hello_due_on_broadcast(last: Option<Instant>, now: Instant) -> bool {
 ///   to every device with it, in whatever mesh.
 /// - [`STATUS_MCAST_FAULT`](DeviceFeature::STATUS_MCAST_FAULT): every unit
 ///   hearing it sends each frame to both endpoints.
+/// - [`V2IP_SOURCE`](DeviceFeature::V2IP_SOURCE),
+///   [`V2IP_SINK`](DeviceFeature::V2IP_SINK) and
+///   [`VIDEO_ROUTING`](DeviceFeature::VIDEO_ROUTING): a unit asks a device
+///   with them for its bays, which are not reported there.
 ///
 /// The mesh's state, which nothing there is entitled to:
 /// [`SETUP_COMPLETED`](DeviceFeature::SETUP_COMPLETED),
@@ -139,6 +150,9 @@ fn hello_due_on_broadcast(last: Option<Instant>, now: Instant) -> bool {
 /// while this one restarts.
 fn announced_only(features: DeviceFeature) -> DeviceFeature {
     let acted_on = DeviceFeature::MANAGER
+        | DeviceFeature::V2IP_SOURCE
+        | DeviceFeature::V2IP_SINK
+        | DeviceFeature::VIDEO_ROUTING
         | DeviceFeature::MESH_MASTER
         | DeviceFeature::OSD_SYNC
         | DeviceFeature::STATUS_MCAST_FAULT;
@@ -238,8 +252,9 @@ pub struct Config {
     /// ([`MANAGER`](DeviceFeature::MANAGER),
     /// [`MESH_MASTER`](DeviceFeature::MESH_MASTER),
     /// [`OSD_SYNC`](DeviceFeature::OSD_SYNC),
-    /// [`STATUS_MCAST_FAULT`](DeviceFeature::STATUS_MCAST_FAULT)) and every
-    /// one telling the mesh's state or health, keeping
+    /// [`STATUS_MCAST_FAULT`](DeviceFeature::STATUS_MCAST_FAULT), and those
+    /// of a [`Config::v2ip_unit`]) and every one telling the mesh's state or
+    /// health, keeping
     /// [`MESH_MEMBER`](DeviceFeature::MESH_MEMBER),
     /// [`STATUS_REBOOT`](DeviceFeature::STATUS_REBOOT) and
     /// [`BOOTING`](DeviceFeature::BOOTING).
@@ -299,6 +314,45 @@ pub struct Config {
     /// [`Config::serial`] is not a default one: `P9SN00000000`, or one that
     /// does not start `P9SN0000`.
     pub mesh_device: bool,
+    /// Announce this client as a OneIP unit with an input, an output or both,
+    /// for a mesh to list it as it lists any other: it reports the bays, the
+    /// groups its input sends to and its configuration at the start, every 45
+    /// to 60 s and to a discover. [`Remote::set_v2ip_unit`] changes them.
+    ///
+    /// Such a unit never takes the controller role, so
+    /// [`Remote::set_mesh_controller`] ignores this client's own uid, and it
+    /// announces mesh support only while it follows a controller.
+    ///
+    /// It joins the mesh of a controller that takes it in and leaves when told
+    /// to, by itself, reporting it each time
+    /// ([`EventHandler::on_mesh_membership`]). With mesh keys held and
+    /// signing on, it takes only signed frames for that.
+    ///
+    /// What its controller or a management application tells the output to
+    /// play it reports as its route at once
+    /// ([`EventHandler::on_v2ip_unit_route`]), and new groups for the input
+    /// it hands on ([`EventHandler::on_v2ip_unit_streams`]). Playing and
+    /// sending are the caller's.
+    ///
+    /// So is a bay's name: a rename from either arrives as
+    /// [`EventHandler::on_bay_name_change_requested`] with this client's own
+    /// uid, the port being 0 for the input and 127 for the output, and an
+    /// empty name for the default one. [`Remote::set_v2ip_unit`] with that
+    /// name reports it; until then the old one stays.
+    ///
+    /// [`Remote::new`] refuses it without [`Config::mesh_device`], beside
+    /// [`Config::dedicated_controller`], without a [`Config::serial`] of 1 to
+    /// 13 characters or with a default one (`P9SN0000` or `P9SNDEV-` and what
+    /// follows), and for a bay without a name of 1 to 15 characters of
+    /// Latin-1, a stream to an address that is no multicast group, two
+    /// streams to one group and port, or an input with only some of its
+    /// streams ([`V2ipUnitInput::video`]).
+    pub v2ip_unit: Option<V2ipUnit>,
+    /// The mesh a [`Config::v2ip_unit`] was a member of when it last ran, as
+    /// [`EventHandler::on_mesh_membership`] last gave it: a unit stays a
+    /// member through a restart. [`Remote::new`] refuses one on any other
+    /// client, and one naming this client itself.
+    pub mesh_membership: MeshMembership,
     /// Read the source hardware address of every hello, as a unit stores it,
     /// into [`DeviceInfo::mac`].
     ///
@@ -396,6 +450,8 @@ impl Default for Config {
             announce_uid: None,
             logo_port: None,
             mesh_device: false,
+            v2ip_unit: None,
+            mesh_membership: MeshMembership::default(),
             capture_hello_mac: false,
             dedicated_controller: false,
             osd_sync: false,
@@ -417,6 +473,8 @@ struct Shared {
     serial: String,
     version: String,
     mesh_device: bool,
+    /// The OneIP unit this client announces itself as.
+    own_unit: Option<own_unit::OwnUnit>,
     capture_hello_mac: bool,
     dedicated_controller: bool,
     /// The hello announces [`DeviceFeature::OSD_SYNC`] whatever is held.
@@ -443,6 +501,8 @@ struct Shared {
     osd_queued: Condvar,
     logo_port: Option<u16>,
     closing: AtomicBool,
+    /// The hello says this client is about to go.
+    leaving: AtomicBool,
     /// Whether some peer has to be reached by broadcast as well.
     broadcast_needed: AtomicBool,
     /// When a hello last went to the broadcast endpoint, `None` since the
@@ -570,6 +630,7 @@ impl Remote {
                 "the announce uid is zero",
             ));
         }
+        let own_unit = own_unit::OwnUnit::of(&config)?;
         let uid = match config.uid {
             Some(uid) => uid,
             None => load_uid(config.uid_path.clone())?,
@@ -603,6 +664,20 @@ impl Remote {
         let through_proxy = false;
         let mut state = State::new(uid);
         state.announce_uid = config.announce_uid;
+        let membership = config.mesh_membership;
+        if membership != MeshMembership::default()
+            && (own_unit.is_none()
+                || membership.controller.is_zero()
+                || membership.controller == uid)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "a mesh membership is a OneIP unit's, under another device",
+            ));
+        }
+        state.mesh_controller = membership.controller;
+        state.mesh_token = membership.token;
+        state.own_bays = own_unit.as_ref().map(own_unit::OwnUnit::bays);
         // Configured further only by frame authentication.
         #[cfg_attr(not(feature = "auth"), allow(unused_mut))]
         let mut tx = Tx::default();
@@ -622,6 +697,9 @@ impl Remote {
                     Instant::now(),
                 );
                 let shared: crate::auth::Shared = Arc::new(Mutex::new(engine));
+                if !membership.controller.is_zero() {
+                    crate::auth::lock(&shared).set_mesh_controller(membership.controller);
+                }
                 state.auth = Some(Arc::clone(&shared));
                 tx.set_auth(Some(Arc::clone(&shared)));
                 Some(shared)
@@ -639,11 +717,12 @@ impl Remote {
                 serial,
                 version,
                 mesh_device: config.mesh_device,
+                own_unit,
                 capture_hello_mac: config.capture_hello_mac,
                 dedicated_controller: config.dedicated_controller,
                 osd_sync: config.osd_sync,
                 own_controller: Mutex::default(),
-                mesh_controller: Mutex::new(DeviceUid::ZERO),
+                mesh_controller: Mutex::new(membership.controller),
                 mesh_bays_mapped: AtomicBool::new(false),
                 setup_completed: AtomicBool::new(false),
                 handler,
@@ -662,6 +741,7 @@ impl Remote {
                 osd_queued: Condvar::new(),
                 logo_port: config.logo_port,
                 closing: AtomicBool::new(false),
+                leaving: AtomicBool::new(false),
                 broadcast_needed: AtomicBool::new(false),
                 hello_on_broadcast: Mutex::new(None),
                 multicast_fault: AtomicBool::new(false),
@@ -716,8 +796,10 @@ impl Remote {
         *lock(&self.shared.hello_on_broadcast) = None;
         lock(&self.shared.own_controller).sent = None;
         self.shared.closing.store(false, Ordering::SeqCst);
+        self.shared.leaving.store(false, Ordering::SeqCst);
         self.spawn_workers(capture)?;
         self.shared.announce();
+        self.shared.describe_own_unit(Instant::now(), true);
         let _ = self.shared.discover();
         Ok(())
     }
@@ -725,6 +807,10 @@ impl Remote {
     /// Stops discovery, closes the socket and waits for the threads to finish.
     ///
     /// Calling it more than once, or before [`Remote::start`], does nothing.
+    ///
+    /// A [`Config::v2ip_unit`] says it goes, as a unit about to restart does,
+    /// so every other shows it as gone at once rather than after it has been
+    /// silent for a while.
     pub fn close(&self) {
         #[cfg(feature = "proxy")]
         if let Some(peer) = lock(&self.shared.peer).take() {
@@ -734,6 +820,11 @@ impl Remote {
         self.shared.stop_previews();
         for worker in std::mem::take(&mut *lock(&self.workers)) {
             let _ = worker.join();
+        }
+        // After the threads, so nothing follows that would show it is there.
+        if self.shared.own_unit.is_some() && lock(&self.shared.tx).conn().is_some() {
+            self.shared.leaving.store(true, Ordering::SeqCst);
+            self.shared.announce();
         }
         // A closed client answers no unit, so it holds no sync either.
         self.shared.drop_osd_sync();
@@ -805,38 +896,6 @@ impl Remote {
     /// The mesh controller this client announces it follows, zero for none.
     pub fn mesh_controller(&self) -> DeviceUid {
         *lock(&self.shared.mesh_controller)
-    }
-
-    /// Sets the mesh controller this client announces it follows: the zero
-    /// uid for none, and its own uid while it is the controller.
-    ///
-    /// The hello then announces mesh membership while there is one, and the
-    /// mesh controller role while it is this client and
-    /// [`Remote::set_mesh_bays_mapped`] says it has bays. Only the announcement
-    /// changes: membership reports, and the units that follow this client,
-    /// are the caller's to keep in step. A change is announced at once rather
-    /// than at the next scheduled hello.
-    pub fn set_mesh_controller(&self, controller: DeviceUid) {
-        let changed = {
-            let mut stored = lock(&self.shared.mesh_controller);
-            std::mem::replace(&mut *stored, controller) != controller
-        };
-        // What a write to this client is judged against.
-        lock(&self.shared.state).mesh_controller = controller;
-        #[cfg(feature = "auth")]
-        if let Some(auth) = &self.shared.auth {
-            let mut engine = crate::auth::lock(auth);
-            engine.set_mesh_controller(controller);
-            // Leaving the mesh after its controller's UNREGISTER drops the keys.
-            if controller.is_zero() {
-                engine.left_mesh(std::time::Instant::now());
-            }
-            drop(engine);
-            self.shared.deliver_auth_events();
-        }
-        if changed {
-            self.shared.announce();
-        }
     }
 
     /// Sets whether the caller has mesh bays mapped: the inputs and outputs of
@@ -1274,6 +1333,7 @@ impl Remote {
         *lock(&self.shared.hello_on_broadcast) = None;
         lock(&self.shared.own_controller).sent = None;
         self.shared.announce();
+        self.shared.describe_own_unit(Instant::now(), true);
         let _ = self.shared.discover();
         self.shared.refresh_previews();
         self.shared.move_logo_server(network.listen_address())
@@ -1447,6 +1507,8 @@ impl Shared {
             osd_requests,
             controller_requests,
             privacy_requested,
+            description_requested,
+            unit_requests,
         ) = {
             let mut state = lock(&self.state);
             let now = Instant::now();
@@ -1480,6 +1542,8 @@ impl Shared {
                 std::mem::take(&mut state.osd_requests),
                 std::mem::take(&mut state.controller_state_requests),
                 std::mem::take(&mut state.privacy_requested),
+                state.description_requested.take(),
+                std::mem::take(&mut state.unit_requests),
             )
         };
         let reports: Vec<_> = events
@@ -1496,6 +1560,10 @@ impl Shared {
         if hello_requested {
             self.announce();
         }
+        if let Some(named) = description_requested {
+            self.answer_discover(Instant::now(), named);
+        }
+        self.answer_unit_requests(unit_requests);
         for device in state_requests {
             self.request_state(device);
         }
@@ -1716,13 +1784,18 @@ impl Shared {
     /// its own controller and the caller has bays mapped.
     fn features(&self) -> DeviceFeature {
         let mut features = DeviceFeature::CONFIG_INITIALISED;
-        features |= if self.mesh_device {
-            DeviceFeature::MESH
-        } else {
-            DeviceFeature::MANAGER
+        let controller = *lock(&self.mesh_controller);
+        features |= match &self.own_unit {
+            Some(unit) if controller.is_zero() => unit.features(),
+            Some(unit) => unit.features() | DeviceFeature::MESH,
+            None if self.mesh_device => DeviceFeature::MESH,
+            None => DeviceFeature::MANAGER,
         };
         if self.osd_sync || lock(&self.osd).holds() {
             features |= DeviceFeature::OSD_SYNC;
+        }
+        if self.leaving.load(Ordering::SeqCst) {
+            features |= DeviceFeature::STATUS_REBOOT;
         }
         if self.multicast_fault.load(Ordering::SeqCst) {
             features |= DeviceFeature::STATUS_MCAST_FAULT;
@@ -1730,7 +1803,6 @@ impl Shared {
         if self.setup_completed.load(Ordering::SeqCst) {
             features |= DeviceFeature::SETUP_COMPLETED;
         }
-        let controller = *lock(&self.mesh_controller);
         if !controller.is_zero() {
             features |= DeviceFeature::MESH_MEMBER;
         }
@@ -1864,6 +1936,7 @@ impl Shared {
         for device in owed {
             let _ = self.send(&Addressee::Broadcast, op::SYS_DISCOVER, device.as_bytes());
         }
+        self.describe_own_unit(now, false);
         self.repeat_privacy(now, false);
         self.send_controller_asks();
         self.send_metadata_outbox();

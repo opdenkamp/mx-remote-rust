@@ -31,13 +31,17 @@ pub(super) const HELLO_JITTER: Duration = Duration::from_millis(2500);
 /// A draw that cannot be made falls in the middle of the range, which still
 /// announces on time and only gives up the collision avoidance.
 pub(super) fn next_hello_interval() -> Duration {
+    HELLO_BASE + jitter(HELLO_JITTER)
+}
+
+/// Draws a random part of `spread`, or half of it when a draw cannot be made.
+pub(super) fn jitter(spread: Duration) -> Duration {
     let mut bytes = [0u8; 2];
     if getrandom::getrandom(&mut bytes).is_err() {
-        return HELLO_BASE + HELLO_JITTER / 2;
+        return spread / 2;
     }
-    let fraction = u64::from(u16::from_be_bytes(bytes));
-    let jitter = HELLO_JITTER.as_nanos().saturating_mul(u128::from(fraction)) / 65536;
-    HELLO_BASE + Duration::from_nanos(jitter as u64)
+    let fraction = u128::from(u16::from_be_bytes(bytes));
+    Duration::from_nanos((spread.as_nanos().saturating_mul(fraction) / 65536) as u64)
 }
 
 /// The two timers the background thread drives.

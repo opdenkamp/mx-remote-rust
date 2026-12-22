@@ -45,10 +45,12 @@ fn from_known_device(state: &State, rx: &Rx<'_>) -> Option<DeviceUid> {
 /// before anyone knows it, and takes frames only from a peer it has heard a
 /// hello from.
 pub(super) fn discover_request(state: &mut State, rx: &Rx<'_>, ev: &mut Vec<Event>) {
-    if rx.frame.payload().len() == UID_LEN && rx.frame.uid(0) != Some(state.uid) {
+    let named = rx.frame.payload().len() == UID_LEN;
+    if named && rx.frame.uid(0) != Some(state.uid) {
         return;
     }
     state.hello_requested = true;
+    state.description_requested = Some(named);
     if let Some(device) = from_known_device(state, rx) {
         ev.push(Event::DiscoverRequest { device });
     }

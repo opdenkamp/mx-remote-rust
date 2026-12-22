@@ -16,6 +16,7 @@ mod mesh;
 mod multiviewer;
 mod network;
 mod osd;
+mod own_unit;
 mod privacy;
 mod proxy;
 mod sdp;
@@ -367,6 +368,7 @@ fn auth_frame(state: &mut State, rx: &Rx<'_>) {
 }
 
 fn dispatch(state: &mut State, rx: &Rx<'_>, ev: &mut Vec<Event>) {
+    own_unit::request(state, rx);
     match rx.frame.opcode() {
         op::SYS_HELLO => handlers::hello(state, rx, ev),
         op::SYS_DISCOVER => commands::discover_request(state, rx, ev),

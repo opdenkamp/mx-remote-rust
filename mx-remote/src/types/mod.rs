@@ -11,6 +11,7 @@ mod mesh;
 mod multiviewer;
 mod network;
 mod osd;
+mod own_unit;
 mod status;
 mod third_party;
 mod unit;
@@ -53,6 +54,7 @@ pub use osd::{
     OSD_SYNC_IMAGE_MAX, OSD_SYNC_IMAGE_WIDTH_MAX, OSD_SYNC_PERCENT_MAX, OSD_SYNC_RECORDS_MAX,
     OSD_SYNC_SLOTS, OSD_SYNC_TEXT_MAX,
 };
+pub use own_unit::{MeshMembership, V2ipStreamsRequest, V2ipUnitRoute, V2ipUnitSignal};
 pub use status::{
     ArcStatus, BayAudioDetails, BayContentField, BayMirrorStatus, BaySignalDetails,
     BayVideoDetails, ConnectStatus, DeviceStatus, FirmwareVersion, HiddenStatus, MuteStatus,

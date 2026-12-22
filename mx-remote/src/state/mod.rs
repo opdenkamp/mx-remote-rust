@@ -27,7 +27,10 @@ use std::time::Duration;
 use std::time::Instant;
 
 use crate::event::Event;
-use crate::types::{MacAddress, MeshBays, MeshConfig, OsdSyncRequest};
+use crate::types::{
+    MacAddress, MeshBays, MeshConfig, OsdSyncRequest, V2ipAudioFormat, V2ipStreamSource,
+    V2ipStreamSources, V2ipStreamsRequest,
+};
 use crate::wire::{BayFeatures, BayUid, DeviceFeature, DeviceUid, LinkFeature};
 
 pub(crate) use bay::Bay;
@@ -55,12 +58,21 @@ pub(crate) struct State {
     /// The mesh controller this client follows, zero for none: what a unit
     /// judges a write to itself against.
     pub(crate) mesh_controller: DeviceUid,
+    /// The membership token that controller gave this client, zero for none.
+    pub(crate) mesh_token: u32,
+    /// The bays of the OneIP unit this client is, if it is one.
+    pub(crate) own_bays: Option<OwnBays>,
+    /// What the mesh asked of that unit, and it has not done yet.
+    pub(crate) unit_requests: Vec<UnitRequest>,
     pub(crate) devices: HashMap<DeviceUid, Device>,
     pub(crate) links: BayLinks,
     /// How many frames from other senders have parsed, whatever they carried.
     pub(crate) frames_received: u64,
     /// A peer asked this client to announce itself, and it has not yet.
     pub(crate) hello_requested: bool,
+    /// A peer asked this client for all it reports of itself, and it has not
+    /// answered yet: `true` when it asked this client by name.
+    pub(crate) description_requested: Option<bool>,
     /// A peer asked how this client's own streams are encrypted, and it has
     /// not answered yet.
     pub(crate) privacy_requested: bool,
@@ -128,6 +140,33 @@ pub(crate) struct State {
     recent: VecDeque<(u64, Instant)>,
 }
 
+/// Which bays the OneIP unit this client is has.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct OwnBays {
+    pub(crate) input: bool,
+    pub(crate) output: bool,
+}
+
+/// Something a mesh asked of the OneIP unit this client is.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum UnitRequest {
+    /// Play what is sent to these addresses, both unspecified for nothing.
+    Switch { video: Ipv4Addr, audio: Ipv4Addr },
+    /// Play these streams, whoever sends them.
+    Play {
+        streams: V2ipStreamSources,
+        format: Option<V2ipAudioFormat>,
+    },
+    /// Change the groups the input sends to.
+    Streams(V2ipStreamsRequest),
+    /// Report the signal on every bay.
+    Signal,
+    /// The controller followed changed from `before`, or its token did.
+    Followed { before: DeviceUid },
+    /// Report the controller followed again.
+    ReportMembership,
+}
+
 /// The settings of one unit a sender is part way through sending: every
 /// frame names the same kind, unit, length and crc32, and brings the bytes
 /// that follow the ones already here.
@@ -159,10 +198,14 @@ impl State {
             uid,
             announce_uid: None,
             mesh_controller: DeviceUid::ZERO,
+            mesh_token: 0,
+            own_bays: None,
+            unit_requests: Vec::new(),
             devices: HashMap::new(),
             links: BayLinks::default(),
             frames_received: 0,
             hello_requested: false,
+            description_requested: None,
             privacy_requested: false,
             state_requests: Vec::new(),
             osd_requests: Vec::new(),
@@ -346,12 +389,35 @@ impl State {
     /// A OneIP sink names its route by group address, so this is what turns a
     /// stream subscription back into the bay producing it.
     pub(crate) fn bay_by_stream_ip(&self, ip: Ipv4Addr, audio: bool) -> Option<BayUid> {
+        self.source_at(ip, audio).map(|(bay, _)| bay)
+    }
+
+    /// The streams of the unit whose input sends to `ip`, as
+    /// [`State::bay_by_stream_ip`] finds it.
+    pub(crate) fn streams_at(&self, ip: Ipv4Addr, audio: bool) -> Option<V2ipStreamSources> {
+        self.source_at(ip, audio)
+            .map(|(bay, streams)| V2ipStreamSources {
+                uid: bay.device,
+                ..*streams
+            })
+    }
+
+    fn source_at(&self, ip: Ipv4Addr, audio: bool) -> Option<(BayUid, &V2ipStreamSources)> {
         self.devices.values().find_map(|device| {
             let input = device.first_input()?;
             let source = device.v2ip_source_for(input)?;
             let stream = if audio { source.audio } else { source.video };
-            (stream.ip == ip).then(|| self.described(input).uid())
+            (stream.ip == ip).then(|| (self.described(input).uid(), source))
         })
+    }
+
+    /// The audio return an output sends to `ip`.
+    pub(crate) fn audio_return_at(&self, ip: Ipv4Addr) -> Option<V2ipStreamSource> {
+        self.devices
+            .values()
+            .filter_map(|device| device.v2ip_details)
+            .map(|details| details.arc)
+            .find(|arc| arc.ip == ip && arc.is_valid())
     }
 
     /// The cross-device identity the link registry keys a bay by.
