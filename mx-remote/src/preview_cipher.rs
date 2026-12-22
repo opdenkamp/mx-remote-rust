@@ -53,8 +53,8 @@ fn stream_key(content_key: &[u8; 16], key_generator: &[u8; 16], key_version: u32
 /// from. [`Debug`] leaves the key out.
 ///
 /// It is derived from the mesh key, a key generator and a key version, so a
-/// source's video, audio, ancillary data and preview share it while they are
-/// reported with one generator and version. Only their IVs keep them apart.
+/// unit's streams share it wherever its report gives them the same three.
+/// Only their IVs keep such streams apart.
 #[cfg(feature = "auth")]
 #[derive(Clone, PartialEq, Eq)]
 #[non_exhaustive]
@@ -88,8 +88,11 @@ impl core::fmt::Debug for StreamKey {
 /// A OneIP unit's preview stream key, with the report it was derived from.
 ///
 /// What a controller hands a driver behind its proxy, which decrypts the
-/// preview with it and never holds the mesh's content key. The key changes
-/// when the report does. [`Debug`] leaves the key out.
+/// preview with it and never holds the mesh's content key. Where the unit
+/// reports its video and audio with the preview's key generator and version,
+/// it decrypts those too; a unit that gives the preview a generator of its
+/// own keeps them apart. The key changes when the report does. [`Debug`]
+/// leaves the key out.
 #[derive(Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct PreviewStreamKey {

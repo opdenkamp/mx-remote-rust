@@ -689,8 +689,8 @@ impl Remote {
     }
 
     /// `unit`'s preview stream key, with the report it was derived from: what
-    /// [`Remote::auth_preview_cipher`] decrypts under, for a controller to
-    /// hand a driver behind its proxy without handing out the mesh key.
+    /// [`Remote::auth_preview_cipher`] decrypts under. It may be the key
+    /// of the unit's video and audio too ([`PreviewStreamKey`]).
     /// Chosen and refused as [`Remote::auth_preview_cipher`] is.
     pub fn auth_preview_stream_key(
         &self,
