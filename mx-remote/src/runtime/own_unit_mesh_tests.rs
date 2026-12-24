@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use super::own_unit_tests::{config, input, transceiver, FROM, ME, PEER, WHOLE};
 use super::{lock, Config, ControlError, Remote, V2ipUnit, V2ipUnitInput, V2ipUnitOutput};
-use crate::testing::{datagram, hello_payload, Cfg};
+use crate::testing::{datagram, hello_payload, poisoned, Cfg};
 use crate::types::{
     BayNameChange, BayVideoDetails, MeshMembership, MeshOperation, StreamKind, V2ipAudioFormat,
     V2ipRouteTarget, V2ipStreamSource, V2ipStreamSources, V2ipStreamsRequest, V2ipUnitRoute,
@@ -21,7 +21,7 @@ use crate::types::{
 };
 use crate::wire::{
     build_mesh_operation, op, BayStatus, BayUid, Conn, DeviceFeature, DeviceUid, MeshOperationFlag,
-    Opcode, HEADER_LEN,
+    Opcode, BAY_CONFIG_SIZE, HEADER_LEN,
 };
 use crate::EventHandler;
 
@@ -40,6 +40,7 @@ struct Heard {
     streams: Mutex<Vec<V2ipStreamsRequest>>,
     memberships: Mutex<Vec<MeshMembership>>,
     renames: Mutex<Vec<(DeviceUid, u16, String)>>,
+    hides: Mutex<Vec<(u16, bool)>>,
 }
 
 impl EventHandler for Heard {
@@ -51,6 +52,9 @@ impl EventHandler for Heard {
     }
     fn on_mesh_membership(&self, membership: MeshMembership) {
         lock(&self.memberships).push(membership);
+    }
+    fn on_v2ip_unit_hide(&self, port: u16, hidden: bool) {
+        lock(&self.hides).push((port, hidden));
     }
     fn on_bay_name_change_requested(&self, _: DeviceUid, change: BayNameChange) {
         lock(&self.renames).push((change.target, change.port, change.name));
@@ -629,6 +633,79 @@ fn a_bay_is_renamed_by_management_alone() {
     assert_eq!(bays[21..37], *b"Caf\xE9 downstairs\0");
 }
 
+// ---- hiding ----
+
+fn hide(target: DeviceUid, port: u16, flag: u8) -> Vec<u8> {
+    let mut p = target.as_bytes().to_vec();
+    p.extend(port.to_le_bytes());
+    p.push(flag);
+    p.extend(poisoned(5));
+    p
+}
+
+/// A hide is asked of the caller, and reported once it sets it.
+#[test]
+fn a_bay_is_hidden_by_management_alone() {
+    let rig = member();
+    let asked = |from, p: &[u8]| {
+        rig.hears(from, op::BAY_HIDE, p);
+        drain(&rig.heard.hides)
+    };
+    assert_eq!(asked(CTRL, &hide(ME, 127, 1)), [(127, true)]);
+    assert_eq!(asked(CTRL, &hide(ME, 0, 1)), [(0, true)]);
+    assert_eq!(asked(CTRL, &hide(ME, 127, 0)), [(127, false)]);
+    assert_eq!(asked(CTRL, &hide(ME, 127, 2)), [(127, true)]);
+    for (from, p) in [
+        (STRANGER, hide(ME, 127, 1)),
+        (CTRL, hide(OTHER, 127, 1)),
+        // Another unit's input, and a port whose low byte alone is the output.
+        (CTRL, hide(ME, 1, 1)),
+        (CTRL, hide(ME, 0x017F, 1)),
+        (CTRL, hide(ME, 127, 1)[..23].to_vec()),
+    ] {
+        assert!(asked(from, &p).is_empty(), "{p:?}");
+    }
+    assert!(rig.frames().is_empty(), "the caller has not set it");
+
+    for (unit, own, other) in [
+        (V2ipUnit::new(Some(input()), None), 0, 127),
+        (
+            V2ipUnit::new(None, Some(V2ipUnitOutput::new("Player"))),
+            127,
+            0,
+        ),
+    ] {
+        let rig = rig_of(Config {
+            mesh_membership: following(CTRL, 7),
+            ..config(unit)
+        });
+        rig.meets_all();
+        rig.hears(CTRL, op::BAY_HIDE, &hide(ME, other, 1));
+        rig.hears(CTRL, op::BAY_HIDE, &hide(ME, own, 1));
+        assert_eq!(drain(&rig.heard.hides), [(own, true)]);
+    }
+}
+
+/// Every frame with a bay's status says it is hidden, for that bay alone.
+#[test]
+fn a_hidden_bay_is_reported_as_such() {
+    for (input, output) in [(true, false), (false, true)] {
+        let rig = member();
+        let mut unit = with_signal(Some(signal()));
+        unit.input.as_mut().expect("an input").hidden = input;
+        unit.output.as_mut().expect("an output").hidden = output;
+        rig.remote.set_v2ip_unit(unit).expect("changed");
+        let frames = rig.frames();
+        let expected = [8 | u8::from(input) << 1, u8::from(output) << 1];
+        let bays = payloads(&frames, op::SYS_BAY_CONFIG).remove(0);
+        assert_eq!([bays[53], bays[BAY_CONFIG_SIZE + 53]], expected);
+        let status = payloads(&frames, op::BAY_STATUS).remove(0);
+        assert_eq!([status[20], status[32 + 20]], expected);
+        let signals = payloads(&frames, op::BAY_SIGNAL_STATUS);
+        assert_eq!([signals[0][102], signals[1][102]], expected);
+    }
+}
+
 // ---- membership ----
 
 #[test]
@@ -890,6 +967,73 @@ fn the_signal_is_reported_byte_for_byte() {
     assert_eq!(one(op::BAY_SIGNAL_STATUS), details);
 }
 
+/// The status of the output in each frame that has one, and the rest of what
+/// those say of its signal.
+fn output_reports(frames: &[Vec<u8>]) -> ([Vec<u8>; 3], [Vec<u8>; 3]) {
+    let bays = payloads(frames, op::SYS_BAY_CONFIG).remove(0);
+    let status = payloads(frames, op::BAY_STATUS).remove(0);
+    let details = payloads(frames, op::BAY_SIGNAL_STATUS).remove(1);
+    let bay = &bays[BAY_CONFIG_SIZE..];
+    let record = &status[32..];
+    assert_eq!(details[100..102], [127, 0]);
+    (
+        [&bay[53..57], &record[20..24], &details[102..106]].map(<[u8]>::to_vec),
+        [&bay[37..53], &record[2..18], &details[..100]].map(<[u8]>::to_vec),
+    )
+}
+
+/// An output that plays reports its signal as an input does, with the flags
+/// a controller shows it by.
+#[test]
+fn the_signal_of_an_output_is_reported() {
+    let rig = member();
+    rig.remote
+        .set_v2ip_unit(with_signal(Some(signal())))
+        .expect("changed");
+    let frames = rig.frames();
+    let as_input = [
+        payloads(&frames, op::SYS_BAY_CONFIG)[0][37..53].to_vec(),
+        payloads(&frames, op::BAY_STATUS)[0][2..18].to_vec(),
+        payloads(&frames, op::BAY_SIGNAL_STATUS)[0][..100].to_vec(),
+    ];
+    let (_, silent) = output_reports(&frames);
+    let mut unit = transceiver();
+    unit.output.as_mut().expect("an output").signal = Some(signal());
+    let playing = Some(V2ipUnitRoute::new(V2ipStreamSources {
+        uid: SOURCE,
+        ..V2ipStreamSources::default()
+    }));
+
+    // Without a route it is switched off, whatever signal the caller gave.
+    rig.remote.set_v2ip_unit(unit).expect("changed");
+    let frames = rig.frames();
+    let off = [0, 0x40, 0, 0].to_vec();
+    assert_eq!(
+        output_reports(&frames),
+        ([off.clone(), off.clone(), off], silent.clone())
+    );
+    assert_eq!(payloads(&frames, op::BAY_SIGNAL_STATUS)[1][106..], [0; 6]);
+
+    // Detected, and a display that is there.
+    rig.remote.set_v2ip_unit_route(playing).expect("set");
+    let frames = rig.frames();
+    let on = [0x18, 0, 0, 0].to_vec();
+    assert_eq!(
+        output_reports(&frames),
+        ([on.clone(), on.clone(), on], as_input)
+    );
+    let scaled = payloads(&frames, op::BAY_SIGNAL_STATUS).remove(1);
+    assert_eq!(scaled[106..], [0, 0xA0, 0, 0, 0, 0]);
+
+    // Playing a source that sends nothing.
+    rig.remote.set_v2ip_unit(transceiver()).expect("changed");
+    let none = vec![0; 4];
+    assert_eq!(
+        output_reports(&rig.frames()),
+        ([none.clone(), none.clone(), none], silent)
+    );
+}
+
 #[test]
 fn a_peer_reads_the_signal() {
     let rig = member();
@@ -955,6 +1099,9 @@ fn a_signal_no_unit_can_read_is_refused() {
         change(&mut signal);
         let unit = with_signal(Some(signal));
         assert!(rig.remote.set_v2ip_unit(unit).is_err(), "case {i}");
+        let mut unit = transceiver();
+        unit.output.as_mut().expect("an output").signal = Some(signal);
+        assert!(rig.remote.set_v2ip_unit(unit).is_err(), "output, case {i}");
     }
 }
 

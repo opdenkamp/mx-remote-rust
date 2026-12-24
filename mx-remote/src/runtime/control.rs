@@ -994,11 +994,20 @@ impl Remote {
     }
 
     /// Powers on the device attached to a bay.
+    ///
+    /// Once the frame is away, [`BayInfo::power_status`](crate::BayInfo::power_status)
+    /// reads on, and goes back to what the unit reports if it has not reported
+    /// that within 20 seconds.
     pub fn power_on(&self, bay: BayUid) -> Result<(), ControlError> {
         self.set_power(bay, RcAction::POWER_ON, PowerStatus::On)
     }
 
-    /// Powers off the device attached to a bay.
+    /// Powers off the device attached to a bay. The power status follows as
+    /// for [`Remote::power_on`].
+    ///
+    /// A unit can take a display that is shutting down for one that is on. A
+    /// report that it is on, within 30 seconds of the first that it is off,
+    /// shows only when the unit has not taken it back 15 seconds later.
     pub fn power_off(&self, bay: BayUid) -> Result<(), ControlError> {
         self.set_power(bay, RcAction::POWER_OFF, PowerStatus::Off)
     }
@@ -1019,7 +1028,7 @@ impl Remote {
             )
             .then(move |state, ev| {
                 if let Some(b) = state.bay_mut(bay) {
-                    b.set_power_status(power, ev);
+                    b.command_power(power, Instant::now(), ev);
                 }
             }))
         })

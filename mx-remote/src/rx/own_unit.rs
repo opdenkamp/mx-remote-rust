@@ -4,8 +4,8 @@
 //! What a mesh asks of the OneIP unit this client is.
 
 use super::handlers::{
-    audio_format, ipv4_at, read_mesh_operation, stream_source, MANUAL_SWITCH_SIZE,
-    V2IP_CONFIG_SIZE_BASE,
+    audio_format, ipv4_at, read_mesh_operation, stream_source, u16_at, BAY_HIDE_SIZE,
+    MANUAL_SWITCH_SIZE, V2IP_CONFIG_SIZE_BASE,
 };
 use super::Rx;
 use crate::state::{State, UnitRequest};
@@ -13,7 +13,9 @@ use crate::types::{
     MeshOperation, StreamKind, V2ipRouteTarget, V2ipStreamSource, V2ipStreamSources,
     V2ipStreamsRequest,
 };
-use crate::wire::{op, DeviceUid, MeshOperationFlag, MeshOperationKind};
+use crate::wire::{
+    op, DeviceUid, MeshOperationFlag, MeshOperationKind, V2IP_INPUT_PORT, V2IP_OUTPUT_PORT,
+};
 
 /// The shortest source switch a unit takes: the sink and two addresses.
 const SWITCH_SIZE: usize = 24;
@@ -63,6 +65,18 @@ pub(super) fn request(state: &mut State, rx: &Rx<'_>) {
                 audio: target(24),
                 anc: target(32),
             })
+        }
+        op::BAY_HIDE if p.len() >= BAY_HIDE_SIZE && commanded() => {
+            let port = u16_at(p, 16);
+            let own = (bays.input && port == u16::from(V2IP_INPUT_PORT))
+                || (bays.output && port == u16::from(V2IP_OUTPUT_PORT));
+            if !own {
+                return;
+            }
+            UnitRequest::Hide {
+                port,
+                hidden: rx.frame.boolean(18),
+            }
         }
         op::BAY_SIGNAL_STATUS
             if p.is_empty() || (p.len() == 16 && rx.uid_or_zero(0) == state.uid) =>

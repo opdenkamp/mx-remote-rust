@@ -377,6 +377,7 @@ fn dispatch(state: &mut State, rx: &Rx<'_>, ev: &mut Vec<Event>) {
         op::SYS_LINKS => handlers::links(state, rx, ev),
         op::DEV_CONNECT => handlers::connect_status(state, rx, ev),
         op::DEV_POWER_CHANGE => handlers::power_change(state, rx, ev),
+        op::DEV_SIGNAL_OLD => handlers::signal_old(state, rx, ev),
         op::DEV_EDID => commands::edid(state, rx, ev),
         op::MX_ROUTE => handlers::routing_change(state, rx, ev),
         op::MX_SET_ROUTE => commands::set_route(state, rx, ev),

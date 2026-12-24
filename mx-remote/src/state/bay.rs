@@ -25,6 +25,34 @@ pub(crate) const VOLUME_REPORT_GUARD: Duration = Duration::from_secs(10);
 /// How long after the last volume command its device is asked for its state.
 pub(crate) const VOLUME_ASK_DELAY: Duration = Duration::from_secs(1);
 
+/// How long a unit has to report the power it was commanded, and, from its
+/// report on, how long a display that stops answering CEC still counts as in
+/// that power: one that is starting may answer nothing for a while.
+pub(crate) const POWER_SETTLE: Duration = Duration::from_secs(20);
+
+/// How long after a commanded display was reported off a report that it is on
+/// is doubted: a unit can take one that is shutting down for one that is on.
+const POWER_DOUBT_WINDOW: Duration = Duration::from_secs(30);
+
+/// How long a doubted report is kept back, in which the unit can correct it.
+const POWER_DOUBT: Duration = Duration::from_secs(15);
+
+/// The power a display is going to, or has just reached.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PowerHold {
+    target: PowerStatus,
+    /// Whether the unit has reported `target`.
+    confirmed: bool,
+    /// When it was commanded, or reported once confirmed.
+    since: Instant,
+}
+
+impl PowerHold {
+    fn is_over(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.since) >= POWER_SETTLE
+    }
+}
+
 /// A volume command this client sent, while reports are held against it.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct VolumeGuard {
@@ -61,6 +89,14 @@ pub(crate) struct Bay {
     pub(crate) audio_source: Option<BayUid>,
 
     pub(crate) power_status: Option<PowerStatus>,
+    /// The power last reported, which `power_status` differs from while
+    /// `power_hold` is held against it.
+    power_reported: Option<PowerStatus>,
+    power_hold: Option<PowerHold>,
+    /// When the unit first reported the display off after a command to.
+    power_off_reported: Option<Instant>,
+    /// When the unit reported the display on, while that is doubted.
+    power_doubted: Option<Instant>,
     pub(crate) faulty: Option<bool>,
     pub(crate) hidden: Option<bool>,
     pub(crate) zone_powered: Option<bool>,
@@ -154,6 +190,10 @@ impl Bay {
             video_source: None,
             audio_source: None,
             power_status: None,
+            power_reported: None,
+            power_hold: None,
+            power_off_reported: None,
+            power_doubted: None,
             faulty: None,
             hidden: None,
             zone_powered: None,
@@ -407,7 +447,102 @@ impl Bay {
         });
     }
 
-    pub(crate) fn set_power_status(&mut self, power: PowerStatus, ev: &mut Vec<Event>) {
+    /// The power commanded, until the unit reports it.
+    pub(crate) fn power_transition(&self) -> Option<PowerStatus> {
+        self.power_hold.filter(|h| !h.confirmed).map(|h| h.target)
+    }
+
+    /// Takes a power command that was sent: its target shows at once, and is
+    /// confirmed when the unit already reports it, unless an earlier command
+    /// is still under way.
+    pub(crate) fn command_power(&mut self, target: PowerStatus, now: Instant, ev: &mut Vec<Event>) {
+        let confirmed = self.power_transition().is_none() && self.power_reported == Some(target);
+        let hold = PowerHold {
+            target,
+            confirmed,
+            since: now,
+        };
+        // Off asked for again, of a display reported off, is no new start.
+        if !(confirmed && target == PowerStatus::Off) {
+            self.power_off_reported = None;
+            self.power_doubted = None;
+        }
+        self.hold_power(Some(hold), target, ev);
+    }
+
+    /// Takes the power a unit reports.
+    ///
+    /// Until it reports the power commanded, anything else is the state from
+    /// before the command. Once it has, or changed power by itself, a display
+    /// that answers nothing is still settling, and only the opposite power is
+    /// news. That a display commanded off is on again is believed only when
+    /// the unit does not take it back.
+    pub(crate) fn report_power(&mut self, power: PowerStatus, now: Instant, ev: &mut Vec<Event>) {
+        self.power_reported = Some(power);
+        if power == PowerStatus::On {
+            let within = |since: Option<Instant>, time| {
+                since.is_some_and(|at| now.saturating_duration_since(at) < time)
+            };
+            if self.power_doubted.is_none() && within(self.power_off_reported, POWER_DOUBT_WINDOW) {
+                self.power_doubted = Some(now);
+            }
+            if within(self.power_doubted, POWER_DOUBT) {
+                return;
+            }
+            self.power_off_reported = None;
+        }
+        self.power_doubted = None;
+        self.take_power(power, now, ev);
+    }
+
+    fn take_power(&mut self, power: PowerStatus, now: Instant, ev: &mut Vec<Event>) {
+        if power == PowerStatus::Off && self.power_transition() == Some(power) {
+            self.power_off_reported = Some(now);
+        }
+        let hold = match self.power_hold.filter(|h| !h.is_over(now)) {
+            Some(h) if h.target == power && !h.confirmed => Some(PowerHold {
+                confirmed: true,
+                since: now,
+                ..h
+            }),
+            Some(h) if h.target == power || !h.confirmed || power == PowerStatus::Unknown => {
+                Some(h)
+            }
+            _ if power == PowerStatus::Unknown || self.power_status == Some(power) => None,
+            _ => Some(PowerHold {
+                target: power,
+                confirmed: true,
+                since: now,
+            }),
+        };
+        self.hold_power(hold, hold.map_or(power, |h| h.target), ev);
+    }
+
+    /// Goes back to the power last reported once the time for another is over.
+    pub(crate) fn settle_power(&mut self, now: Instant, ev: &mut Vec<Event>) {
+        if self.power_doubted.is_some() {
+            return self.report_power(PowerStatus::On, now, ev);
+        }
+        if self.power_hold.is_some_and(|h| h.is_over(now)) {
+            let reported = self.power_reported.unwrap_or(PowerStatus::Unknown);
+            self.hold_power(None, reported, ev);
+        }
+    }
+
+    fn hold_power(&mut self, hold: Option<PowerHold>, shown: PowerStatus, ev: &mut Vec<Event>) {
+        let before = self.power_transition();
+        self.power_hold = hold;
+        self.set_power_status(shown, ev);
+        let transition = self.power_transition();
+        if transition != before {
+            ev.push(Event::PowerTransitionChanged {
+                bay: self.uid(),
+                transition,
+            });
+        }
+    }
+
+    fn set_power_status(&mut self, power: PowerStatus, ev: &mut Vec<Event>) {
         if self.power_status == Some(power) {
             return;
         }
@@ -541,7 +676,7 @@ impl Bay {
         });
     }
 
-    /// Applies a `DEV_CONNECT` report, which means "a signal arrived" on an
+    /// Applies a `DEV_CONNECT` or `DEV_SIGNAL_OLD` report, which means "a signal arrived" on an
     /// input and "a sink answered" on an output.
     pub(crate) fn apply_connect_status(&mut self, status: ConnectStatus, ev: &mut Vec<Event>) {
         let connected = status == ConnectStatus::Connected;
@@ -592,7 +727,7 @@ impl Bay {
 
     /// Applies a bay status word: the flag bits, then the power state and the
     /// audio return channel it encodes.
-    pub(crate) fn apply_bay_status(&mut self, data: BayStatus, ev: &mut Vec<Event>) {
+    pub(crate) fn apply_bay_status(&mut self, data: BayStatus, now: Instant, ev: &mut Vec<Event>) {
         self.status_word = Some(data);
         let uid = self.uid();
         macro_rules! flag {
@@ -647,7 +782,7 @@ impl Bay {
         } else {
             PowerStatus::Unknown
         };
-        self.set_power_status(power, ev);
+        self.report_power(power, now, ev);
 
         let arc = if data.has(BayStatus::AUDIO_ARC_HDMI) {
             ArcStatus::Hdmi

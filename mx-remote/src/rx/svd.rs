@@ -244,7 +244,7 @@ pub(super) fn signal_status(state: &mut State, rx: &Rx<'_>, ev: &mut Vec<Event>)
     // The bay's status word is applied as a bay configuration's is, which is
     // what says whether a signal is detected.
     if let Some(bay) = state.bay_mut(bay) {
-        bay.apply_bay_status(details.status, ev);
+        bay.apply_bay_status(details.status, rx.timestamp, ev);
         bay.set_signal_details(details);
         bay.set_signal_type(signal_type, ev);
     }

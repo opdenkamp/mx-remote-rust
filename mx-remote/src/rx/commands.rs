@@ -564,19 +564,19 @@ pub(super) fn v2ip_tiling(state: &mut State, rx: &Rx<'_>, ev: &mut Vec<Event>) {
 /// Decodes both power-save forms: a uid-addressed flag for one unit, and a bare
 /// flag broadcast to every peer.
 ///
-/// Tested longest first, so a sender that appends to either form is still read
-/// as that form: the bare flag would otherwise swallow the addressed one.
+/// The lengths are exact, as a unit ignores any other. Read as a minimum, a
+/// request for one unit that was cut short would be one for every unit.
 pub(super) fn v2ip_power_save(state: &mut State, rx: &Rx<'_>, ev: &mut Vec<Event>) {
     let Some(device) = from_known_device(state, rx) else {
         return;
     };
     let p = rx.frame.payload();
     let request = match p.len() {
-        n if n >= 17 => V2ipPowerSaveRequest {
+        17 => V2ipPowerSaveRequest {
             target: Some(uid_at(p, 0)),
             enabled: p[16] == 1,
         },
-        n if n >= 1 => V2ipPowerSaveRequest {
+        1 => V2ipPowerSaveRequest {
             target: None,
             enabled: p[0] == 1,
         },

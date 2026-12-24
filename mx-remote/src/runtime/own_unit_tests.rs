@@ -133,7 +133,8 @@ fn a_transceiver_is_described_byte_for_byte() {
     bays.extend(field(b"Output 1", 16));
     bays.extend(field(b"Player", 16));
     bays.extend(field(b"no signal", 14));
-    bays.extend([0; 6]);
+    // No signal type, then a status of a decoder that is off.
+    bays.extend([0, 0, 0, 0x40, 0, 0]);
     bays.extend([0x01, 0, 0x01, 0]);
     assert_eq!(bays.len(), 2 * 61);
 
@@ -155,13 +156,13 @@ fn a_transceiver_is_described_byte_for_byte() {
     status.extend([0x02, 0x80, 0, 0, 0, 0, 0, 0]);
     status.extend([127, 0]);
     status.extend(field(b"no signal", 14));
-    status.extend([0; 2 + 2 + 4]);
+    status.extend([0, 0, 0, 0, 0, 0x40, 0, 0]);
     status.extend([0x01, 0, 0x01, 0, 0, 0, 0, 0]);
 
     let nothing_in = [0; 112];
     let mut nothing_out = [0; 112];
     nothing_out[100] = 127;
-    nothing_out[107] = 0xA0;
+    nothing_out[103] = 0x40;
 
     assert_eq!(
         sent,

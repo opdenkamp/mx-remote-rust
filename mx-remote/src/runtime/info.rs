@@ -263,7 +263,17 @@ pub struct BayInfo {
     /// until the bay is told otherwise.
     pub audio_source: Option<BayUid>,
     /// Power state of what is connected.
+    ///
+    /// After [`Remote::power_on`](crate::Remote::power_on) or
+    /// [`Remote::power_off`](crate::Remote::power_off) it is the state asked
+    /// for, whatever the unit still reports, for the 20 seconds it has to
+    /// report it. From that report on, or one of a change made without a
+    /// command, a display that stops answering keeps the state for another 20
+    /// seconds, as one does while it starts.
     pub power_status: Option<PowerStatus>,
+    /// The power state a command asked for and the unit has not reported yet,
+    /// `None` with no command under way.
+    pub power_transition: Option<PowerStatus>,
     /// The bay's whole status word as the device last sent it, in its bay
     /// list, a status report or a signal report; `None` before any. It carries what no
     /// other field does, such as
@@ -357,6 +367,7 @@ impl BayInfo {
             video_source: d.video_source,
             audio_source: d.effective_audio_source(),
             power_status: d.power_status,
+            power_transition: d.power_transition(),
             status: d.status_word,
             hidden: d.hidden,
             faulty: d.faulty,

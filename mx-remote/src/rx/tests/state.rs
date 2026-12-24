@@ -730,6 +730,8 @@ fn management_is_the_controller_a_unit_follows() {
     assert_eq!(h.bay(0).hidden, Some(true), "another mesh's controller");
     h.feed_as(followed, op::BAY_HIDE, &hide(0));
     assert_eq!(h.bay(0).hidden, Some(false), "the controller it follows");
+    h.feed_as(followed, op::BAY_HIDE, &hide(2));
+    assert_eq!(h.bay(0).hidden, Some(true), "any value but zero hides");
 }
 
 /// A unit on released firmware, below protocol 0x2F, takes a command for

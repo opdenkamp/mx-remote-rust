@@ -6,7 +6,7 @@
 use super::{BayVideoDetails, V2ipAudioFormat, V2ipRouteTarget, V2ipStreamSources};
 use crate::wire::DeviceUid;
 
-/// The signal on the input of the OneIP unit this client is.
+/// The signal on the input or the output of the OneIP unit this client is.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct V2ipUnitSignal {

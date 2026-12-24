@@ -77,6 +77,8 @@ pub struct V2ipUnitInput {
     /// The signal it sends, `None` for none, which users see as an input
     /// with nothing connected.
     pub signal: Option<V2ipUnitSignal>,
+    /// Whether it is hidden from the user interface.
+    pub hidden: bool,
 }
 
 impl V2ipUnitInput {
@@ -95,12 +97,25 @@ impl V2ipUnitInput {
 pub struct V2ipUnitOutput {
     /// The name users see: 1 to 15 characters of Latin-1.
     pub name: String,
+    /// The signal it puts out, `None` for none: the picture as it leaves this
+    /// client, after any scaling, with the sound and the HDR flag of the
+    /// stream received. A client that drives no display gives the picture of
+    /// the stream received too, not the size it decodes it to: users see the
+    /// format as that of the output. Reported only while the output has a route
+    /// ([`Remote::v2ip_unit_route`]); without one it is reported as switched
+    /// off.
+    pub signal: Option<V2ipUnitSignal>,
+    /// Whether it is hidden from the user interface.
+    pub hidden: bool,
 }
 
 impl V2ipUnitOutput {
     /// An output of this name.
     pub fn new(name: impl Into<String>) -> Self {
-        Self { name: name.into() }
+        Self {
+            name: name.into(),
+            ..Self::default()
+        }
     }
 }
 
@@ -249,9 +264,13 @@ fn check(unit: &V2ipUnit) -> Result<(), &'static str> {
         if (1..sent.len()).any(|i| sent[..i].iter().any(|s| same(s, &sent[i]))) {
             return Err("no two streams go to one group and port");
         }
-        if input.signal.is_some_and(|s| !known(&s)) {
-            return Err("a signal has a size, a rate, a colour space and a depth");
-        }
+    }
+    let signals = [
+        unit.input.as_ref().and_then(|i| i.signal),
+        unit.output.as_ref().and_then(|o| o.signal),
+    ];
+    if signals.iter().flatten().any(|s| !known(s)) {
+        return Err("a signal has a size, a rate, a colour space and a depth");
     }
     Ok(())
 }
@@ -397,6 +416,9 @@ impl Shared {
                     } else {
                         self.handler.on_v2ip_unit_streams(asked);
                     }
+                }
+                UnitRequest::Hide { port, hidden } => {
+                    self.handler.on_v2ip_unit_hide(port, hidden);
                 }
                 // Reported from the timer, so a mesh that asks many times at
                 // once gets one answer.
@@ -583,10 +605,14 @@ impl Shared {
         let input = unit.input.iter().map(|i| OwnBay::Input {
             name: &i.name,
             signal: i.signal.as_ref(),
+            hidden: i.hidden,
         });
         let route = description.route_ports(self.uid);
         let output = unit.output.iter().map(|o| OwnBay::Output {
             name: &o.name,
+            signal: o.signal.as_ref(),
+            hidden: o.hidden,
+            plays: description.route.is_some(),
             route,
         });
         input.chain(output).collect()

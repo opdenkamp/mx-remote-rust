@@ -854,6 +854,10 @@ pub unsafe extern "C" fn mxr_send_key(
 
 /// Powers on what is attached to a bay.
 ///
+/// Once the frame is away, `mxr_bay_info_t.power_status` reads on, and goes
+/// back to what the unit reports if it has not reported that within 20 seconds.
+/// `mxr_bay_power_transition()` tells the two apart.
+///
 /// # Safety
 ///
 /// `remote` is null or a live handle from `mxr_remote_new()`.
@@ -868,6 +872,11 @@ pub unsafe extern "C" fn mxr_power_on(
 }
 
 /// Powers off what is attached to a bay.
+/// The power status follows as for `mxr_power_on()`.
+///
+/// A unit can take a display that is shutting down for one that is on. A report
+/// that it is on, within 30 seconds of the first that it is off, shows only when
+/// the unit has not taken it back 15 seconds later.
 ///
 /// # Safety
 ///

@@ -159,6 +159,8 @@ pub(crate) enum UnitRequest {
     },
     /// Change the groups the input sends to.
     Streams(V2ipStreamsRequest),
+    /// Hide the bay at this port, or show it again.
+    Hide { port: u16, hidden: bool },
     /// Report the signal on every bay.
     Signal,
     /// The controller followed changed from `before`, or its token did.
@@ -355,6 +357,61 @@ impl State {
             let d = self.described(b);
             d.hidden != Some(true) && d.user_name() == name
         })
+    }
+
+    /// The inputs `output` can show, or with `audio` those it can play: see
+    /// [`Remote::available_audio_sources`](crate::Remote::available_audio_sources).
+    pub(crate) fn available_sources(&self, output: BayUid, audio: bool) -> Vec<BayUid> {
+        let mut found = Vec::new();
+        self.add_available_sources(output, audio, &mut Vec::new(), &mut found);
+        found
+    }
+
+    /// Adds to `found` what `output` can take. `visited` holds the outputs
+    /// already followed, as links between units can form a loop.
+    fn add_available_sources(
+        &self,
+        output: BayUid,
+        audio: bool,
+        visited: &mut Vec<BayUid>,
+        found: &mut Vec<BayUid>,
+    ) {
+        if visited.contains(&output) || !self.bay(output).is_some_and(Bay::is_output) {
+            return;
+        }
+        visited.push(output);
+        let Some(device) = self.device(output.device) else {
+            return;
+        };
+        for input in device.bays.values().filter(|b| b.is_input()) {
+            let described = self.described(input);
+            if described.hidden == Some(true) || !audio && described.is_audio() {
+                continue;
+            }
+            if audio {
+                if let Some(linked) = self.audio_linked_bay(described) {
+                    self.add_available_sources(linked, audio, visited, found);
+                }
+            }
+            if !found.contains(&input.uid()) {
+                found.push(input.uid());
+            }
+        }
+    }
+
+    /// The bay whose audio endpoint `bay`'s is linked to.
+    fn audio_linked_bay(&self, bay: &Bay) -> Option<BayUid> {
+        let endpoint = self
+            .device(bay.uid().device)?
+            .audio
+            .as_ref()?
+            .get(bay.audio_endpoint?)?;
+        let linked = endpoint.linked_endpoint?;
+        self.device(endpoint.linked_device)?
+            .bays
+            .values()
+            .find(|b| b.audio_endpoint == Some(linked))
+            .map(Bay::uid)
     }
 
     /// Repeats each change to a unit's own bay 0 for the mesh bays standing

@@ -947,6 +947,34 @@ fn a_management_client_does_not_keep_discovery_going() {
     );
 }
 
+/// The names in the hellos captured.
+fn announced_names(tap: &Tap) -> Vec<String> {
+    tap.frames()
+        .into_iter()
+        .filter(|f| f.get(20..22) == Some(&op::SYS_HELLO.0.to_le_bytes()[..]))
+        .map(|f| crate::wire::cstr(&f[HEADER_LEN + 2..HEADER_LEN + 18]))
+        .collect()
+}
+
+#[test]
+fn a_new_name_is_announced_at_once_and_only_when_it_differs() {
+    let (remote, tap) = client(219);
+    let before = remote.name();
+
+    remote.set_name("Living room");
+    assert_eq!(announced_names(&tap), ["Living room"]);
+    assert_eq!(remote.name(), "Living room");
+    assert_eq!(before, DEFAULT_NAME, "a name lent out does not change");
+
+    tap.clear();
+    remote.set_name("Living room");
+    assert!(announced_names(&tap).is_empty(), "the name it already has");
+
+    remote.set_name(DEFAULT_NAME);
+    assert_eq!(announced_names(&tap), [DEFAULT_NAME], "an earlier name");
+    assert_eq!(remote.name(), DEFAULT_NAME);
+}
+
 /// Announces `peer` to `remote` with the given features, as a hello datagram.
 fn hello_with(remote: &Remote, peer: DeviceUid, features: DeviceFeature) {
     let hello = crate::testing::hello_payload(0x2A, "ONEIP", "SR0001", "1.0.0", features);

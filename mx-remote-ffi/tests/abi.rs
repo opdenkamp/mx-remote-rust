@@ -175,6 +175,67 @@ fn a_client_reports_the_identifier_and_name_it_was_given() {
 }
 
 #[test]
+fn the_name_follows_the_last_one_set() {
+    let name = CString::new("before").expect("no NUL");
+    let uid_text = CString::new("00000009.00000000.00000000.00000000").expect("no NUL");
+    let handle = client(&name, &uid_text);
+
+    let after = CString::new("after").expect("no NUL");
+    // SAFETY: the handle is live and the name is NUL-terminated.
+    let rc = unsafe { mxr_remote_set_name(handle, after.as_ptr()) };
+    assert_eq!(rc, mxr_result_t::MXR_OK);
+    let mut buf = [0 as c_char; 32];
+    // SAFETY: the handle is live, and the buffer is as long as it is said to be.
+    let rc = unsafe { mxr_remote_name(handle, buf.as_mut_ptr(), buf.len()) };
+    assert_eq!(rc, mxr_result_t::MXR_OK);
+    assert_eq!(field(&buf), "after");
+
+    // SAFETY: a null name and a null handle are allowed and refused.
+    let rc = unsafe { mxr_remote_set_name(handle, ptr::null()) };
+    assert_eq!(rc, mxr_result_t::MXR_ERR_INVALID_ARGUMENT);
+    // SAFETY: as above.
+    let rc = unsafe { mxr_remote_set_name(ptr::null(), after.as_ptr()) };
+    assert_eq!(rc, mxr_result_t::MXR_ERR_INVALID_ARGUMENT);
+
+    // SAFETY: the handle came from mxr_remote_new and is freed once.
+    unsafe { mxr_remote_free(handle) };
+}
+
+#[test]
+fn a_bay_never_heard_of_has_no_power_transition() {
+    let name = CString::new("power").expect("no NUL");
+    let uid_text = CString::new("0000000b.00000000.00000000.00000000").expect("no NUL");
+    let handle = client(&name, &uid_text);
+    let bay = mxr_bay_uid_t::default();
+    let mut out = mxr_power_status_t::MXR_POWER_ON;
+    // SAFETY: the handle is live and the output is writable.
+    let rc = unsafe { mxr_bay_power_transition(handle, bay, &mut out) };
+    assert_eq!(rc, mxr_result_t::MXR_ERR_NOT_FOUND);
+    // SAFETY: a null output is allowed and refused.
+    let rc = unsafe { mxr_bay_power_transition(handle, bay, ptr::null_mut()) };
+    assert_eq!(rc, mxr_result_t::MXR_ERR_INVALID_ARGUMENT);
+    // SAFETY: the handle came from mxr_remote_new and is freed once.
+    unsafe { mxr_remote_free(handle) };
+}
+
+#[test]
+fn an_output_never_heard_of_has_no_sources() {
+    let name = CString::new("sources").expect("no NUL");
+    let uid_text = CString::new("0000000a.00000000.00000000.00000000").expect("no NUL");
+    let handle = client(&name, &uid_text);
+    let output = mxr_bay_uid_t::default();
+    for list in [mxr_available_video_sources, mxr_available_audio_sources] {
+        // SAFETY: the handle is live, and a null buffer of no capacity is
+        // allowed.
+        assert_eq!(unsafe { list(handle, output, ptr::null_mut(), 0) }, 0);
+        // SAFETY: a null handle is allowed and refused.
+        assert_eq!(unsafe { list(ptr::null(), output, ptr::null_mut(), 0) }, 0);
+    }
+    // SAFETY: the handle came from mxr_remote_new and is freed once.
+    unsafe { mxr_remote_free(handle) };
+}
+
+#[test]
 fn the_announced_mesh_controller_follows_the_last_call() {
     let name = CString::new("controller").expect("no NUL");
     let uid_text = CString::new("00000008.00000000.00000000.00000000").expect("no NUL");

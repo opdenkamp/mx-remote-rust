@@ -44,7 +44,7 @@ fn cable_pairs(d: &[u8], offsets: &[usize]) -> Vec<UtpCableStatus> {
             break;
         }
         out.push(UtpCableStatus {
-            polarity: d[o] == 1,
+            polarity: d[o] != 0,
             pair: d[o + 1],
             skew: u32_at(d, o + 4),
             length: u32_at(d, o + 8),

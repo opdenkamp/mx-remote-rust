@@ -782,7 +782,7 @@ impl Device {
         if bay.is_v2ip_source() || bay.is_v2ip_sink() {
             bay.v2ip_uid = self.uid;
         }
-        bay.apply_bay_status(cfg.status, ev);
+        bay.apply_bay_status(cfg.status, now, ev);
         bay.signal_mode = cfg.signal_mode;
         // A OneIP source reporting a signal describes it in its own detailed
         // report, which carries the frame rate this field has no room for.
@@ -1145,6 +1145,13 @@ impl Device {
             bay.settle_volume(now, ev);
         }
         ask
+    }
+
+    /// Ends the power transitions and settling times that ran out.
+    pub(crate) fn check_powers(&mut self, now: Instant, ev: &mut Vec<Event>) {
+        for bay in self.bays.values_mut() {
+            bay.settle_power(now, ev);
+        }
     }
 
     pub(crate) fn set_dolby_settings(&mut self, settings: AmpDolbySettings, ev: &mut Vec<Event>) {

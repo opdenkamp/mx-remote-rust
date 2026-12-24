@@ -6761,6 +6761,10 @@ mxr_result_t mxr_send_key(const mxr_remote_t *remote, mxr_bay_uid_t bay, uint16_
 /**
  * Powers on what is attached to a bay.
  *
+ * Once the frame is away, `mxr_bay_info_t.power_status` reads on, and goes
+ * back to what the unit reports if it has not reported that within 20 seconds.
+ * `mxr_bay_power_transition()` tells the two apart.
+ *
  * # Safety
  *
  * `remote` is null or a live handle from `mxr_remote_new()`.
@@ -6769,6 +6773,11 @@ mxr_result_t mxr_power_on(const mxr_remote_t *remote, mxr_bay_uid_t bay);
 
 /**
  * Powers off what is attached to a bay.
+ * The power status follows as for `mxr_power_on()`.
+ *
+ * A unit can take a display that is shutting down for one that is on. A report
+ * that it is on, within 30 seconds of the first that it is off, shows only when
+ * the unit has not taken it back 15 seconds later.
  *
  * # Safety
  *
@@ -8478,6 +8487,20 @@ mxr_result_t mxr_bay_signal_details(const mxr_remote_t *remote,
                                     mxr_signal_details_t *out);
 
 /**
+ * Writes the power state a command asked for and the unit behind a bay has not
+ * reported yet, `MXR_POWER_UNKNOWN` with no command under way. `on_bay_update`
+ * announces its start and its end.
+ *
+ * # Safety
+ *
+ * `remote` is null or a live handle, and `out` points at a writable
+ * [`mxr_power_status_t`].
+ */
+mxr_result_t mxr_bay_power_transition(const mxr_remote_t *remote,
+                                      mxr_bay_uid_t bay,
+                                      mxr_power_status_t *out);
+
+/**
  * Fills `out` with the audio a bay's signal report describes.
  *
  * Separate from `mxr_bay_signal_details()` because a report can carry video
@@ -8542,6 +8565,50 @@ mxr_result_t mxr_bay_amp_settings(const mxr_remote_t *remote,
  * writable [`mxr_bay_uid_t`].
  */
 size_t mxr_device_bays(const mxr_remote_t *remote, mxr_uid_t uid, mxr_bay_uid_t *out, size_t cap);
+
+/**
+ * Writes the inputs whose video an output can show, in port order, and
+ * returns how many there are: those of its own device, mesh bays included,
+ * that carry video and are not hidden.
+ *
+ * It lists what the device has, not what a user is to be offered: an input
+ * stays listed while its unit is offline or advertises no streams, and when
+ * `mxr_bay_filtered()` names its unit. Zero for an input, and until the device
+ * has reported its bays.
+ *
+ * Returns the full count even when it exceeds `cap`, so calling with `cap`
+ * zero sizes the buffer.
+ *
+ * # Safety
+ *
+ * `remote` is null or a live handle, and `out` is null or points at `cap`
+ * writable [`mxr_bay_uid_t`].
+ */
+size_t mxr_available_video_sources(const mxr_remote_t *remote,
+                                   mxr_bay_uid_t output,
+                                   mxr_bay_uid_t *out,
+                                   size_t cap);
+
+/**
+ * Writes the inputs whose audio an output can play, and returns how many
+ * there are: as `mxr_available_video_sources()`, with the audio inputs.
+ *
+ * An input fed by an output of another device, as an amplifier's by a OneIP
+ * receiver, also brings in what that output can play, listed ahead of the
+ * input itself. Each source is listed once.
+ *
+ * Returns the full count even when it exceeds `cap`, so calling with `cap`
+ * zero sizes the buffer.
+ *
+ * # Safety
+ *
+ * `remote` is null or a live handle, and `out` is null or points at `cap`
+ * writable [`mxr_bay_uid_t`].
+ */
+size_t mxr_available_audio_sources(const mxr_remote_t *remote,
+                                   mxr_bay_uid_t output,
+                                   mxr_bay_uid_t *out,
+                                   size_t cap);
 
 /**
  * Writes the temperatures a device reports, in its own order, in degrees
@@ -9094,6 +9161,20 @@ mxr_result_t mxr_remote_uid(const mxr_remote_t *remote, mxr_uid_t *out);
  * `remote` is null or a live handle, and `out` points at `cap` writable bytes.
  */
 mxr_result_t mxr_remote_name(const mxr_remote_t *remote, char *out, size_t cap);
+
+/**
+ * Changes the name this client advertises, which was `mxr_config_t::name`
+ * until then. A change is announced at once when running.
+ *
+ * A hello carries the first 16 characters. Every name set is kept until this
+ * client is freed.
+ *
+ * # Safety
+ *
+ * `remote` is null or a live handle, and `name` is null or a NUL-terminated
+ * UTF-8 string.
+ */
+mxr_result_t mxr_remote_set_name(const mxr_remote_t *remote, const char *name);
 
 /**
  * Sets the mesh controller this client announces it follows: the zero uid

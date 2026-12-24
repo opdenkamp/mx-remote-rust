@@ -195,6 +195,15 @@ macro_rules! events {
             /// the groups it reports already.
             fn on_v2ip_unit_streams(&self, request: crate::V2ipStreamsRequest) {}
 
+            /// The mesh asks the OneIP unit this client is to hide one of its
+            /// bays from the user interface, or to show it again: port 0 for
+            /// the input, 127 for the output.
+            /// [`Remote::set_v2ip_unit`](crate::Remote::set_v2ip_unit) with
+            /// that bay's `hidden` answers it; until then the bay is reported
+            /// as it was, and a controller that sees no change soon gives up.
+            /// To be kept for the next start.
+            fn on_v2ip_unit_hide(&self, port: u16, hidden: bool) {}
+
             /// The mesh took in the OneIP unit this client is, moved it to
             /// another controller or token, or let it go. To be kept for
             /// [`Config::mesh_membership`](crate::Config::mesh_membership).
@@ -551,6 +560,11 @@ events! {
         VolumeChanged => on_volume_changed(volume: VolumeMuteStatus);
         /// The attached device's power state changed.
         PowerChanged => on_power_changed(power: PowerStatus);
+        /// A power command went out, or ended: the unit reported the power
+        /// it asked for, or did not in time.
+        /// [`BayInfo::power_transition`](crate::BayInfo::power_transition)
+        /// reads the same.
+        PowerTransitionChanged => on_power_transition_changed(transition: Option<PowerStatus>);
         /// The bay was renamed.
         NameChanged => on_name_changed(name: String);
         /// A signal appeared or disappeared.

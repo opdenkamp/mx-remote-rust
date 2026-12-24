@@ -369,6 +369,34 @@ pub unsafe extern "C" fn mxr_remote_name(
     })
 }
 
+/// Changes the name this client advertises, which was `mxr_config_t::name`
+/// until then. A change is announced at once when running.
+///
+/// A hello carries the first 16 characters. Every name set is kept until this
+/// client is freed.
+///
+/// # Safety
+///
+/// `remote` is null or a live handle, and `name` is null or a NUL-terminated
+/// UTF-8 string.
+#[no_mangle]
+pub unsafe extern "C" fn mxr_remote_set_name(
+    remote: *const mxr_remote_t,
+    name: *const c_char,
+) -> mxr_result_t {
+    // SAFETY: the caller guarantees a live handle or null.
+    let handle = unsafe { remote.as_ref() };
+    with(handle, |r| {
+        // SAFETY: the caller guarantees a NUL-terminated string or null.
+        let name = match unsafe { req_str(name) } {
+            Ok(s) => s,
+            Err(code) => return code,
+        };
+        r.remote.set_name(name);
+        mxr_result_t::MXR_OK
+    })
+}
+
 /// Sets the mesh controller this client announces it follows: the zero uid
 /// for none, and its own uid while it is the controller.
 ///

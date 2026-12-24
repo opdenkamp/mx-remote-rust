@@ -604,6 +604,11 @@ public:
         return std::string(buf);
     }
 
+    /// Changes the name this client advertises, announced at once.
+    mxr_result_t set_name(const char *name) const {
+        return mxr_remote_set_name(h_, name);
+    }
+
     /// Sets the mesh controller this client announces it follows: zero for
     /// none, its own uid while it is the controller.
     mxr_result_t set_mesh_controller(Uid controller) const {
@@ -658,6 +663,20 @@ public:
     std::vector<BayUid> bays(Uid device) const {
         std::vector<mxr_bay_uid_t> raw(mxr_device_bays(h_, device, nullptr, 0));
         trim(raw, raw.empty() ? 0 : mxr_device_bays(h_, device, raw.data(), raw.size()));
+        return std::vector<BayUid>(raw.begin(), raw.end());
+    }
+
+    /// The inputs whose video an output can show, in port order.
+    std::vector<BayUid> available_video_sources(BayUid output) const {
+        std::vector<mxr_bay_uid_t> raw(mxr_available_video_sources(h_, output, nullptr, 0));
+        trim(raw, raw.empty() ? 0 : mxr_available_video_sources(h_, output, raw.data(), raw.size()));
+        return std::vector<BayUid>(raw.begin(), raw.end());
+    }
+
+    /// The inputs whose audio an output can play, each once.
+    std::vector<BayUid> available_audio_sources(BayUid output) const {
+        std::vector<mxr_bay_uid_t> raw(mxr_available_audio_sources(h_, output, nullptr, 0));
+        trim(raw, raw.empty() ? 0 : mxr_available_audio_sources(h_, output, raw.data(), raw.size()));
         return std::vector<BayUid>(raw.begin(), raw.end());
     }
 
@@ -873,6 +892,10 @@ public:
     }
     mxr_result_t bay(BayUid bay, mxr_bay_info_t &out) const {
         return mxr_bay(h_, bay, &out);
+    }
+    /// The power state a command asked for and the unit has not reported yet.
+    mxr_result_t bay_power_transition(BayUid bay, mxr_power_status_t &out) const {
+        return mxr_bay_power_transition(h_, bay, &out);
     }
     mxr_result_t bay_signal_details(BayUid bay, mxr_signal_details_t &out) const {
         return mxr_bay_signal_details(h_, bay, &out);

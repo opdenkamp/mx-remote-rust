@@ -19,12 +19,12 @@ use crate::testing::{bay_config_rec, datagram, hello_payload, stream_rec, uid_n,
 use crate::types::{
     ActionTransmitRequest, AmpZoneSettings, AudioChangeSource, AudioFeatures, BayNameChange,
     EdidProfileChange, EdidRequest, KeyTransmitRequest, MeshOperation, MeshPort, PortMetadataField,
-    PortMetadataStore, StreamKind, UnitNetConfig, V2ipAudioFormat, V2ipDownmix, V2ipDownmixStatus,
-    V2ipDscpConfig, V2ipOutputMode, V2ipPtpMessages, V2ipRoute, V2ipRouteTarget, V2ipStreamSource,
-    V2ipStreamSources, V2ipVlan, SCALING_FLAG_AUTO_SCALING, SCALING_FLAG_MATCH_SOURCE,
-    SCALING_FLAG_MODE_VALID, SCALING_FLAG_OPTIONS2_VALID, SCALING_FLAG_OPTIONS_VALID,
-    SCALING_FLAG_SKIP_420, V2IP_MINUTES_PER_DAY, V2IP_PTP_DOMAIN_MAX, V2IP_VLAN_ID_MAX,
-    VOLUME_UNCHANGED,
+    PortMetadataStore, PowerStatus, StreamKind, UnitNetConfig, V2ipAudioFormat, V2ipDownmix,
+    V2ipDownmixStatus, V2ipDscpConfig, V2ipOutputMode, V2ipPtpMessages, V2ipRoute, V2ipRouteTarget,
+    V2ipStreamSource, V2ipStreamSources, V2ipVlan, SCALING_FLAG_AUTO_SCALING,
+    SCALING_FLAG_MATCH_SOURCE, SCALING_FLAG_MODE_VALID, SCALING_FLAG_OPTIONS2_VALID,
+    SCALING_FLAG_OPTIONS_VALID, SCALING_FLAG_SKIP_420, V2IP_MINUTES_PER_DAY, V2IP_PTP_DOMAIN_MAX,
+    V2IP_VLAN_ID_MAX, VOLUME_UNCHANGED,
 };
 use crate::wire::{
     build_amp_zone_settings, build_v2ip_manual_source_switch, build_video_wall, op, protocol_for,
@@ -6266,7 +6266,11 @@ fn another_senders_stream_ttl_of_0_changes_nothing() {
 /// A unit listing a mesh input on port 3 and a mesh output on port 128, the
 /// units they stand for, and those units' own bays.
 fn mesh_listing() -> (Fixture, BayUid, BayUid, BayUid, BayUid) {
-    let f = Fixture::new();
+    mesh_listing_with(Arc::new(()))
+}
+
+fn mesh_listing_with(handler: Arc<dyn EventHandler>) -> (Fixture, BayUid, BayUid, BayUid, BayUid) {
+    let f = Fixture::with_handler(handler);
     let (listing, tx, rx) = (uid_n(241), uid_n(242), uid_n(243));
     f.everything(listing, 0x2F, "ML0001");
     f.feed(
@@ -6469,6 +6473,61 @@ fn a_mesh_bay_command_goes_to_the_unit_it_stands_for() {
         r.bay(input).map(|b| (b.user_name, b.hidden)),
         Some(("Lounge".to_owned(), Some(true)))
     );
+}
+
+/// The power changes reported, with the bay of each.
+#[derive(Default)]
+struct Powers(Mutex<Vec<(BayUid, PowerStatus)>>);
+
+impl EventHandler for Powers {
+    fn on_power_changed(&self, bay: BayUid, power: PowerStatus) {
+        self.0.lock().expect("test handler").push((bay, power));
+    }
+}
+
+/// A power command is held on the bay it was sent about, which a mesh bay
+/// follows, once it was sent, and until the clock ends it.
+#[test]
+fn a_power_command_shows_on_the_output_and_its_mesh_bay() {
+    let powers = Arc::new(Powers::default());
+    let (f, _, mesh_output, _, output) =
+        mesh_listing_with(Arc::clone(&powers) as Arc<dyn EventHandler>);
+    let r = &f.remote;
+    let taken = || {
+        let mut changes = std::mem::take(&mut *powers.0.lock().expect("test handler"));
+        changes.sort_by_key(|(bay, _)| *bay != output);
+        changes
+    };
+    let transitions = || [output, mesh_output].map(|b| r.bay(b).expect("no bay").power_transition);
+    f.feed(output.device, op::DEV_POWER_CHANGE, &[127, 0]);
+    taken();
+
+    assert!(r.power_on(output).is_err(), "no socket yet");
+    assert_eq!(taken(), [], "a command that was not sent");
+    assert_eq!(transitions(), [None; 2]);
+
+    f.connect();
+    for target in [output, mesh_output] {
+        for (power, byte) in [(PowerStatus::On, 1), (PowerStatus::Off, 0)] {
+            let sent = match power {
+                PowerStatus::On => r.power_on(target),
+                _ => r.power_off(target),
+            };
+            sent.expect("sent");
+            assert_eq!(taken(), [(output, power), (mesh_output, power)]);
+            assert_eq!(transitions(), [Some(power); 2]);
+            f.feed(output.device, op::DEV_POWER_CHANGE, &[127, byte]);
+            assert_eq!(taken(), []);
+            assert_eq!(transitions(), [None; 2]);
+        }
+    }
+
+    r.power_on(output).expect("sent");
+    taken();
+    r.shared
+        .probe_once(Instant::now() + Duration::from_secs(21));
+    let off = PowerStatus::Off;
+    assert_eq!(taken(), [(output, off), (mesh_output, off)]);
 }
 
 /// A route for a mesh output names the unit playing it, and its source in

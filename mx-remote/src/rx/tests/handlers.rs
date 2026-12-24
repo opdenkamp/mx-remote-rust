@@ -370,6 +370,76 @@ fn a_long_connect_frame_names_the_pulse_eight_device_on_the_bay_until_a_short_or
     assert_eq!(h.bay(2).p8_device, None, "disconnected");
 }
 
+/// A unit tests these flags for truth, so 2 is as true as 1.
+#[test]
+fn a_flag_other_than_0_or_1_is_true() {
+    let mut h = bay_state(112);
+    h.feed(op::DEV_CONNECT, &[2, 2]);
+    assert_eq!(h.bay(2).hpd_detected, Some(true));
+    h.feed(op::DEV_POWER_CHANGE, &[2, 2]);
+    assert_eq!(h.bay(2).power_status, Some(PowerStatus::On));
+
+    let mut cables = vec![0u8; 88];
+    cables[2] = 1 << 1;
+    (cables[40], cables[52]) = (1, 2);
+    let pairs = crate::rx::network::parse_modern(&cables)
+        .expect("a report")
+        .cable_status;
+    let normal: Vec<bool> = pairs.iter().map(|p| p.polarity).collect();
+    assert_eq!(normal, [true, true, false, false]);
+}
+
+/// Composed from the layout rather than captured, as is the one after it: they
+/// show what is read, not what an older device sends.
+#[test]
+fn an_old_signal_report_has_its_text_to_the_end() {
+    let mut h = bay_state(113);
+    h.feed(op::DEV_SIGNAL_OLD, b"\x01\x021080p60 \xE9");
+    assert_eq!(h.bay(1).signal_detected, Some(true));
+    assert_eq!(h.bay(1).signal_type.as_deref(), Some("1080p60 é"));
+
+    let before = (h.bay(2).signal_detected, h.bay(2).hpd_detected);
+    h.feed(op::DEV_SIGNAL_OLD, b"\x02\x012160p30");
+    assert_eq!(h.bay(2).signal_type.as_deref(), Some("2160p30"));
+    let after = (h.bay(2).signal_detected, h.bay(2).hpd_detected);
+    assert_eq!(after, before, "this form is for inputs");
+
+    // Nothing is said by a frame without the flag, or of a text not there.
+    h.feed(op::DEV_SIGNAL_OLD, &[1]);
+    assert_eq!(h.bay(1).signal_detected, Some(true));
+    h.feed(op::DEV_SIGNAL_OLD, &[1, 0]);
+    assert_eq!(h.bay(1).signal_detected, Some(false));
+    assert_eq!(h.bay(1).signal_type.as_deref(), Some("1080p60 é"));
+}
+
+/// The later form ends its text with a NUL and has a signal type behind it.
+#[test]
+fn an_old_signal_report_with_a_type_tells_of_a_display() {
+    let mut h = bay_state(114);
+    h.feed(op::DEV_SIGNAL_OLD, b"\x01\x011080p60\0XY");
+    assert_eq!(h.bay(1).signal_detected, Some(true));
+    assert_eq!(h.bay(1).signal_type.as_deref(), Some("1080p60"));
+    assert_ne!(h.bay(2).hpd_detected, Some(true), "port 1 only");
+
+    let before = h.bay(2).signal_detected;
+    h.feed(op::DEV_SIGNAL_OLD, b"\x02\x012160p30\0XY");
+    assert_eq!(h.bay(2).hpd_detected, Some(true));
+    assert_eq!(h.bay(2).signal_detected, before, "a display is no signal");
+    assert_eq!(h.bay(2).signal_type.as_deref(), Some("2160p30"));
+}
+
+/// A frame that stops before its flag says nothing, rather than "no".
+#[test]
+fn a_report_without_its_flag_is_ignored() {
+    let mut h = bay_state(115);
+    h.feed(op::DEV_CONNECT, &[2, 1]);
+    h.feed(op::DEV_CONNECT, &[2]);
+    assert_eq!(h.bay(2).hpd_detected, Some(true));
+    h.feed(op::DEV_POWER_CHANGE, &[2, 1]);
+    h.feed(op::DEV_POWER_CHANGE, &[2]);
+    assert_eq!(h.bay(2).power_status, Some(PowerStatus::On));
+}
+
 #[test]
 fn bay_targeted_handlers_reach_the_bay_they_name() {
     let mut h = bay_state(110);

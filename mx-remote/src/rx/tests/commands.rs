@@ -784,6 +784,22 @@ fn power_save_arrives_in_both_forms() {
 }
 
 #[test]
+fn a_power_save_request_of_another_length_is_ignored() {
+    let mut h = command_device(50);
+    h.sender = h.controller();
+
+    let mut p = uid_n(55).as_bytes().to_vec();
+    p.extend_from_slice(&[1, 1]);
+    for len in [0, 2, 16, 18] {
+        h.feed(op::V2IP_POWER_SAVE, &p[..len]);
+        assert!(
+            !h.saw(|e| matches!(e, Event::PowerSaveRequested { .. })),
+            "{len} bytes were taken"
+        );
+    }
+}
+
+#[test]
 fn a_factory_reset_arrives_in_three_forms() {
     let mut h = command_device(51);
     // Every unit takes these from management only.
@@ -916,15 +932,6 @@ fn a_payload_that_grew_at_the_back_is_still_read() {
         h.saw(|e| matches!(e, Event::EdidRequested { request, .. }
         if request.target == target && request.output)),
         "an EDID request with bytes appended was not read as a request"
-    );
-
-    let mut power = target.as_bytes().to_vec();
-    power.push(1);
-    h.feed(op::V2IP_POWER_SAVE, &grown(&power));
-    assert!(
-        h.saw(|e| matches!(e, Event::PowerSaveRequested { request, .. }
-        if request.target == Some(target) && request.enabled)),
-        "an addressed power-save request with bytes appended lost its target"
     );
 }
 

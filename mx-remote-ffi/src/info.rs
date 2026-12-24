@@ -779,6 +779,38 @@ pub unsafe extern "C" fn mxr_bay_signal_details(
     })
 }
 
+/// Writes the power state a command asked for and the unit behind a bay has not
+/// reported yet, `MXR_POWER_UNKNOWN` with no command under way. `on_bay_update`
+/// announces its start and its end.
+///
+/// # Safety
+///
+/// `remote` is null or a live handle, and `out` points at a writable
+/// [`mxr_power_status_t`].
+#[no_mangle]
+pub unsafe extern "C" fn mxr_bay_power_transition(
+    remote: *const mxr_remote_t,
+    bay: mxr_bay_uid_t,
+    out: *mut mxr_power_status_t,
+) -> mxr_result_t {
+    // SAFETY: the caller guarantees a live handle or null.
+    let handle = unsafe { remote.as_ref() };
+    with(handle, |r| {
+        if out.is_null() {
+            return null_out("power transition");
+        }
+        let Some(info) = r.remote.bay(bay.into()) else {
+            return fail(
+                mxr_result_t::MXR_ERR_NOT_FOUND,
+                &format!("no bay {}", mx_remote::BayUid::from(bay)),
+            );
+        };
+        // SAFETY: checked non-null just above.
+        unsafe { *out = info.power_transition.into() };
+        mxr_result_t::MXR_OK
+    })
+}
+
 /// Fills `out` with the audio a bay's signal report describes.
 ///
 /// Separate from `mxr_bay_signal_details()` because a report can carry video
@@ -935,6 +967,80 @@ pub unsafe extern "C" fn mxr_device_bays(
         };
         // SAFETY: the caller guarantees cap writable elements at out.
         unsafe { copy_into(&info.bays, out, cap) }
+    })
+}
+
+/// Writes the inputs whose video an output can show, in port order, and
+/// returns how many there are: those of its own device, mesh bays included,
+/// that carry video and are not hidden.
+///
+/// It lists what the device has, not what a user is to be offered: an input
+/// stays listed while its unit is offline or advertises no streams, and when
+/// `mxr_bay_filtered()` names its unit. Zero for an input, and until the device
+/// has reported its bays.
+///
+/// Returns the full count even when it exceeds `cap`, so calling with `cap`
+/// zero sizes the buffer.
+///
+/// # Safety
+///
+/// `remote` is null or a live handle, and `out` is null or points at `cap`
+/// writable [`mxr_bay_uid_t`].
+#[no_mangle]
+pub unsafe extern "C" fn mxr_available_video_sources(
+    remote: *const mxr_remote_t,
+    output: mxr_bay_uid_t,
+    out: *mut mxr_bay_uid_t,
+    cap: usize,
+) -> usize {
+    guard(0, || {
+        // SAFETY: the caller guarantees a live handle or null.
+        let Some(r) = (unsafe { remote.as_ref() }) else {
+            fail(
+                mxr_result_t::MXR_ERR_INVALID_ARGUMENT,
+                "the client handle is null",
+            );
+            return 0;
+        };
+        let sources = r.remote.available_video_sources(output.into());
+        // SAFETY: the caller guarantees cap writable elements at out.
+        unsafe { copy_into(&sources, out, cap) }
+    })
+}
+
+/// Writes the inputs whose audio an output can play, and returns how many
+/// there are: as `mxr_available_video_sources()`, with the audio inputs.
+///
+/// An input fed by an output of another device, as an amplifier's by a OneIP
+/// receiver, also brings in what that output can play, listed ahead of the
+/// input itself. Each source is listed once.
+///
+/// Returns the full count even when it exceeds `cap`, so calling with `cap`
+/// zero sizes the buffer.
+///
+/// # Safety
+///
+/// `remote` is null or a live handle, and `out` is null or points at `cap`
+/// writable [`mxr_bay_uid_t`].
+#[no_mangle]
+pub unsafe extern "C" fn mxr_available_audio_sources(
+    remote: *const mxr_remote_t,
+    output: mxr_bay_uid_t,
+    out: *mut mxr_bay_uid_t,
+    cap: usize,
+) -> usize {
+    guard(0, || {
+        // SAFETY: the caller guarantees a live handle or null.
+        let Some(r) = (unsafe { remote.as_ref() }) else {
+            fail(
+                mxr_result_t::MXR_ERR_INVALID_ARGUMENT,
+                "the client handle is null",
+            );
+            return 0;
+        };
+        let sources = r.remote.available_audio_sources(output.into());
+        // SAFETY: the caller guarantees cap writable elements at out.
+        unsafe { copy_into(&sources, out, cap) }
     })
 }
 

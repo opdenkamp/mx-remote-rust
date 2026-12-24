@@ -553,9 +553,14 @@ pub(crate) enum OwnBay<'a> {
     Input {
         name: &'a str,
         signal: Option<&'a V2ipUnitSignal>,
+        hidden: bool,
     },
     Output {
         name: &'a str,
+        signal: Option<&'a V2ipUnitSignal>,
+        hidden: bool,
+        /// Whether it plays a route. It has no signal without one.
+        plays: bool,
         /// The ports of its video and audio source, if it has them.
         route: [Option<u8>; 2],
     },
@@ -567,14 +572,15 @@ const NO_PORT: u16 = 0xFFFF;
 /// The port of the video source of an output that plays nothing.
 const UNROUTED: u16 = 0xFFFE;
 
-/// The port of a OneIP unit's own output, whatever the size of its mesh. Its
-/// own input is port 0, and those of other units follow that.
-const V2IP_OUTPUT_PORT: u8 = 127;
+/// The port of a OneIP unit's own input. Those of other units follow it.
+pub(crate) const V2IP_INPUT_PORT: u8 = 0;
+/// The port of a OneIP unit's own output, whatever the size of its mesh.
+pub(crate) const V2IP_OUTPUT_PORT: u8 = 127;
 
 impl OwnBay<'_> {
     fn port(&self) -> u8 {
         match self {
-            Self::Input { .. } => 0,
+            Self::Input { .. } => V2IP_INPUT_PORT,
             Self::Output { .. } => V2IP_OUTPUT_PORT,
         }
     }
@@ -582,7 +588,7 @@ impl OwnBay<'_> {
     fn signal(&self) -> Option<&V2ipUnitSignal> {
         match self {
             Self::Input { signal, .. } => *signal,
-            Self::Output { .. } => None,
+            Self::Output { signal, plays, .. } => signal.filter(|_| *plays),
         }
     }
 
@@ -594,8 +600,25 @@ impl OwnBay<'_> {
     }
 
     fn status(&self) -> BayStatus {
-        self.signal()
-            .map_or(BayStatus::default(), |_| BayStatus::SIGNAL_DETECTED)
+        let (Self::Input { hidden, .. } | Self::Output { hidden, .. }) = self;
+        let mut status = BayStatus::default();
+        if self.signal().is_some() {
+            status |= BayStatus::SIGNAL_DETECTED;
+        }
+        // A controller shows an output's signal by these two rather than by
+        // the flag above.
+        if let Self::Output { plays, .. } = self {
+            if self.signal().is_some() {
+                status |= BayStatus::HPD_DETECTED;
+            }
+            if !plays {
+                status |= BayStatus::DECODER_DISABLE;
+            }
+        }
+        if *hidden {
+            status |= BayStatus::HIDDEN;
+        }
+        status
     }
 
     /// Appends the signal as text, 14 bytes, and as a type.
@@ -626,7 +649,7 @@ pub(crate) fn build_own_bay_config(bays: &[OwnBay<'_>]) -> Vec<u8> {
     for bay in bays {
         let (mode, sources, fixed, name) = match bay {
             OwnBay::Input { name, .. } => (0, [0, 0], "Input 1", name),
-            OwnBay::Output { name, route } => {
+            OwnBay::Output { name, route, .. } => {
                 (1, route.map(|p| p.unwrap_or(NO_PORT_8)), "Output 1", name)
             }
         };
@@ -688,7 +711,7 @@ pub(crate) fn build_own_signal(bay: &OwnBay<'_>) -> Vec<u8> {
     }
     p[100..102].copy_from_slice(&u16::from(bay.port()).to_le_bytes());
     p[102..106].copy_from_slice(&bay.status().bits().to_le_bytes());
-    if matches!(bay, OwnBay::Output { .. }) {
+    if matches!(bay, OwnBay::Output { plays: true, .. }) {
         p[106..108].copy_from_slice(&MxrSignalType::UNSCALED.to_wire().to_le_bytes());
     }
     p

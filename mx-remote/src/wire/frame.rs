@@ -138,11 +138,11 @@ impl<'a> Frame<'a> {
         self.slice(idx, 1).and_then(|b| b.first().copied())
     }
 
-    /// Reads a byte at `idx` as a boolean. A byte other than 1, and a byte that
-    /// did not arrive, are both false - matching a firmware sender that writes
-    /// exactly 0 or 1.
+    /// Reads a byte at `idx` as a boolean: any value but zero is true, as a
+    /// unit tests one, and a byte that did not arrive is false. A flag a unit
+    /// compares with 1 instead is not read through this.
     pub(crate) fn boolean(&self, idx: usize) -> bool {
-        self.u8(idx) == Some(1)
+        self.u8(idx).is_some_and(|b| b != 0)
     }
 
     /// Reads a little-endian `u16` at `idx`.
@@ -296,6 +296,7 @@ mod tests {
         assert_eq!(f.u32(5), None);
         assert_eq!(f.uid(0), None, "eight payload bytes cannot hold a uid");
         assert!(!f.boolean(8), "a byte that did not arrive is not true");
+        assert!(f.boolean(7), "any value but zero is true");
     }
 
     #[test]

@@ -46,7 +46,7 @@ use std::io;
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -338,7 +338,8 @@ pub struct Config {
     /// [`EventHandler::on_bay_name_change_requested`] with this client's own
     /// uid, the port being 0 for the input and 127 for the output, and an
     /// empty name for the default one. [`Remote::set_v2ip_unit`] with that
-    /// name reports it; until then the old one stays.
+    /// name reports it; until then the old one stays. Hiding a bay goes the
+    /// same way, through [`EventHandler::on_v2ip_unit_hide`].
     ///
     /// [`Remote::new`] refuses it without [`Config::mesh_device`], beside
     /// [`Config::dedicated_controller`], without a [`Config::serial`] of 1 to
@@ -464,12 +465,57 @@ impl Default for Config {
     }
 }
 
+/// The name this client advertises, which can change while a caller holds a
+/// reference to it: a change is appended behind the names before it, and the
+/// last one is current.
+struct Name {
+    value: String,
+    next: OnceLock<Box<Name>>,
+}
+
+impl Name {
+    fn new(value: String) -> Self {
+        Self {
+            value,
+            next: OnceLock::new(),
+        }
+    }
+
+    fn last(&self) -> &Self {
+        let mut at = self;
+        while let Some(next) = at.next.get() {
+            at = next;
+        }
+        at
+    }
+
+    fn current(&self) -> &str {
+        &self.last().value
+    }
+
+    /// Makes `value` current, and returns whether it was not already.
+    fn set(&self, value: &str) -> bool {
+        let mut new = Box::new(Self::new(value.to_owned()));
+        loop {
+            let last = self.last();
+            if last.value == value {
+                return false;
+            }
+            // Another thread may have appended to `last` since.
+            match last.next.set(new) {
+                Ok(()) => return true,
+                Err(back) => new = back,
+            }
+        }
+    }
+}
+
 /// Everything the threads share.
 struct Shared {
     uid: DeviceUid,
     /// [`Config::announce_uid`], or `uid` when unset.
     announce_uid: DeviceUid,
-    name: String,
+    name: Name,
     serial: String,
     version: String,
     mesh_device: bool,
@@ -713,7 +759,7 @@ impl Remote {
             shared: Arc::new(Shared {
                 uid,
                 announce_uid: config.announce_uid.unwrap_or(uid),
-                name,
+                name: Name::new(name),
                 serial,
                 version,
                 mesh_device: config.mesh_device,
@@ -880,7 +926,18 @@ impl Remote {
 
     /// The name this client advertises.
     pub fn name(&self) -> &str {
-        &self.shared.name
+        self.shared.name.current()
+    }
+
+    /// Changes the name this client advertises, [`Config::name`] until then.
+    /// A change is announced at once when running.
+    ///
+    /// A hello carries the first 16 characters. Every name set is kept until
+    /// this client is dropped, as [`Remote::name`] lends it out.
+    pub fn set_name(&self, name: &str) {
+        if self.shared.name.set(name) {
+            self.shared.announce();
+        }
     }
 
     /// The serial number this client advertises.
@@ -1022,6 +1079,30 @@ impl Remote {
     /// the audio stream.
     pub fn bay_by_stream_ip(&self, ip: Ipv4Addr, audio: bool) -> Option<BayUid> {
         self.shared.read(|state| state.bay_by_stream_ip(ip, audio))
+    }
+
+    /// The inputs whose video the output `output` can show, in port order:
+    /// those of its own device, mesh bays included, that carry video and are
+    /// not hidden.
+    ///
+    /// It lists what the device has, not what a user is to be offered: an
+    /// input stays listed while its unit is offline or advertises no streams,
+    /// and when [`BayInfo::filtered`] names its unit. Empty for an input, and
+    /// until the device has reported its bays.
+    pub fn available_video_sources(&self, output: BayUid) -> Vec<BayUid> {
+        self.shared
+            .read(|state| state.available_sources(output, false))
+    }
+
+    /// The inputs whose audio the output `output` can play: as
+    /// [`Remote::available_video_sources`], with the audio inputs.
+    ///
+    /// An input fed by an output of another device, as an amplifier's by a
+    /// OneIP receiver, also brings in what that output can play, listed ahead
+    /// of the input itself. Each source is listed once.
+    pub fn available_audio_sources(&self, output: BayUid) -> Vec<BayUid> {
+        self.shared
+            .read(|state| state.available_sources(output, true))
     }
 
     /// The OneIP streams a device advertises.
@@ -1710,7 +1791,7 @@ impl Shared {
     fn announce(&self) {
         let payload = build_hello(
             self.announced_protocol(),
-            &self.name,
+            self.name.current(),
             &self.serial,
             &self.version,
             self.features().bits(),
@@ -1733,7 +1814,7 @@ impl Shared {
         }
         let only_announced = build_hello(
             self.announced_protocol(),
-            &self.name,
+            self.name.current(),
             &self.serial,
             &self.version,
             announced_only(self.features()).bits(),
@@ -1901,6 +1982,7 @@ impl Shared {
             for device in state.devices.values_mut() {
                 device.check_online(now, ev);
                 device.check_proxy(now, ev);
+                device.check_powers(now, ev);
                 // Re-tested here rather than only where a frame lands: a device
                 // stops waiting for its links on the clock alone, and no frame
                 // arrives to announce that.

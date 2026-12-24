@@ -113,7 +113,7 @@ pub(super) fn bay_config(state: &mut State, rx: &Rx<'_>, ev: &mut Vec<Event>) {
 }
 
 pub(super) fn connect_status(state: &mut State, rx: &Rx<'_>, ev: &mut Vec<Event>) {
-    let Some(port) = rx.frame.u8(0) else {
+    let (Some(port), Some(_)) = (rx.frame.u8(0), rx.frame.u8(1)) else {
         return;
     };
     let status = if rx.frame.boolean(1) {
@@ -157,8 +157,38 @@ fn p8_model_info(m: &[u8]) -> P8ModelInfo {
     }
 }
 
+/// Applies a `DEV_SIGNAL_OLD` report, which older matrices send where later
+/// firmware sends `BAY_SIGNAL_STATUS`: the port, a flag, and the signal as
+/// text. Without a text the one held stays.
+///
+/// The text runs to the end of the frame, or in a later form to a NUL with a
+/// signal type behind it, which is not read. The flag is the signal on an
+/// input. On an output it is a display being there in the later form; the other
+/// is sent for inputs alone, so its flag is left out there.
+pub(super) fn signal_old(state: &mut State, rx: &Rx<'_>, ev: &mut Vec<Event>) {
+    let p = rx.frame.payload();
+    let (Some(port), Some(_)) = (rx.frame.u8(0), rx.frame.u8(1)) else {
+        return;
+    };
+    let status = if rx.frame.boolean(1) {
+        ConnectStatus::Connected
+    } else {
+        ConnectStatus::Disconnected
+    };
+    let text = p.get(2..).unwrap_or_default();
+    if let Some(bay) = state.bay_mut(BayUid::new(rx.sender(), u16::from(port))) {
+        if bay.is_input() || text.contains(&0) {
+            bay.apply_connect_status(status, ev);
+        }
+        let text = cstr(text);
+        if !text.is_empty() {
+            bay.set_signal_type(text, ev);
+        }
+    }
+}
+
 pub(super) fn power_change(state: &mut State, rx: &Rx<'_>, ev: &mut Vec<Event>) {
-    let Some(port) = rx.frame.u8(0) else {
+    let (Some(port), Some(_)) = (rx.frame.u8(0), rx.frame.u8(1)) else {
         return;
     };
     let power = if rx.frame.boolean(1) {
@@ -167,7 +197,7 @@ pub(super) fn power_change(state: &mut State, rx: &Rx<'_>, ev: &mut Vec<Event>) 
         PowerStatus::Off
     };
     if let Some(bay) = state.bay_mut(BayUid::new(rx.sender(), u16::from(port))) {
-        bay.set_power_status(power, ev);
+        bay.report_power(power, rx.timestamp, ev);
     }
 }
 
@@ -948,7 +978,7 @@ pub(super) fn v2ip_device_configuration(state: &mut State, rx: &Rx<'_>, ev: &mut
 }
 
 /// The length of a hide: uid, port and flag, padded to a multiple of eight.
-const BAY_HIDE_SIZE: usize = 24;
+pub(super) const BAY_HIDE_SIZE: usize = 24;
 
 pub(super) fn bay_hide(state: &mut State, rx: &Rx<'_>, ev: &mut Vec<Event>) {
     // A unit takes it only from management, and only with its padding.
@@ -980,7 +1010,7 @@ const BAY_STATUS_RECORD: usize = 32;
 pub(super) fn bay_status(state: &mut State, rx: &Rx<'_>, ev: &mut Vec<Event>) {
     // Whole records only; a unit ignores bytes behind the last.
     for record in rx.frame.payload().chunks_exact(BAY_STATUS_RECORD) {
-        bay_status_record(state, rx.sender(), record, ev);
+        bay_status_record(state, rx.sender(), record, rx.timestamp, ev);
     }
 }
 
@@ -989,7 +1019,13 @@ pub(super) fn bay_status(state: &mut State, rx: &Rx<'_>, ev: &mut Vec<Event>) {
 /// `mxr_bay_status.local_bay` is an `mbay_port_id`, so it is a `u16` at 0.
 /// Reading its high byte at 1 yields zero for every real port and finds no bay
 /// at all.
-fn bay_status_record(state: &mut State, sender: DeviceUid, record: &[u8], ev: &mut Vec<Event>) {
+fn bay_status_record(
+    state: &mut State,
+    sender: DeviceUid,
+    record: &[u8],
+    now: std::time::Instant,
+    ev: &mut Vec<Event>,
+) {
     let Some(port) = record.get(..2).map(|_| u16_at(record, 0)) else {
         return;
     };
@@ -1015,7 +1051,7 @@ fn bay_status_record(state: &mut State, sender: DeviceUid, record: &[u8], ev: &m
         if let Some(features) = features {
             bay.features = crate::wire::BayFeatures::from_bits(features);
         }
-        bay.apply_bay_status(status, ev);
+        bay.apply_bay_status(status, now, ev);
         // A OneIP source reporting a signal describes it in its own detailed
         // report, which carries the frame rate this field has no room for.
         if !status.has(BayStatus::SIGNAL_DETECTED) || !is_v2ip {
