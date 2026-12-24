@@ -94,6 +94,13 @@ macro_rules! events {
             /// Fired after every bay-level event above.
             fn on_bay_update(&self, bay: BayUid) {}
 
+            /// Reading the source addresses of hellos
+            /// ([`Config::capture_hello_mac`](crate::Config::capture_hello_mac))
+            /// failed and stopped: each [`DeviceInfo::mac`](crate::DeviceInfo::mac)
+            /// keeps its value until [`Remote::start`](crate::Remote::start)
+            /// opens it again.
+            fn on_hello_capture_stopped(&self, error: &std::io::Error) {}
+
             /// A frame on the mesh, whole, for a caller relaying the mesh
             /// elsewhere ([`crate::raw`]).
             ///

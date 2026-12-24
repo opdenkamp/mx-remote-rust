@@ -56,6 +56,18 @@ enum Egress {
     Interface { name: String, index: u32 },
 }
 
+impl Egress {
+    /// Where a broadcast by this interface goes: its subnet's broadcast
+    /// address, or the limited one when it has no address and so no subnet.
+    /// The socket is pinned to such an interface, so it leaves by no other.
+    fn broadcast(&self) -> io::Result<Ipv4Addr> {
+        match self {
+            Self::Address(ip) => netif::broadcast_address(*ip),
+            Self::Interface { .. } => Ok(Ipv4Addr::BROADCAST),
+        }
+    }
+}
+
 /// One bound socket, the address it sends to, and the path that is.
 #[derive(Debug)]
 struct Endpoint {
@@ -329,16 +341,16 @@ impl Conn {
     }
 
     /// Binds both endpoints a unit has: the discovery group on its port, and
-    /// `broadcast` on `broadcast_port`, on the interface selected as
-    /// [`Conn::open`] selects it.
+    /// the selected interface's broadcast address on `broadcast_port`. The
+    /// interface is selected as [`Conn::open`] selects it.
     pub(crate) fn open_both(
-        broadcast: Ipv4Addr,
         broadcast_port: u16,
         local_ip: Option<Ipv4Addr>,
         interface: Option<&str>,
     ) -> io::Result<Self> {
         let egress = egress_for(local_ip, interface)?;
         let arrival = arrival_for(local_ip, interface)?;
+        let broadcast = egress.broadcast()?;
         Ok(Self {
             primary: Endpoint::open(MULTICAST_IP, MULTICAST_PORT, &egress, arrival)?,
             secondary: Some(Endpoint::open(broadcast, broadcast_port, &egress, arrival)?),
@@ -526,7 +538,7 @@ impl Announcer {
             self.bound = None;
             return Ok(0);
         };
-        let broadcast = netif::broadcast_address(Some(address))?;
+        let broadcast = netif::broadcast_address(address)?;
         let socket = self.socket_for(address)?;
         let mut sent = 0;
         for r in reach {

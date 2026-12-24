@@ -113,6 +113,12 @@ impl Capture {
         Ok(Self { socket })
     }
 
+    /// A capture reading from `socket` instead.
+    #[cfg(test)]
+    pub(crate) fn over(socket: socket2::Socket) -> Self {
+        Self { socket }
+    }
+
     /// Waits for one frame, and reports the index of the interface it was
     /// taken on. `Ok(None)` is the timeout expiring.
     pub(crate) fn recv<'a>(&self, buf: &'a mut [u8]) -> io::Result<Option<(&'a [u8], u32)>> {

@@ -46,7 +46,7 @@ impl LogoServer {
     /// selected interface's address when one is selected, so listening there
     /// alone keeps every other network away from the images.
     /// [`Ipv4Addr::UNSPECIFIED`] listens on every interface, for a client
-    /// with no interface selected, or one selected that has no address.
+    /// with no interface selected.
     pub(super) fn start(address: Ipv4Addr, port: u16) -> io::Result<Self> {
         #[cfg(test)]
         crate::wire::loopback_only(address);

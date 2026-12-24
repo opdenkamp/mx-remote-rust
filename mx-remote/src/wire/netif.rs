@@ -159,35 +159,39 @@ fn named(name: &str) -> Option<Interface> {
     every.into_iter().find(|i| i.name == name)
 }
 
-/// The directed broadcast address of the interface holding `local`, or of the
-/// first interface when `local` is `None`.
+/// The directed broadcast address of the interface holding `local`.
 ///
 /// Directed rather than 255.255.255.255 so that the frame leaves by the chosen
 /// interface: a limited broadcast is routed by the host, which puts it back
 /// under exactly the decision naming an interface was meant to settle.
-pub(crate) fn broadcast_address(local: Option<Ipv4Addr>) -> io::Result<Ipv4Addr> {
-    match local {
-        Some(want) => every_interface().into_iter().find(|i| i.address == want),
-        None => interfaces().into_iter().next(),
-    }
-    .map(|i| {
-        let (a, m) = (i.address.octets(), i.netmask.octets());
-        Ipv4Addr::new(a[0] | !m[0], a[1] | !m[1], a[2] | !m[2], a[3] | !m[3])
-    })
-    .ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::AddrNotAvailable,
-            "no interface to derive a broadcast address from",
-        )
-    })
+pub(crate) fn broadcast_address(local: Ipv4Addr) -> io::Result<Ipv4Addr> {
+    every_interface()
+        .into_iter()
+        .find(|i| i.address == local)
+        .map(|i| {
+            let (a, m) = (i.address.octets(), i.netmask.octets());
+            Ipv4Addr::new(a[0] | !m[0], a[1] | !m[1], a[2] | !m[2], a[3] | !m[3])
+        })
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::AddrNotAvailable,
+                format!("no interface holds {local}"),
+            )
+        })
 }
 
 /// The kernel index of the named interface.
+///
+/// The enumeration lists addresses, so it misses an interface without one.
+/// Linux, where such an interface can be used, is asked for it by name.
 pub(crate) fn index_of(name: &str) -> io::Result<u32> {
-    named(name).and_then(|i| i.index).ok_or_else(|| {
+    let index = named(name).and_then(|i| i.index);
+    #[cfg(target_os = "linux")]
+    let index = index.or_else(|| nix::net::if_::if_nametoindex(name).ok());
+    index.ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::NotFound,
-            format!("no interface named {name:?}"),
+            format!("no interface named {name:?}, or it has no IPv4 address"),
         )
     })
 }

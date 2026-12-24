@@ -1493,6 +1493,37 @@ fn a_hello_captured_on_another_interface_is_ignored() {
     assert_eq!(seen(&remote), Some(MacAddress(mac)));
 }
 
+/// A capture that fails ends its thread and tells the handler once.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_capture_that_fails_is_reported() {
+    #[derive(Default)]
+    struct Stopped(Mutex<Vec<std::io::ErrorKind>>);
+    impl EventHandler for Stopped {
+        fn on_hello_capture_stopped(&self, error: &std::io::Error) {
+            self.0.lock().expect("test handler").push(error.kind());
+        }
+    }
+    let stopped = Arc::new(Stopped::default());
+    let remote = Remote::new(
+        Config {
+            uid: Some(uid_n(246)),
+            ..Config::default()
+        },
+        Arc::clone(&stopped) as Arc<dyn EventHandler>,
+    )
+    .expect("a client given its own uid reads nothing from disk");
+    // A socket that is not connected refuses a read at once.
+    let socket = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None)
+        .expect("no socket");
+    let capture = crate::wire::Capture::over(socket);
+    remote.shared.capture_loop(&capture);
+    assert_eq!(
+        *stopped.0.lock().expect("test handler"),
+        [std::io::ErrorKind::NotConnected]
+    );
+}
+
 /// The port [`a_hello_captured_on_another_interface_is_ignored`] binds,
 /// which no other test sends to.
 #[cfg(target_os = "linux")]
@@ -1548,6 +1579,31 @@ fn the_followed_controller_reaches_the_receive_path() {
     assert_eq!(lock(&remote.shared.state).mesh_controller, uid_n(3));
     remote.set_mesh_controller(DeviceUid::ZERO);
     assert_eq!(lock(&remote.shared.state).mesh_controller, DeviceUid::ZERO);
+}
+
+/// Images are offered on the selected interface alone, and on no network when
+/// it has no address. With none selected, every address offers them.
+#[test]
+fn images_stay_off_other_networks_than_the_selected() {
+    let listens_on = |interface: Option<&str>, local_ip| {
+        super::Network {
+            target_ip: None,
+            port: None,
+            local_ip,
+            interface: interface.map(str::to_owned),
+            announce_interfaces: Vec::new(),
+        }
+        .listen_address()
+    };
+    let address = Ipv4Addr::new(10, 9, 0, 1);
+    assert_eq!(listens_on(None, None), Ipv4Addr::UNSPECIFIED);
+    assert_eq!(listens_on(None, Some(address)), address);
+    let without_address = Some("mxr-absent0");
+    assert_eq!(listens_on(without_address, None), Ipv4Addr::LOCALHOST);
+    assert_eq!(
+        listens_on(without_address, Some(address)),
+        Ipv4Addr::LOCALHOST
+    );
 }
 
 /// A client always runs both endpoints a unit has; only a test or

@@ -230,7 +230,9 @@ it is composed in that layout.
 **No test reaches past loopback.** A test client sends hellos and discovers and
 joins groups, and off loopback every unit on the LAN acts on them. In the test
 build every socket path panics on an address, interface or destination off
-loopback; name 127.0.0.1 and never the host's choice.
+loopback; name 127.0.0.1 and never the host's choice. The tests in
+`mx-remote/tests` are built without that guard: they open a client only inside a
+network namespace of their own, and check that they are in one first.
 
 **A prose claim about the wire has no failing state.** Nothing in the suite
 contradicts a doc comment that states the wrong thing, it survives every sweep,

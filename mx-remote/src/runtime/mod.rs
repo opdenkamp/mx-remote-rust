@@ -237,7 +237,10 @@ pub struct Config {
     /// [`Config::local_ip`], and confining what is taken as it does.
     ///
     /// An interface with no address of its own - a tagged VLAN - can only be
-    /// named this way, and only on Linux.
+    /// named this way, and only on Linux. Broadcasts then go to
+    /// 255.255.255.255 by that interface. The host does not know the subnet's
+    /// broadcast address there, so of what units send it takes the multicast
+    /// alone.
     pub interface: Option<String>,
     /// Interfaces, by name, this client only announces itself on: each hello
     /// goes there to both endpoints a unit has, from a socket that is never
@@ -300,7 +303,8 @@ pub struct Config {
     /// picks a free one when the first sync with images is sent.
     ///
     /// It listens on the selected interface's address, or on every address
-    /// when none is selected or the selected one has none.
+    /// when none is selected. No unit can fetch them by a selected interface
+    /// that has no address, so then it listens on loopback alone.
     pub logo_port: Option<u16>,
     /// Announce this client as a mesh device rather than a management
     /// application.
@@ -361,6 +365,7 @@ pub struct Config {
     /// taking a copy of every IPv4 frame on every interface, which
     /// [`Remote::start`] fails without. Linux only, and it needs
     /// `CAP_NET_RAW`. Only a hello to one of this client's own ports counts.
+    /// [`EventHandler::on_hello_capture_stopped`] tells when it fails later.
     pub capture_hello_mac: bool,
     /// Announce this client as a dedicated mesh controller, one without bays
     /// of its own such as a router: right after its hello to every unit, at
@@ -602,15 +607,26 @@ impl Network {
         }
     }
 
-    /// The address the overlay sync image server listens on: the selected
-    /// interface's, or every address when none is selected or the selected
-    /// one has none.
-    fn listen_address(&self) -> Ipv4Addr {
+    /// The selected interface's address, `None` when none is selected or the
+    /// selected one has none.
+    fn selected_address(&self) -> Option<Ipv4Addr> {
         match &self.interface {
             Some(name) => crate::wire::address_of(name),
             None => self.local_ip,
         }
-        .unwrap_or(Ipv4Addr::UNSPECIFIED)
+    }
+
+    /// The address the overlay sync image server listens on: the selected
+    /// interface's, or every address when none is selected.
+    ///
+    /// Loopback for a selected interface without an address: no unit there
+    /// can reach a server, and every address would offer the images to the
+    /// host's other networks.
+    fn listen_address(&self) -> Ipv4Addr {
+        self.selected_address().unwrap_or(match self.interface {
+            Some(_) => Ipv4Addr::LOCALHOST,
+            None => Ipv4Addr::UNSPECIFIED,
+        })
     }
 
     /// A send-only socket on each interface this client only announces itself
@@ -638,18 +654,11 @@ impl Network {
     fn open(&self) -> io::Result<Conn> {
         match self.plan() {
             Plan::One(ip, port) => Conn::open(ip, port, self.local_ip, self.interface.as_deref()),
-            Plan::Both => {
-                let broadcast = crate::wire::broadcast_address(
-                    self.local_ip
-                        .or_else(|| self.interface.as_deref().and_then(crate::wire::address_of)),
-                )?;
-                Conn::open_both(
-                    broadcast,
-                    crate::wire::BROADCAST_PORT,
-                    self.local_ip,
-                    self.interface.as_deref(),
-                )
-            }
+            Plan::Both => Conn::open_both(
+                crate::wire::BROADCAST_PORT,
+                self.local_ip,
+                self.interface.as_deref(),
+            ),
         }
     }
 }
@@ -1713,15 +1722,18 @@ impl Shared {
         self.note_link_frame_on(frame, &ports);
     }
 
-    /// Reads captured frames until the client is closing or the capture
-    /// fails.
+    /// Reads captured frames until the client is closing, or the capture
+    /// fails and the handler is told.
     fn capture_loop(&self, capture: &Capture) {
         let mut buf = vec![0u8; RECV_BUFFER];
         while !self.closing.load(Ordering::SeqCst) {
             match capture.recv(&mut buf) {
                 Ok(Some((frame, index))) => self.note_link_frame(frame, index),
                 Ok(None) => {}
-                Err(_) => break,
+                Err(e) => {
+                    self.handler.on_hello_capture_stopped(&e);
+                    break;
+                }
             }
         }
     }

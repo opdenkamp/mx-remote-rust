@@ -694,7 +694,11 @@ impl Remote {
     fn receiver_for(&self, unit: DeviceUid) -> Receiver {
         #[cfg(feature = "proxy")]
         if self.shared.through_proxy {
-            let address = lock(&self.shared.network).listen_address();
+            // The controller is reached by the host's routes, not by the
+            // interface selected.
+            let address = lock(&self.shared.network)
+                .selected_address()
+                .unwrap_or(Ipv4Addr::UNSPECIFIED);
             let relay = open_relay(address, POLL).ok();
             let shared = Arc::downgrade(&self.shared);
             let on_last_close = Box::new(move || {

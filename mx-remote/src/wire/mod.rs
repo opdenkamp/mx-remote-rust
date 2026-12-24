@@ -75,7 +75,7 @@ pub(crate) use frame::{Frame, DEVICE_NAME_LEN, FW_VERSION_LEN};
 pub(crate) use frame::{HEADER_LEN, MAGIC};
 pub(crate) use link::{udp_in_ethernet, Capture};
 pub(crate) use mesh::*;
-pub(crate) use netif::{address_of, broadcast_address, host_addresses};
+pub(crate) use netif::{address_of, host_addresses};
 pub(crate) use opcode::{audio_sub, mv_sub, op, Opcode};
 pub(crate) use osd::*;
 pub(crate) use payload::*;
