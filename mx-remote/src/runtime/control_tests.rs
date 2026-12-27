@@ -8533,6 +8533,48 @@ fn a_report_confirming_an_aes67_command_is_taken_at_once() {
     assert_eq!(taken(), before, "a report undid another command");
 }
 
+/// Links are taken right after an AES67 command, in a links report and in a
+/// features report otherwise ignored: no AES67 command touches one.
+#[test]
+fn an_aes67_command_holds_back_no_links() {
+    let f = Fixture::new();
+    let uid = uid_n(72);
+    f.everything(uid, 0x2B, "AE0011");
+    f.connect();
+    report_aes67_tree(&f, uid, Some(0b1_0000));
+    f.remote.set_aes67_output_export(uid, true).expect("sent");
+    let before = f.remote.audio_reported(uid);
+    let link = |to: DeviceUid| {
+        let mut l = vec![1, 0, 0, 0, 0, 3, 0, 0];
+        l.extend_from_slice(to.as_bytes());
+        l
+    };
+    let linked = || {
+        let eps = f.remote.audio_endpoints(uid).expect("a tree");
+        eps.get(0).expect("endpoint 0").linked_device
+    };
+
+    let mut links = vec![0u8; 20];
+    links[0] = 5;
+    links[4..20].copy_from_slice(uid.as_bytes());
+    links.extend(link(uid_n(73)));
+    f.feed(uid, op::V2IP_AUDIO, &links);
+    assert_eq!(linked(), uid_n(73), "a links report was ignored");
+
+    let mut p = vec![0u8; 68];
+    p[4..20].copy_from_slice(uid.as_bytes());
+    p[28] = 2;
+    p[37] = 1;
+    p[44..48].copy_from_slice(&AudioFeatures::OUTPUT.bits().to_le_bytes());
+    p[52] = 0xFF;
+    p[53] = 6;
+    p[60] = 0b1_0000;
+    p.extend(link(uid_n(74)));
+    f.feed(uid, op::V2IP_AUDIO, &p);
+    assert_eq!(f.remote.audio_reported(uid), before, "the report was taken");
+    assert_eq!(linked(), uid_n(74), "its links were ignored");
+}
+
 /// Past 500 ms a report not showing the AES67 command is taken: the unit did
 /// not act on it.
 #[test]

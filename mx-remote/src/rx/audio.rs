@@ -253,11 +253,16 @@ pub(super) fn audio(state: &mut State, rx: &Rx<'_>, ev: &mut Vec<Event>) {
             };
             let eps = endpoints(rx, stride);
             let shown = |change: Aes67Change| eps.aes67().is_some_and(|e| change.shown_by(e));
-            if aes67_awaited.is_some_and(|change| !shown(change)) {
-                return;
-            }
+            let ignored = aes67_awaited.is_some_and(|change| !shown(change));
             let links = links_at.and_then(|at| links(rx, at));
             if let Some(device) = state.device_mut(sender) {
+                // No AES67 command touches a link, so those still count.
+                if ignored {
+                    if let Some(links) = links {
+                        device.apply_audio_links(&links);
+                    }
+                    return;
+                }
                 if count > 0 {
                     device.audio_legacy = Some(stride == ENTRY_SIZE_LEGACY);
                 }
