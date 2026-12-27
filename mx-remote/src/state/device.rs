@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use crate::event::Event;
 use crate::types::{
-    Aes67Export, AmpDolbySettings, AudioChangeSource, AudioEndpoints, AudioFeatures, AudioLink,
+    Aes67Change, AmpDolbySettings, AudioChangeSource, AudioEndpoints, AudioFeatures, AudioLink,
     DeviceStatus, DeviceV2ipDetails, DeviceV2ipSink, FirmwareVersion, MeshConfigDigest,
     MeshControllerReport, MeshReplaceUnits, MultiviewerStatus, NetworkPortStatus, OsdMessage,
     OsdSync, OsdSyncReport, RcSettings, TimeZone, TopologyEntry, UnitStatus, V2ipDeviceSettings,
@@ -251,8 +251,15 @@ pub(crate) struct Device {
     /// Whether the device's audio module uses the layout of released firmware
     /// up to 4.4.2, as its own features report showed; `None` before one.
     pub(crate) audio_legacy: Option<bool>,
-    /// When this client last sent the device an audio command.
+    /// When this client last sent the device an audio command other than an
+    /// AES67 one.
     pub(crate) audio_commanded: Option<Instant>,
+    /// When this client last sent the device an AES67 command, and what that
+    /// and any shortly before it set.
+    pub(crate) aes67_commanded: Option<(Instant, Aes67Change)>,
+    /// Whether the AES67 export was dropped because the device may have
+    /// restarted, and not reported since.
+    pub(crate) aes67_dropped: bool,
     /// When the device's audio features report was last taken.
     pub(crate) audio_reported: Option<Instant>,
     pub(crate) multiviewer: Option<MultiviewerStatus>,
@@ -323,6 +330,8 @@ impl Device {
             rc_settings: None,
             audio_legacy: None,
             audio_commanded: None,
+            aes67_commanded: None,
+            aes67_dropped: false,
             audio_reported: None,
             audio_select: None,
             firmware: BTreeMap::new(),
@@ -1692,6 +1701,7 @@ impl Device {
             current.same_tree(&endpoints) && current.same_status(&endpoints)
         });
         self.audio = Some(endpoints);
+        self.aes67_dropped = false;
         self.attach_audio_endpoints(ev);
         if same {
             return;
@@ -1763,14 +1773,50 @@ impl Device {
         }
     }
 
-    /// Holds a sent AES67 export setting as the device's until it reports its
-    /// endpoints again.
-    pub(crate) fn hold_aes67(&mut self, export: Aes67Export, ev: &mut Vec<Event>) {
+    /// Notes an AES67 command sent at `at`, and holds what it set as the
+    /// device's export until it reports its endpoints again. `window` is how
+    /// long an earlier command still counts as unanswered.
+    ///
+    /// An export dropped while the frame went out stays dropped.
+    pub(crate) fn hold_aes67(
+        &mut self,
+        change: Aes67Change,
+        at: Instant,
+        window: Duration,
+        ev: &mut Vec<Event>,
+    ) {
+        let unanswered = self
+            .aes67_commanded
+            .filter(|(sent, _)| at.saturating_duration_since(*sent) < window);
+        let all = unanswered.map_or(change, |(_, earlier)| earlier.then(change));
+        self.aes67_commanded = Some((at, all));
         let Some(audio) = self.audio.as_mut() else {
             return;
         };
-        if audio.aes67() != Some(export) {
-            audio.set_aes67(export);
+        let Some(current) = audio.aes67() else {
+            return;
+        };
+        let mut held = current;
+        change.apply(&mut held);
+        if held != current {
+            audio.set_aes67(held);
+            ev.push(Event::AudioEndpointsChanged {
+                device: self.uid,
+                endpoints: audio.clone(),
+            });
+        }
+    }
+
+    /// Drops the AES67 export of a device that may have restarted: its
+    /// controller's mark is gone, so a flow last reported unencrypted may be
+    /// encrypted now.
+    pub(crate) fn drop_aes67(&mut self, ev: &mut Vec<Event>) {
+        self.aes67_commanded = None;
+        let Some(audio) = self.audio.as_mut() else {
+            return;
+        };
+        if audio.drop_aes67().is_some() {
+            self.aes67_dropped = true;
             ev.push(Event::AudioEndpointsChanged {
                 device: self.uid,
                 endpoints: audio.clone(),

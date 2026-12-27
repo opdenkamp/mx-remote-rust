@@ -328,7 +328,9 @@ events! {
         /// A multiviewer reported its state.
         MultiviewerStatusChanged => on_multiviewer_status_changed(status: MultiviewerStatus);
         /// The device reported a different audio endpoint tree, or an
-        /// endpoint's status changed.
+        /// endpoint's status or its AES67 export changed, or that export was
+        /// dropped because the device may have restarted
+        /// ([`AudioEndpoints::aes67`]).
         AudioEndpointsChanged => on_audio_endpoints_changed(endpoints: AudioEndpoints);
         /// The device reported its mesh master for the first time, or a
         /// different one, or flagged lost settings differently

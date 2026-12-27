@@ -15,6 +15,7 @@ use std::net::Ipv4Addr;
 use std::sync::{Arc, Mutex};
 
 use crate::event::EventHandler;
+use crate::rx::AUDIO_WRITE_GUARD;
 use crate::testing::{bay_config_rec, datagram, hello_payload, stream_rec, uid_n, vlan_block, Cfg};
 use crate::types::{
     ActionTransmitRequest, AmpZoneSettings, AudioChangeSource, AudioFeatures, BayNameChange,
@@ -8463,6 +8464,144 @@ fn an_aes67_output_export_sets_the_controllers_mark_alone() {
     let frame = f.tap.frames().pop().expect("nothing reached the gate");
     assert_eq!(&frame[HEADER_LEN + 24..HEADER_LEN + 28], &[0, 0, 0, 0]);
     assert_eq!(held(), 0b1_0001, "the unmark touched the installer's mark");
+}
+
+/// Moves the last AES67 command to `uid` 500 ms back.
+fn age_aes67_command(f: &Fixture, uid: DeviceUid) {
+    let mut state = lock(&f.remote.shared.state);
+    let device = state.device_mut(uid).expect("registered");
+    let (at, _) = device.aes67_commanded.as_mut().expect("a command sent");
+    *at -= Duration::from_millis(500);
+}
+
+/// Right after an AES67 command only a report showing what it set is taken:
+/// for the controller's mark, one no longer waiting for it either. Bit 7 is
+/// the waiting flag, bit 4 the support flag, bit 3 the mark and bit 2 clear.
+#[test]
+fn a_report_confirming_an_aes67_command_is_taken_at_once() {
+    let f = Fixture::new();
+    let uid = uid_n(69);
+    f.everything(uid, 0x2B, "AE0008");
+    f.connect();
+    let flags = || {
+        let eps = f.remote.audio_endpoints(uid).expect("a tree");
+        eps.aes67().expect("an export").flags.bits()
+    };
+    let taken = || f.remote.audio_reported(uid);
+
+    report_aes67_tree(&f, uid, Some(0b1001_0000));
+    assert_eq!(flags(), Aes67Flags::OUTPUT_EXPORT_WAITING.bits() | 0b1_0000);
+    f.remote.set_aes67_output_export(uid, true).expect("sent");
+    let before = taken();
+    report_aes67_tree(&f, uid, Some(0b1_0000));
+    assert_eq!(flags(), 0b1001_1000, "an older report undid the mark");
+    assert_eq!(taken(), before);
+    report_aes67_tree(&f, uid, Some(0b1_1110));
+    assert_eq!(flags(), 0b1_1110, "the confirmation was dropped");
+    assert_ne!(taken(), before);
+
+    // Unset is what the waiting unit reported already.
+    age_aes67_command(&f, uid);
+    report_aes67_tree(&f, uid, Some(0b1001_0000));
+    f.remote.set_aes67_output_export(uid, false).expect("sent");
+    let before = taken();
+    report_aes67_tree(&f, uid, Some(0b1001_0000));
+    assert_eq!(taken(), before, "a unit still waiting counted as answered");
+    report_aes67_tree(&f, uid, Some(0b1_0000));
+    assert_eq!(flags(), 0b1_0000, "the confirmation was dropped");
+
+    // Two commands on their way: a report has to show both.
+    age_aes67_command(&f, uid);
+    f.remote.set_aes67_export(uid, true).expect("sent");
+    f.remote.set_aes67_offset(uid, 2000).expect("sent");
+    let before = taken();
+    report_aes67_tree(&f, uid, Some(0b1_0001));
+    assert_eq!(taken(), before, "a report without the offset was taken");
+    f.remote.set_aes67_offset(uid, 0).expect("sent");
+    report_aes67_tree(&f, uid, Some(0b1_0000));
+    assert_eq!(taken(), before, "a report without the mark was taken");
+    report_aes67_tree(&f, uid, Some(0b1_0001));
+    assert_ne!(taken(), before, "a report with both was dropped");
+
+    // Another audio command as recent still blocks every report.
+    lock(&f.remote.shared.state)
+        .device_mut(uid)
+        .expect("registered")
+        .audio_commanded = Some(Instant::now());
+    let before = taken();
+    report_aes67_tree(&f, uid, Some(0b1_0001));
+    assert_eq!(taken(), before, "a report undid another command");
+}
+
+/// Past 500 ms a report not showing the AES67 command is taken: the unit did
+/// not act on it.
+#[test]
+fn an_unanswered_aes67_command_gives_way_to_the_units_report() {
+    let f = Fixture::new();
+    let uid = uid_n(70);
+    f.everything(uid, 0x2B, "AE0009");
+    f.connect();
+    report_aes67_tree(&f, uid, Some(0b1_0000));
+    f.remote.set_aes67_output_export(uid, true).expect("sent");
+    age_aes67_command(&f, uid);
+    report_aes67_tree(&f, uid, Some(0b1_0000));
+    let eps = f.remote.audio_endpoints(uid).expect("a tree");
+    assert_eq!(eps.aes67().expect("an export").flags.bits(), 0b1_0000);
+
+    // Nor does a later command wait for the unanswered one's mark.
+    f.remote.set_aes67_output_export(uid, true).expect("sent");
+    age_aes67_command(&f, uid);
+    f.remote.set_aes67_offset(uid, 0).expect("sent");
+    let before = f.remote.audio_reported(uid);
+    report_aes67_tree(&f, uid, Some(0b1_0000));
+    assert_ne!(f.remote.audio_reported(uid), before);
+}
+
+/// A unit that may have restarted has no AES67 export until it reports one,
+/// commands for it are refused until then, and a command whose frame went
+/// out across the restart doesn't bring the old export back.
+#[test]
+fn a_restart_drops_the_aes67_export_until_the_next_report() {
+    let f = Fixture::new();
+    let uid = uid_n(71);
+    let hello = |features| {
+        let p = hello_payload(0x2B, "OneIP", "AE0010", "4.8.0", features);
+        f.feed(uid, op::SYS_HELLO, &p);
+    };
+    let export = || f.remote.audio_endpoints(uid).expect("a tree").aes67();
+    hello(DeviceFeature::V2IP_SOURCE);
+    f.connect();
+    report_aes67_tree(&f, uid, Some(0b1_1110));
+    hello(DeviceFeature::V2IP_SOURCE);
+    assert!(export().is_some(), "a plain hello dropped it");
+
+    hello(DeviceFeature::V2IP_SOURCE | DeviceFeature::BOOT_BIT);
+    assert_eq!(export(), None, "kept across a restart");
+    f.tap.clear();
+    assert!(matches!(
+        f.remote.set_aes67_output_export(uid, true),
+        Err(ControlError::NotReported(_))
+    ));
+    assert!(f.tap.frames().is_empty(), "a refused command was sent");
+    f.remote.shared.mutate(|state, ev| {
+        let d = state.device_mut(uid).expect("registered");
+        let change = Aes67Change::mark(Aes67Flags::OUTPUT_EXPORT, true);
+        d.hold_aes67(change, Instant::now(), AUDIO_WRITE_GUARD, ev);
+        assert!(ev.is_empty());
+        d.aes67_commanded = None;
+    });
+    assert_eq!(export(), None, "a late command brought it back");
+
+    report_aes67_tree(&f, uid, Some(0b1001_0010));
+    assert_eq!(export().expect("reported").flags.bits(), 0b1001_0010);
+    f.remote
+        .set_aes67_output_export(uid, true)
+        .expect("reported again");
+
+    // The toggle flips back: a command from before is not waited for.
+    hello(DeviceFeature::V2IP_SOURCE);
+    report_aes67_tree(&f, uid, Some(0b1001_0010));
+    assert_eq!(export().expect("reported").flags.bits(), 0b1001_0010);
 }
 
 /// The payload of the one frame a call built, after checking it was sent

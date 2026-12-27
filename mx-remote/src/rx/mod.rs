@@ -28,6 +28,8 @@ mod unit;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use audio::WRITE_GUARD as AUDIO_WRITE_GUARD;
+
 use std::net::Ipv4Addr;
 use std::time::Instant;
 
@@ -255,6 +257,7 @@ pub(crate) fn process_frame_on(
         if let (Some(b), Some(device)) = (&before, state.device_mut(sender)) {
             if b.may_have_restarted(device) {
                 device.set_v2ip_privacy(None, None, &mut ev);
+                device.drop_aes67(&mut ev);
             }
         }
     }

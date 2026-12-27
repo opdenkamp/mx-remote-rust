@@ -14,7 +14,7 @@ use crate::wire::{
     MultiviewerViewMode, UtpLinkSpeed, PROTOCOL_VERSION,
 };
 
-use crate::testing::{bay_config_rec, field, poisoned, uid_n};
+use crate::testing::{bay_config_rec, field, hello_payload, poisoned, uid_n};
 
 use super::Harness;
 
@@ -859,4 +859,50 @@ fn an_aes67_export_is_read_from_the_device_entry() {
         .expect("export")
         .flags
         .is_exported());
+}
+
+/// Going offline, a flipped reboot toggle and an announced reboot each drop
+/// the AES67 export, once and announced, and leave the endpoints.
+#[test]
+fn an_aes67_export_is_dropped_when_its_unit_may_have_restarted() {
+    let plain = DeviceFeature::V2IP_SOURCE;
+    let restarts = [
+        ("went offline", plain, 120),
+        ("flipped its toggle", plain | DeviceFeature::BOOT_BIT, 0),
+        (
+            "announced a reboot",
+            plain | DeviceFeature::STATUS_REBOOT,
+            0,
+        ),
+    ];
+    for (what, features, silence) in restarts {
+        let mut h = Harness::new(144);
+        h.hello(0x30, "ONEIP", "AX0001", plain);
+        let mut p = vec![0u8; 68];
+        p[28] = 2;
+        p[37] = 1;
+        p[52] = 0xFF;
+        p[53] = 6;
+        p[60..64].copy_from_slice(&0b1_1110u32.to_le_bytes());
+        h.feed_audio_report(&p);
+        h.hello(0x30, "ONEIP", "AX0001", plain);
+        let export = |h: &Harness| h.device().audio.as_ref().expect("a tree").aes67();
+        assert!(export(&h).is_some(), "a plain hello dropped it");
+
+        let changes = |h: &Harness| {
+            h.events
+                .iter()
+                .filter(|e| matches!(e, Event::AudioEndpointsChanged { .. }))
+                .count()
+        };
+        h.events.clear();
+        let hello = hello_payload(0x30, "ONEIP", "AX0001", "4.8.0", features);
+        let at = Instant::now() + Duration::from_secs(silence);
+        h.feed_at(op::SYS_HELLO, &hello, at);
+        assert_eq!(export(&h), None, "kept after it {what}");
+        assert_eq!(changes(&h), 1, "announced once after it {what}");
+        assert!(h.device().audio.as_ref().expect("a tree").get(0).is_some());
+        h.feed_at(op::SYS_HELLO, &hello, at);
+        assert_eq!(changes(&h), 1, "announced again after it {what}");
+    }
 }

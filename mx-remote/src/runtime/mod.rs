@@ -1315,7 +1315,9 @@ impl Remote {
 
     /// When the device's audio features report was last taken, `None` before
     /// one; a report ignored in the 500 ms after an audio command to the
-    /// device doesn't count.
+    /// device doesn't count. One showing what an AES67 command set is not
+    /// ignored, so after such a command this moves on as soon as the device
+    /// confirms it.
     pub fn audio_reported(&self, uid: DeviceUid) -> Option<Instant> {
         self.shared.read(|state| state.device(uid)?.audio_reported)
     }

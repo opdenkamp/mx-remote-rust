@@ -29,9 +29,10 @@ use std::net::Ipv4Addr;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use crate::event::Event;
+use crate::rx::AUDIO_WRITE_GUARD;
 use crate::state::{Bay, Device, State};
 use crate::types::{
-    Aes67Export, Aes67Flags, AmpDolbySettings, AmpZoneSettings, AudioEndpoint, AudioEndpoints,
+    Aes67Change, Aes67Flags, AmpDolbySettings, AmpZoneSettings, AudioEndpoint, AudioEndpoints,
     AudioFeatures, AudioHop, BayMirrorStatus, HiddenStatus, MeshOperation, MultiviewerStatus,
     PowerStatus, RcSettings, ThirdPartyVendor, UnitNetConfig, UnitStatus, V2ipAudioFormat,
     V2ipDeviceSettings, V2ipDownmix, V2ipDscpConfig, V2ipOutputMode, V2ipPowerSaveSchedule,
@@ -1457,7 +1458,9 @@ impl Remote {
     /// The unit holds this mark in memory only and drops it when it restarts
     /// or its controller changes, so a controller sends it again whenever
     /// [`Aes67Flags::OUTPUT_EXPORT`](crate::Aes67Flags::OUTPUT_EXPORT) reads
-    /// other than it wants.
+    /// other than it wants, and once, set or unset, when
+    /// [`Aes67Flags::OUTPUT_EXPORT_WAITING`](crate::Aes67Flags::OUTPUT_EXPORT_WAITING)
+    /// appears. That flag stays until the unit reports again.
     ///
     /// Refused as for [`Remote::set_aes67_export`], and unless the export
     /// reports
@@ -1489,14 +1492,8 @@ impl Remote {
         requires: Aes67Flags,
         on: bool,
     ) -> Result<(), ControlError> {
-        self.aes67_command(device, sub, requires, u32::from(on), move |held| {
-            let flags = if on {
-                held.flags.bits() | mark.bits()
-            } else {
-                held.flags.bits() & !mark.bits()
-            };
-            held.flags = Aes67Flags::from_bits(flags);
-        })
+        let change = Aes67Change::mark(mark, on);
+        self.aes67_command(device, sub, requires, u32::from(on), change)
     }
 
     /// Sets the play-out offset a unit announces for its AES67 flow, in
@@ -1517,16 +1514,14 @@ impl Remote {
             audio_sub::AES67_OFFSET,
             Aes67Flags::default(),
             offset_us,
-            move |held| {
-                held.offset_us = offset_us;
-            },
+            Aes67Change::offset(offset_us),
         )
     }
 
     /// The endpoint id an audio command about the device itself names.
     const AUDIO_DEVICE_ENDPOINT: u16 = 0xFF;
 
-    /// Sends an AES67 command about the device itself, and holds `apply` on
+    /// Sends an AES67 command about the device itself, and holds `change` on
     /// its reported export once the frame is away. Refused unless that
     /// export reports every bit of `requires`.
     fn aes67_command(
@@ -1535,14 +1530,19 @@ impl Remote {
         sub: u16,
         requires: Aes67Flags,
         param: u32,
-        apply: impl FnOnce(&mut Aes67Export) + Send + 'static,
+        change: Aes67Change,
     ) -> Result<(), ControlError> {
         self.shared.command(move |state| {
             let d = device_of(state, device)?;
             let Some(endpoints) = d.audio.as_ref() else {
                 return Err(ControlError::NotReported("the device's audio endpoints"));
             };
-            let Some(mut held) = endpoints.aes67() else {
+            if d.aes67_dropped {
+                return Err(ControlError::NotReported(
+                    "the AES67 export of a device that may have restarted",
+                ));
+            }
+            let Some(held) = endpoints.aes67() else {
                 return Err(ControlError::Unsupported(
                     "the device reports no AES67 export",
                 ));
@@ -1552,15 +1552,13 @@ impl Remote {
                     "the device does not take this AES67 command",
                 ));
             }
-            apply(&mut held);
             let mut payload = audio_cmd_header(sub, d.uid);
             payload.extend_from_slice(&audio_param(Self::AUDIO_DEVICE_ENDPOINT, param));
             Ok(
                 Command::new(Addressee::device(d), op::V2IP_AUDIO, payload).then(
                     move |state, ev| {
                         if let Some(d) = state.device_mut(device) {
-                            d.audio_commanded = Some(Instant::now());
-                            d.hold_aes67(held, ev);
+                            d.hold_aes67(change, Instant::now(), AUDIO_WRITE_GUARD, ev);
                         }
                     },
                 ),

@@ -5,13 +5,13 @@
 //! per-endpoint notifications.
 
 use std::net::SocketAddrV4;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::event::Event;
 use crate::state::State;
 use crate::types::{
-    Aes67Export, Aes67Flags, AudioChangeSource, AudioEndpoint, AudioEndpoints, AudioFeatures,
-    AudioLink, StreamKind,
+    Aes67Change, Aes67Export, Aes67Flags, AudioChangeSource, AudioEndpoint, AudioEndpoints,
+    AudioFeatures, AudioLink, StreamKind,
 };
 
 use crate::wire::audio_sub as sub;
@@ -37,8 +37,9 @@ const LINKS_AT: usize = 20;
 
 /// How long after a command to a unit its features and links reports are
 /// ignored, so one it sent before taking the command can't undo the state
-/// held for it.
-const WRITE_GUARD: Duration = Duration::from_millis(500);
+/// held for it. An AES67 command has only the features reports not showing
+/// what it set ignored.
+pub(crate) const WRITE_GUARD: Duration = Duration::from_millis(500);
 
 /// Where the entry list starts, and how wide each entry is: 16 bytes, or 24
 /// from an audio module on released firmware up to 4.4.2, which sends no
@@ -234,13 +235,16 @@ pub(super) fn audio(state: &mut State, rx: &Rx<'_>, ev: &mut Vec<Event>) {
     if reports && target != sender || !reports && !takes_command(state, sender, target) {
         return;
     }
-    let guarded = state
-        .device(sender)
-        .and_then(|d| d.audio_commanded)
-        .is_some_and(|at| rx.timestamp.saturating_duration_since(at) < WRITE_GUARD);
-    if reports && guarded {
+    let recent = |at: Instant| rx.timestamp.saturating_duration_since(at) < WRITE_GUARD;
+    let commanded = state.device(sender).and_then(|d| d.audio_commanded);
+    if reports && commanded.is_some_and(recent) {
         return;
     }
+    let aes67_awaited = state
+        .device(sender)
+        .and_then(|d| d.aes67_commanded)
+        .filter(|&(at, _)| recent(at))
+        .map(|(_, change)| change);
     match op {
         sub::FEATURES => {
             let count = usize::from(rx.frame.u16(28).unwrap_or(0));
@@ -248,6 +252,10 @@ pub(super) fn audio(state: &mut State, rx: &Rx<'_>, ev: &mut Vec<Event>) {
                 return;
             };
             let eps = endpoints(rx, stride);
+            let shown = |change: Aes67Change| eps.aes67().is_some_and(|e| change.shown_by(e));
+            if aes67_awaited.is_some_and(|change| !shown(change)) {
+                return;
+            }
             let links = links_at.and_then(|at| links(rx, at));
             if let Some(device) = state.device_mut(sender) {
                 if count > 0 {

@@ -90,6 +90,10 @@ impl Aes67Flags {
     /// ([`OUTPUT_EXPORT`](Self::OUTPUT_EXPORT)). A unit without it has only
     /// the installer's mark ([`EXPORT`](Self::EXPORT)).
     pub const OUTPUT_EXPORT_SUPPORTED: Self = Self(1 << 4);
+    /// The unit has restarted and holds its audio until the mesh controller
+    /// sends its mark, set or unset
+    /// ([`Remote::set_aes67_output_export`](crate::Remote::set_aes67_output_export)).
+    pub const OUTPUT_EXPORT_WAITING: Self = Self(1 << 7);
 
     /// Wraps the raw wire bits, including ones this library has no name for.
     pub const fn from_bits(bits: u32) -> Self {
@@ -124,6 +128,60 @@ pub struct Aes67Export {
     /// The play-out offset in microseconds; 0 is the unit's default of
     /// [`AES67_OFFSET_DEFAULT_US`].
     pub offset_us: u32,
+}
+
+/// What AES67 commands to a unit set in its export.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Aes67Change {
+    /// The marks commanded, whichever way.
+    marks: u32,
+    /// Those of `marks` commanded on.
+    on: u32,
+    offset_us: Option<u32>,
+}
+
+impl Aes67Change {
+    pub(crate) fn mark(mark: Aes67Flags, on: bool) -> Self {
+        Self {
+            marks: mark.bits(),
+            on: if on { mark.bits() } else { 0 },
+            offset_us: None,
+        }
+    }
+
+    pub(crate) fn offset(offset_us: u32) -> Self {
+        Self {
+            offset_us: Some(offset_us),
+            ..Self::default()
+        }
+    }
+
+    /// This change with `later` made after it.
+    pub(crate) fn then(self, later: Self) -> Self {
+        Self {
+            marks: self.marks | later.marks,
+            on: self.on & !later.marks | later.on,
+            offset_us: later.offset_us.or(self.offset_us),
+        }
+    }
+
+    pub(crate) fn apply(self, export: &mut Aes67Export) {
+        export.flags = Aes67Flags(export.flags.0 & !self.marks | self.on);
+        if let Some(offset_us) = self.offset_us {
+            export.offset_us = offset_us;
+        }
+    }
+
+    /// Whether a unit reporting `export` has taken this change. One still
+    /// waiting for the controller's mark has not taken that mark, even where
+    /// the mark reads as commanded.
+    pub(crate) fn shown_by(self, export: Aes67Export) -> bool {
+        let waiting = Aes67Flags(self.marks).has(Aes67Flags::OUTPUT_EXPORT)
+            && export.flags.has(Aes67Flags::OUTPUT_EXPORT_WAITING);
+        export.flags.0 & self.marks == self.on
+            && self.offset_us.map_or(true, |us| us == export.offset_us)
+            && !waiting
+    }
 }
 
 /// The play-out offset a unit uses when none is set, in microseconds.
@@ -195,14 +253,21 @@ impl AudioEndpoints {
         self.address = Some(address);
     }
 
-    /// The device's AES67 export, or `None` from a unit whose audio module
-    /// reports none.
+    /// The device's AES67 export. `None` from a unit whose audio module
+    /// reports none, and from one that may have restarted until it reports
+    /// again: it was offline, its reboot toggle flipped, or it is about to
+    /// reboot. What it reported before may no longer hold, and an encrypted
+    /// flow played as an unencrypted one is loud noise.
     pub fn aes67(&self) -> Option<Aes67Export> {
         self.aes67
     }
 
     pub(crate) fn set_aes67(&mut self, export: Aes67Export) {
         self.aes67 = Some(export);
+    }
+
+    pub(crate) fn drop_aes67(&mut self) -> Option<Aes67Export> {
+        self.aes67.take()
     }
 
     /// Adds an endpoint, replacing one with the same id and keeping its place
