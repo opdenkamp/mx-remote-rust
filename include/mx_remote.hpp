@@ -897,6 +897,10 @@ public:
     mxr_result_t bay_power_transition(BayUid bay, mxr_power_status_t &out) const {
         return mxr_bay_power_transition(h_, bay, &out);
     }
+    /// The audio clip level last reported, zero when clipping ended.
+    mxr_result_t bay_clip_level(BayUid bay, uint8_t &out) const {
+        return mxr_bay_clip_level(h_, bay, &out);
+    }
     mxr_result_t bay_signal_details(BayUid bay, mxr_signal_details_t &out) const {
         return mxr_bay_signal_details(h_, bay, &out);
     }

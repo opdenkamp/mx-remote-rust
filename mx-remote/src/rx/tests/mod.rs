@@ -3,6 +3,7 @@
 
 //! Receive-path tests and the fixtures they share.
 
+mod clip;
 mod commands;
 mod handlers;
 mod listing;

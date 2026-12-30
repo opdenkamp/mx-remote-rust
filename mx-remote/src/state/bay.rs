@@ -122,6 +122,8 @@ pub(crate) struct Bay {
     pub(crate) mirror: BayMirrorStatus,
     pub(crate) audio_endpoint: Option<u8>,
     pub(crate) amp_settings: Option<AmpZoneSettings>,
+    /// The clip level last reported, zero once clipping ended.
+    pub(crate) clip_level: Option<u8>,
     pub(crate) content: Vec<BayContentField>,
 }
 
@@ -217,6 +219,7 @@ impl Bay {
             mirror: BayMirrorStatus::default(),
             audio_endpoint: None,
             amp_settings: None,
+            clip_level: None,
             content: Vec::new(),
         }
     }
@@ -444,6 +447,18 @@ impl Bay {
         ev.push(Event::ArcChanged {
             bay: self.uid(),
             arc,
+        });
+    }
+
+    /// Holds a reported clip level, or drops it with `None`.
+    pub(crate) fn set_clip_level(&mut self, level: Option<u8>, ev: &mut Vec<Event>) {
+        if self.clip_level == level {
+            return;
+        }
+        self.clip_level = level;
+        ev.push(Event::AudioClipChanged {
+            bay: self.uid(),
+            level,
         });
     }
 

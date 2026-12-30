@@ -352,6 +352,16 @@ pub(super) fn audio_clip(state: &mut State, rx: &Rx<'_>, ev: &mut Vec<Event>) {
             },
         });
     }
+    // Only a hello brings back a device that went offline, so a level from its
+    // report is not held.
+    let device = state
+        .device_mut(rx.sender())
+        .filter(|d| d.is_online(rx.timestamp));
+    if let Some(device) = device {
+        if let Some(bay) = device.bay_mut(bay.port) {
+            bay.set_clip_level(Some(p[1]), ev);
+        }
+    }
 }
 
 pub(super) fn v2ip_link_remote(state: &mut State, rx: &Rx<'_>, ev: &mut Vec<Event>) {

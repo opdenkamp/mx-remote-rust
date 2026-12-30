@@ -219,6 +219,24 @@ fn a_bay_never_heard_of_has_no_power_transition() {
 }
 
 #[test]
+fn a_bay_never_heard_of_has_no_clip_level() {
+    let name = CString::new("clip").expect("no NUL");
+    let uid_text = CString::new("0000000c.00000000.00000000.00000000").expect("no NUL");
+    let handle = client(&name, &uid_text);
+    let bay = mxr_bay_uid_t::default();
+    let mut out = 7u8;
+    // SAFETY: the handle is live and the output is writable.
+    let rc = unsafe { mxr_bay_clip_level(handle, bay, &mut out) };
+    assert_eq!(rc, mxr_result_t::MXR_ERR_NOT_FOUND);
+    assert_eq!(out, 7, "written without a level");
+    // SAFETY: a null output is allowed and refused.
+    let rc = unsafe { mxr_bay_clip_level(handle, bay, ptr::null_mut()) };
+    assert_eq!(rc, mxr_result_t::MXR_ERR_INVALID_ARGUMENT);
+    // SAFETY: the handle came from mxr_remote_new and is freed once.
+    unsafe { mxr_remote_free(handle) };
+}
+
+#[test]
 fn an_output_never_heard_of_has_no_sources() {
     let name = CString::new("sources").expect("no NUL");
     let uid_text = CString::new("0000000a.00000000.00000000.00000000").expect("no NUL");

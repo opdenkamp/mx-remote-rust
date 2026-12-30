@@ -608,8 +608,14 @@ events! {
         AmpZoneSettingsChanged => on_amp_zone_settings_changed(settings: AmpZoneSettings);
         /// A volume step was requested on the bay.
         VolumeStep => on_volume_step(up: bool);
-        /// The bay detected audio clipping.
+        /// The bay reported its audio clip level: zero when clipping ended.
+        /// Raised for every report, repeats included.
         AudioClipped => on_audio_clip(clip: AudioClip);
+        /// The clip level held for the bay changed:
+        /// [`BayInfo::clip_level`](crate::BayInfo::clip_level). `None` when
+        /// it was dropped because the device went offline or may have
+        /// restarted.
+        AudioClipChanged => on_audio_clip_changed(level: Option<u8>);
         /// Raw infrared was captured on the bay.
         IrCaptured => on_ir_captured(capture: IrCapture);
         /// The devices filtered out of this sink's picker changed.

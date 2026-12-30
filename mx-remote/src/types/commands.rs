@@ -278,12 +278,13 @@ pub struct ActionTransmitRequest {
     pub action: RcAction,
 }
 
-/// Reports that a bay detected audio clipping.
+/// A bay's report of its audio clip level, sent when the level changes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct AudioClip {
-    /// The bay that clipped.
+    /// The bay it is about.
     pub port: u16,
-    /// The clip level reported.
+    /// The clip level reported: zero when clipping ended, and any other value
+    /// while it lasts.
     pub clip: u8,
 }
 

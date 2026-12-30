@@ -258,6 +258,7 @@ pub(crate) fn process_frame_on(
             if b.may_have_restarted(device) {
                 device.set_v2ip_privacy(None, None, &mut ev);
                 device.drop_aes67(&mut ev);
+                device.drop_clip_levels(&mut ev);
             }
         }
     }

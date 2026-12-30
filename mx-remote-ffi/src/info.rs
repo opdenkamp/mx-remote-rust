@@ -811,6 +811,47 @@ pub unsafe extern "C" fn mxr_bay_power_transition(
     })
 }
 
+/// Writes the audio clip level a bay last reported: zero when clipping ended,
+/// any other value while it lasts. `on_bay_update` announces its changes.
+///
+/// Returns `MXR_ERR_NOT_REPORTED` until the first report, and again once the
+/// device went offline or may have restarted. A device sends the level only
+/// when it changes, so one whose report of the end was lost reads as clipping
+/// until its next report.
+///
+/// # Safety
+///
+/// `remote` is null or a live handle, and `out` points at a writable `uint8_t`.
+#[no_mangle]
+pub unsafe extern "C" fn mxr_bay_clip_level(
+    remote: *const mxr_remote_t,
+    bay: mxr_bay_uid_t,
+    out: *mut u8,
+) -> mxr_result_t {
+    // SAFETY: the caller guarantees a live handle or null.
+    let handle = unsafe { remote.as_ref() };
+    with(handle, |r| {
+        if out.is_null() {
+            return null_out("clip level");
+        }
+        let Some(info) = r.remote.bay(bay.into()) else {
+            return fail(
+                mxr_result_t::MXR_ERR_NOT_FOUND,
+                &format!("no bay {}", mx_remote::BayUid::from(bay)),
+            );
+        };
+        let Some(level) = info.clip_level else {
+            return fail(
+                mxr_result_t::MXR_ERR_NOT_REPORTED,
+                "the bay has no reported clip level",
+            );
+        };
+        // SAFETY: checked non-null just above.
+        unsafe { *out = level };
+        mxr_result_t::MXR_OK
+    })
+}
+
 /// Fills `out` with the audio a bay's signal report describes.
 ///
 /// Separate from `mxr_bay_signal_details()` because a report can carry video

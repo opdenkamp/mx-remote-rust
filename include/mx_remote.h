@@ -5134,7 +5134,9 @@ typedef struct {
    */
   mxr_bay_bool_cb on_volume_step;
   /**
-   * The bay detected audio clipping, at the reported level.
+   * The bay reported its audio clip level, zero when clipping ended.
+   * Called for every report, repeats included; `mxr_bay_clip_level()`
+   * reads the level held.
    */
   mxr_bay_u8_cb on_audio_clip;
   /**
@@ -8499,6 +8501,21 @@ mxr_result_t mxr_bay_signal_details(const mxr_remote_t *remote,
 mxr_result_t mxr_bay_power_transition(const mxr_remote_t *remote,
                                       mxr_bay_uid_t bay,
                                       mxr_power_status_t *out);
+
+/**
+ * Writes the audio clip level a bay last reported: zero when clipping ended,
+ * any other value while it lasts. `on_bay_update` announces its changes.
+ *
+ * Returns `MXR_ERR_NOT_REPORTED` until the first report, and again once the
+ * device went offline or may have restarted. A device sends the level only
+ * when it changes, so one whose report of the end was lost reads as clipping
+ * until its next report.
+ *
+ * # Safety
+ *
+ * `remote` is null or a live handle, and `out` points at a writable `uint8_t`.
+ */
+mxr_result_t mxr_bay_clip_level(const mxr_remote_t *remote, mxr_bay_uid_t bay, uint8_t *out);
 
 /**
  * Fills `out` with the audio a bay's signal report describes.

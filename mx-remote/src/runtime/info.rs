@@ -326,6 +326,14 @@ pub struct BayInfo {
     pub audio_endpoint: Option<u8>,
     /// Amplifier settings, on an amplifier zone.
     pub amp_settings: Option<AmpZoneSettings>,
+    /// The audio clip level last reported, on an output of an amplifier that
+    /// reports one: zero when clipping ended, any other value while it lasts.
+    ///
+    /// `None` until the first report, and again once the device went offline
+    /// or may have restarted. A device sends the level only when it changes,
+    /// so one whose report of the end was lost reads as clipping until its
+    /// next report.
+    pub clip_level: Option<u8>,
     /// Devices whose signals this bay refuses.
     pub filtered: Vec<DeviceUid>,
     /// The bay on another device this one is linked to, once that bay has been
@@ -351,6 +359,12 @@ pub struct BayInfo {
 }
 
 impl BayInfo {
+    /// Whether the bay's audio is clipping, as last reported; `false` while
+    /// [`clip_level`](BayInfo::clip_level) is `None`.
+    pub fn is_clipping(&self) -> bool {
+        self.clip_level.is_some_and(|level| level != 0)
+    }
+
     pub(crate) fn of(state: &State, bay: &Bay) -> Self {
         let d = state.described(bay);
         Self {
@@ -391,6 +405,7 @@ impl BayInfo {
             mirror: d.mirror,
             audio_endpoint: d.audio_endpoint,
             amp_settings: d.amp_settings,
+            clip_level: d.clip_level,
             filtered: d.filtered.clone(),
             linked_bay: state.linked_bay(d.uid()),
             link: state.link_record(d.uid()).map(|link| BayLinkRecord {

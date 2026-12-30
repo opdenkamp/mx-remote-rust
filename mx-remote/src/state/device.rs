@@ -979,6 +979,7 @@ impl Device {
         // and a unit's next pass takes them offline again.
         if !online {
             self.bays_arrived = false;
+            self.drop_clip_levels(ev);
         }
         if online == self.online {
             return;
@@ -1804,6 +1805,15 @@ impl Device {
                 device: self.uid,
                 endpoints: audio.clone(),
             });
+        }
+    }
+
+    /// Drops the clip levels of a device gone silent or possibly restarted: a
+    /// level is sent only when it changes, so the end of clipping may have
+    /// been missed and does not come again.
+    pub(crate) fn drop_clip_levels(&mut self, ev: &mut Vec<Event>) {
+        for bay in self.bays.values_mut() {
+            bay.set_clip_level(None, ev);
         }
     }
 

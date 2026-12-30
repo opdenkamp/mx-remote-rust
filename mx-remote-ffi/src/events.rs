@@ -713,7 +713,9 @@ pub struct mxr_callbacks_t {
     pub on_amp_zone_settings_changed: mxr_bay_cb,
     /// A volume step was requested on the bay.
     pub on_volume_step: mxr_bay_bool_cb,
-    /// The bay detected audio clipping, at the reported level.
+    /// The bay reported its audio clip level, zero when clipping ended.
+    /// Called for every report, repeats included; `mxr_bay_clip_level()`
+    /// reads the level held.
     pub on_audio_clip: mxr_bay_u8_cb,
     /// Raw infrared was captured on the bay.
     pub on_ir_captured: mxr_ir_capture_cb,
